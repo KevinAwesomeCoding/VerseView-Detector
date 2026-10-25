@@ -34,6 +34,8 @@ class DeliveryTests(unittest.TestCase):
         engine.CONFIRM_CALLBACK = None
         engine.CONFIRM_REQUEST_CALLBACK = None
         engine.ASK_BEFORE_SENDING = False
+        engine.AUTO_CLEAR_VERSE_ENABLED = True
+        engine.AUTO_CLEAR_VERSE_SECONDS = 60
         engine.CONFIDENCE_THRESHOLD = .75
         engine.WORSHIP_MODE = False
         engine.DELIVERY_HOLD = False
@@ -66,6 +68,48 @@ class DeliveryTests(unittest.TestCase):
         self.join_workers()
         engine._cancel_vtc()
         engine._cancel_smart_amen_timer()
+        self.ctrl.cancel_idle_clear()
+
+    def test_idle_clear_restarts_on_new_verse_and_old_timer_cannot_clear_it(self):
+        timers=[]
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.seconds,self.callback,self.cancelled=seconds,callback,False
+                timers.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled=True
+        engine.COOLDOWN=0
+        with patch.object(engine.threading,'Timer',Timer):
+            self.assertTrue(self.ctrl.send_verse('John 3:16',source='FAST-PATH'))
+            self.assertEqual(timers[0].seconds,60)
+            self.assertTrue(self.ctrl.send_verse('John 3:17',source='FAST-PATH'))
+            self.assertTrue(timers[0].cancelled)
+            timers[0].callback()
+            self.ctrl.driver.find_element.assert_not_called()
+            with patch.object(self.ctrl, 'close_presentation', wraps=self.ctrl.close_presentation) as close:
+                timers[1].callback()
+                close.assert_called_once()
+            self.assertIsNone(self.ctrl._idle_clear_timer)
+
+    def test_idle_clear_off_and_manual_close_cancel_pending_timer(self):
+        engine.AUTO_CLEAR_VERSE_ENABLED=False
+        self.assertTrue(self.ctrl.send_verse('John 3:16',source='FAST-PATH'))
+        self.assertIsNone(self.ctrl._idle_clear_timer)
+        engine.AUTO_CLEAR_VERSE_ENABLED=True
+        self.ctrl.note_presented_verse()
+        timer=self.ctrl._idle_clear_timer
+        self.assertIsNotNone(timer)
+        self.ctrl.close_presentation()
+        self.assertIsNone(self.ctrl._idle_clear_timer)
+
+    def test_explicit_remote_display_starts_same_idle_clear_timer(self):
+        previous=engine._controller
+        engine._controller=self.ctrl
+        self.addCleanup(setattr,engine,'_controller',previous)
+        with patch.object(self.ctrl,'note_presented_verse') as note, patch.object(engine,'set_context'):
+            ok,_=engine.remote_present_verse('John 3:16')
+        self.assertTrue(ok)
+        note.assert_called_once()
 
     def controller(self):
         ctrl = engine.VerseController()

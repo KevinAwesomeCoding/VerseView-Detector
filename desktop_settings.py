@@ -17,10 +17,12 @@ PROVIDERS = {'deepgram': 'Deepgram', 'sarvam': 'Sarvam AI',
              'gladia': 'Gladia', 'gcp': 'Google Cloud STT', 'local_whisper': 'Local Whisper'}
 BIBLES = ['KJV', 'WEB', 'ASV', 'NET', 'NLT', 'NIV', 'ESV', 'NASB', 'NKJV', 'AMP', 'CSB', 'MSG', 'OEB', 'WEBBE']
 DETECTION_DEFAULTS = {'confidence': .75, 'manual_confirm': True, 'verify': True,
-                      'verse_interrupt': False, 'spoken_numeral_mode': False, 'smart_amen': True, 'auto_save_notes': True}
+                      'verse_interrupt': False, 'spoken_numeral_mode': False, 'smart_amen': True,
+                      'auto_clear_verse': True, 'auto_clear_verse_seconds': 60, 'auto_save_notes': True}
 DETECTION_WIDGETS = {'confidence': 'conf_var', 'manual_confirm': 'manual_var',
                      'verify': 'verify_var', 'verse_interrupt': 'verse_interrupt_var',
-                     'spoken_numeral_mode': 'spoken_numeral_var', 'smart_amen': 'smart_amen_var', 'auto_save_notes': 'auto_save_var'}
+                     'spoken_numeral_mode': 'spoken_numeral_var', 'smart_amen': 'smart_amen_var',
+                     'auto_clear_verse': 'auto_clear_verse_var', 'auto_save_notes': 'auto_save_var'}
 WATCHER_DEFAULTS = {'watcher_enabled': False, 'watcher_provider': 'groq', 'watcher_batch_interval': 5.,
                     'watcher_auto_confidence': .85, 'watcher_passive_confidence': .60,
                     'watcher_window_lines': 10, 'watcher_window_seconds': 40, 'watcher_cooldown': 60}
@@ -47,6 +49,8 @@ FIELDS = {'language', 'stt_engine', 'dual_stt_enabled', 'secondary_language',
 def valid_detection(key, value):
     if key == 'confidence':
         return type(value) in (int, float) and math.isfinite(value) and .5 <= value <= 1
+    if key == 'auto_clear_verse_seconds':
+        return type(value) is int and 5 <= value <= 3600
     return type(value) is bool
 
 
@@ -217,6 +221,9 @@ class GuiSettings:
             if hasattr(gui, name): getattr(gui, name).set(values[key])
         for key, name in DETECTION_WIDGETS.items():
             getattr(gui, name).set(values[key])
+        if hasattr(gui, 'auto_clear_verse_seconds_entry'):
+            gui.auto_clear_verse_seconds_entry.delete(0, 'end')
+            gui.auto_clear_verse_seconds_entry.insert(0, str(values['auto_clear_verse_seconds']))
         gui.watcher_enabled_var.set(values['watcher_enabled'])
         gui.watcher_provider_var.set(WATCHER_PROVIDERS[values['watcher_provider']])
         for key, name in WATCHER_ENTRIES.items():
@@ -264,6 +271,8 @@ class GuiSettings:
         menus = [(getattr(gui, name), {key: getattr(gui, name).cget(key) for key in keys})
                  for name, keys in menu_properties]
         entries = [(getattr(gui, name), getattr(gui, name).get()) for name in WATCHER_ENTRIES.values()]
+        if hasattr(gui, 'auto_clear_verse_seconds_entry'):
+            entries.append((gui.auto_clear_verse_seconds_entry, gui.auto_clear_verse_seconds_entry.get()))
         old_url = gui.url_entry.get()
         old_confidence_label = gui.conf_val_label.cget('text')
         try:

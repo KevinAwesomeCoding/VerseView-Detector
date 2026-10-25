@@ -11,6 +11,8 @@ test('settings boundary allows only typed non-secret fields', () => {
   assert.deepEqual(policy.validatePatch({ mic_index: 2, dual_stt_enabled: true }), { mic_index: 2, dual_stt_enabled: true });
   assert.deepEqual(policy.validatePatch({confidence:.9,manual_confirm:false,verify:true,verse_interrupt:true,spoken_numeral_mode:true,smart_amen:false}),
     {confidence:.9,manual_confirm:false,verify:true,verse_interrupt:true,spoken_numeral_mode:true,smart_amen:false});
+  assert.deepEqual(policy.validatePatch({auto_clear_verse:false,auto_clear_verse_seconds:90}),{auto_clear_verse:false,auto_clear_verse_seconds:90});
+  for(const seconds of [0,4,3601,60.5,'60'])assert.throws(()=>policy.validatePatch({auto_clear_verse_seconds:seconds}));
   for (const patch of [{ api_key: 'private' }, { manual_confirm: 'false' }, { confidence: NaN }, { confidence: .49 }, { confidence: true }, { confidence: 1.01 }, { mic_index: true }, { mic_index: -1 },
     { changes: {} }, { language: [] }, { stt_engine: 'unknown' }, { bible_translation: 'bad' }]) {
     assert.throws(() => policy.validatePatch(patch));

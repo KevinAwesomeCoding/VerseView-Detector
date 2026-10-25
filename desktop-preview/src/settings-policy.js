@@ -8,7 +8,7 @@
   const providers = { deepgram: 'Deepgram', sarvam: 'Sarvam AI', assemblyai_pro: 'AssemblyAI (Universal-3 Pro)',
     assemblyai_multilingual: 'AssemblyAI (Universal-3 Multilingual)', gladia: 'Gladia', gcp: 'Google Cloud STT', local_whisper: 'Local Whisper' };
   const bibles = ['KJV', 'WEB', 'ASV', 'NET', 'NLT', 'NIV', 'ESV', 'NASB', 'NKJV', 'AMP', 'CSB', 'MSG', 'OEB', 'WEBBE'];
-  const detectionDefaults = {confidence: .75, manual_confirm: true, verify: true, verse_interrupt: false, spoken_numeral_mode: false, smart_amen: true, auto_save_notes: true};
+  const detectionDefaults = {confidence: .75, manual_confirm: true, verify: true, verse_interrupt: false, spoken_numeral_mode: false, smart_amen: true, auto_clear_verse: true, auto_clear_verse_seconds: 60, auto_save_notes: true};
   const watcherDefaults = {watcher_enabled:false,watcher_provider:'groq',watcher_batch_interval:5,watcher_auto_confidence:.85,watcher_passive_confidence:.60,watcher_window_lines:10,watcher_window_seconds:40,watcher_cooldown:60};
   const watcherProviders={groq:'Groq',cerebras:'Cerebras',mistral:'Mistral',local:'Local LLM'};
   const defaults={...detectionDefaults,...watcherDefaults,...session.defaults,...options.defaults};
@@ -32,6 +32,7 @@
       return typeof value==='number'&&Number.isFinite(value)&&value>=low&&value<=high&&(!['watcher_window_lines','watcher_window_seconds','watcher_cooldown'].includes(key)||Number.isInteger(value));
     }
     if (key === 'confidence') return typeof value === 'number' && Number.isFinite(value) && value >= .5 && value <= 1;
+    if (key === 'auto_clear_verse_seconds') return Number.isInteger(value) && value >= 5 && value <= 3600;
     if (Object.hasOwn(detectionDefaults, key)) return typeof value === 'boolean';
     if (key === 'language') return typeof value === 'string' && Object.hasOwn(languages, value);
     if (['stt_engine', 'secondary_stt_engine'].includes(key)) return typeof value === 'string' && Object.hasOwn(providers, value);

@@ -1230,7 +1230,16 @@ class VerseViewApp(ctk.CTk):
         _sa = self._opt_checkbox(card, 6, "Smart Amen (auto-clear screen on 'Let us pray')",
                                  self.smart_amen_var,
                                  lambda: setattr(engine, "SMART_AMEN_ENABLED", self.smart_amen_var.get()))
-        _sa.grid_configure(pady=(PAD_S, PAD_M))
+        self.auto_clear_verse_var = ctk.BooleanVar(value=True)
+        self._opt_checkbox(card, 7, "Auto-clear displayed verse after inactivity",
+                           self.auto_clear_verse_var,
+                           lambda: setattr(engine, "AUTO_CLEAR_VERSE_ENABLED", self.auto_clear_verse_var.get()))
+        clear_delay = ctk.CTkFrame(card, fg_color="transparent")
+        clear_delay.grid(row=8, column=0, sticky="w", padx=PAD_M, pady=(PAD_S, PAD_M))
+        ctk.CTkLabel(clear_delay, text="Clear after (seconds):", font=self._f(FS_BODY), text_color=COL_TEXT).pack(side="left")
+        self.auto_clear_verse_seconds_entry = ctk.CTkEntry(clear_delay, width=72)
+        self.auto_clear_verse_seconds_entry.pack(side="left", padx=(PAD_S, 0))
+        self.auto_clear_verse_seconds_entry.insert(0, "60")
 
         # ── Language & Transliteration ──
         card = self._section_card(f, "Language & Transliteration")
@@ -2002,6 +2011,9 @@ class VerseViewApp(ctk.CTk):
         self.verse_interrupt_var.set(s.get("verse_interrupt", s.get("verse_text_confirm", False)))
         self.spoken_numeral_var.set(s.get("spoken_numeral_mode", False))
         self.smart_amen_var.set(s.get("smart_amen", True))
+        self.auto_clear_verse_var.set(s.get("auto_clear_verse", True))
+        self.auto_clear_verse_seconds_entry.delete(0, "end")
+        self.auto_clear_verse_seconds_entry.insert(0, str(s.get("auto_clear_verse_seconds", 60)))
         self.auto_save_var.set(s.get("auto_save_notes", True))
         self.auto_start_var.set(s.get("auto_start", False))
         self.smart_schedule_var.set(s.get("smart_schedule", False))
@@ -2247,6 +2259,8 @@ class VerseViewApp(ctk.CTk):
             "verse_interrupt":            self.verse_interrupt_var.get(),
             "spoken_numeral_mode":        self.spoken_numeral_var.get(),
             "smart_amen":                 self.smart_amen_var.get(),
+            "auto_clear_verse":           self.auto_clear_verse_var.get(),
+            "auto_clear_verse_seconds":   max(5, min(3600, self._safe_int(self.auto_clear_verse_seconds_entry, 60))),
             "auto_save_notes":            self.auto_save_var.get(),
             "auto_start":                 self.auto_start_var.get(),
             "smart_schedule":             self.smart_schedule_var.get(),
@@ -3103,6 +3117,8 @@ class VerseViewApp(ctk.CTk):
                 verse_interrupt           = s["verse_interrupt"],
                 spoken_numeral_mode       = s.get("spoken_numeral_mode", False),
                 smart_amen                = s["smart_amen"],
+                auto_clear_verse          = s.get("auto_clear_verse", True),
+                auto_clear_verse_seconds  = s.get("auto_clear_verse_seconds", 60),
                 panic_key                 = s["panic_key"],
                 live_points_prompt         = s["live_points_prompt"],
                 live_points_callback       = self.live_app.update_live_points,
@@ -3776,8 +3792,10 @@ class VerseViewApp(ctk.CTk):
                          "Check your VerseView URL.")
             return
         try:
-            ctrl.driver.execute_script("arguments[0].value = arguments[1];", ctrl.box, ref)
-            ctrl.driver.execute_script("arguments[0].click();", ctrl.btn)
+            with ctrl._send_lock:
+                ctrl.driver.execute_script("arguments[0].value = arguments[1];", ctrl.box, ref)
+                ctrl.driver.execute_script("arguments[0].click();", ctrl.btn)
+                ctrl.note_presented_verse()
             self._append_log(f"✏️ Manual verse sent: {ref}")
             self.manual_verse_entry.delete(0, "end")
             # Add to verse history so it appears in the history panel and session notes

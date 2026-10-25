@@ -1306,6 +1306,8 @@ LIVE_POINTS_GET_CURRENT_CB = None
 LIVE_POINTS_STATUS_CALLBACK = None
 
 SMART_AMEN_ENABLED  = True
+AUTO_CLEAR_VERSE_ENABLED = True
+AUTO_CLEAR_VERSE_SECONDS = 60
 SMART_AMEN_KEYWORDS = [
     "let us pray",
     "let's pray",
@@ -2846,7 +2848,7 @@ def configure(
     confidence=0.75, manual_confirm=True,
     confirm_callback=None, verify=True, verse_interrupt=False,
     spoken_numeral_mode=False, worship_mode=False,
-    panic_key="esc", smart_amen=True,
+    panic_key="esc", smart_amen=True, auto_clear_verse=True, auto_clear_verse_seconds=60,
     live_points_prompt="", live_points_callback=None, live_points_get_current_cb=None,
     live_points_enabled=False, silence_timeout=60,
     atem_enabled=False, atem_ip="192.168.1.240", atem_key_duration=5.0,
@@ -3246,6 +3248,9 @@ def configure(
     REQUIRE_VERIFY         = verify
     PANIC_KEY              = panic_key
     SMART_AMEN_ENABLED     = smart_amen
+    global AUTO_CLEAR_VERSE_ENABLED, AUTO_CLEAR_VERSE_SECONDS
+    AUTO_CLEAR_VERSE_ENABLED = bool(auto_clear_verse)
+    AUTO_CLEAR_VERSE_SECONDS = auto_clear_verse_seconds if type(auto_clear_verse_seconds) is int and 5 <= auto_clear_verse_seconds <= 3600 else 60
     VERSE_INTERRUPT_ENABLED  = verse_interrupt
     SPOKEN_NUMERAL_MODE      = spoken_numeral_mode
     WORSHIP_MODE             = worship_mode
@@ -3983,8 +3988,10 @@ def remote_present_verse(ref: str):
         except Exception:
             pass
 
-        ctrl.driver.execute_script("arguments[0].value = arguments[1];", ctrl.box, ref)
-        ctrl.driver.execute_script("arguments[0].click();", ctrl.btn)
+        with ctrl._send_lock:
+            ctrl.driver.execute_script("arguments[0].value = arguments[1];", ctrl.box, ref)
+            ctrl.driver.execute_script("arguments[0].click();", ctrl.btn)
+            ctrl.note_presented_verse()
         logger.info(f"✅ REMOTE PRESENTED: {ref}")
         _trigger_atem_keyer()
 
@@ -4929,7 +4936,8 @@ class VerseController:
         self.history       = {}
         self.pending_verse = None
         self.match_count   = 0
-        self._send_lock    = threading.Lock()  # protects send_verse against timer-thread races
+        self._send_lock    = threading.RLock()  # serializes presentation, clearing, and timer callbacks
+        self._idle_clear_timer = None
         self.vv_version    = "unknown"         # detected VerseVIEW version (verseview10 / verseview11 / unknown)
         self.remote        = None              # VVRemoteControl facade (set during connect)
         self._confirm_pending = set()
@@ -5055,15 +5063,39 @@ class VerseController:
             return False
 
     def close_presentation(self):
-        if not self.driver:
-            return
-        try:
-            from selenium.webdriver.common.by import By
-            close_btn = self.driver.find_element(By.ID, "iconClose")
-            close_btn.click()
-            logger.info("🚫 Presentation cleared off the screen!")
-        except Exception as e:
-            logger.debug(f"Could not click close button (maybe already closed): {e}")
+        with self._send_lock:
+            self.cancel_idle_clear()
+            if not self.driver:
+                return
+            try:
+                from selenium.webdriver.common.by import By
+                close_btn = self.driver.find_element(By.ID, "iconClose")
+                close_btn.click()
+                logger.info("🚫 Presentation cleared off the screen!")
+            except Exception as e:
+                logger.debug(f"Could not click close button (maybe already closed): {e}")
+
+    def cancel_idle_clear(self):
+        with self._send_lock:
+            if self._idle_clear_timer:
+                self._idle_clear_timer.cancel()
+                self._idle_clear_timer = None
+
+    def note_presented_verse(self):
+        """Restart the optional clear timer only after a PRESENT click succeeds."""
+        with self._send_lock:
+            self.cancel_idle_clear()
+            if not AUTO_CLEAR_VERSE_ENABLED:
+                return
+            def clear_if_current():
+                with self._send_lock:
+                    if self._idle_clear_timer is not timer or _shutdown_flag.is_set():
+                        return
+                    self.close_presentation()
+            timer = threading.Timer(AUTO_CLEAR_VERSE_SECONDS, clear_if_current)
+            timer.daemon = True
+            self._idle_clear_timer = timer
+            timer.start()
 
     def send_verse(self, ref, bypass_cooldown=False, confidence=1.0, source="UNKNOWN", stream=None, candidate_id=None, expected_epoch=None, approval_granted=False):
         with self._send_lock:
@@ -5289,6 +5321,7 @@ class VerseController:
                 click_attempted = True
                 self.driver.execute_script("arguments[0].click();", self.btn)
                 command_accepted = True
+                self.note_presented_verse()
                 self._uncertain_sends.pop(ref, None)
                 # Commit dedup state immediately after the command, before ancillary work.
                 self.history[ref] = now
@@ -5419,6 +5452,7 @@ class VerseController:
 
     def cleanup(self):
         with self._send_lock:
+            self.cancel_idle_clear()
             for ref, (candidate_id, source, stream) in self._confirm_details.items():
                 _delivery_event(candidate_id, ref, source, stream, "manual_confirm", "CANCELLED",
                                 "Controller closed while awaiting operator confirmation")

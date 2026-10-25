@@ -74,6 +74,8 @@ DEFAULTS = {
     "verse_interrupt":            False,
     "spoken_numeral_mode":        False,
     "smart_amen":                 True,
+    "auto_clear_verse":           True,
+    "auto_clear_verse_seconds":   60,
     # ── App Behaviour ──
     "auto_save_notes":            True,
     "auto_start":                 False,

@@ -39,6 +39,7 @@ class FakeGUI:
         for name in ('stt_engine_menu', 'sec_engine_menu', 'sec_lang_menu', 'ml_raw_cb', 'ml_translit_cb'):
             setattr(self, name, Widget())
         for key, name in DETECTION_WIDGETS.items(): setattr(self, name, Widget(config.DEFAULTS[key]))
+        self.auto_clear_verse_seconds_entry=Widget(str(config.DEFAULTS['auto_clear_verse_seconds']))
         self.watcher_enabled_var=Widget(False); self.watcher_provider_var=Widget('Groq')
         for key,name in WATCHER_ENTRIES.items(): setattr(self,name,Widget(str(WATCHER_DEFAULTS[key])))
         self.conf_val_label = Widget(text='Confidence Threshold: 75%')
@@ -47,7 +48,7 @@ class FakeGUI:
 
     def _collect_settings(self):
         provider_code = lambda label: next((code for code, value in PROVIDERS.items() if value == label), 'legacy-invalid')
-        return {**self._s, 'watcher_enabled':self.watcher_enabled_var.get(), 'watcher_provider':next(k for k,v in WATCHER_PROVIDERS.items() if v==self.watcher_provider_var.get()), **{k:float(getattr(self,n).get()) if k in ('watcher_auto_confidence','watcher_passive_confidence','watcher_batch_interval') else int(getattr(self,n).get()) for k,n in WATCHER_ENTRIES.items()}, **{key: getattr(self, name).get() for key, name in DETECTION_WIDGETS.items()}, 'language': self.lang_var.get(), 'stt_engine': provider_code(self.stt_engine_var.get()),
+        return {**self._s, 'auto_clear_verse_seconds':int(self.auto_clear_verse_seconds_entry.get()), 'watcher_enabled':self.watcher_enabled_var.get(), 'watcher_provider':next(k for k,v in WATCHER_PROVIDERS.items() if v==self.watcher_provider_var.get()), **{k:float(getattr(self,n).get()) if k in ('watcher_auto_confidence','watcher_passive_confidence','watcher_batch_interval') else int(getattr(self,n).get()) for k,n in WATCHER_ENTRIES.items()}, **{key: getattr(self, name).get() for key, name in DETECTION_WIDGETS.items()}, 'language': self.lang_var.get(), 'stt_engine': provider_code(self.stt_engine_var.get()),
                 'dual_stt_enabled': self.dual_stt_var.get(),
                 'secondary_language': {'English': 'en', 'Malayalam': 'ml', 'Hindi': 'hi'}[self.sec_lang_var.get()] if self.dual_stt_var.get() else None,
                 'secondary_stt_engine': provider_code(self.sec_engine_var.get()),
@@ -84,6 +85,17 @@ class SettingsTests(unittest.TestCase):
         with patch.object(config,'save',return_value=False):
             with self.assertRaises(SettingsError):self.settings.save(self.settings.snapshot()['revision'],{'watcher_batch_interval':25.})
         self.assertEqual(self.gui.watcher_interval_entry.get(),before)
+
+    def test_auto_clear_defaults_on_and_saves_delay(self):
+        values=self.settings.snapshot()['values']
+        self.assertTrue(values['auto_clear_verse'])
+        self.assertEqual(values['auto_clear_verse_seconds'],60)
+        self.settings.save(self.settings.snapshot()['revision'],{'auto_clear_verse':False,'auto_clear_verse_seconds':90})
+        self.assertFalse(self.gui.auto_clear_verse_var.get())
+        self.assertEqual(self.gui.auto_clear_verse_seconds_entry.get(),'90')
+        for value in (4,3601,60.5,'60'):
+            with self.assertRaises(SettingsError):
+                self.settings.save(self.settings.snapshot()['revision'],{'auto_clear_verse_seconds':value})
 
     def test_projection_drops_credentials_and_credential_bearing_url(self):
         self.assertNotIn('private-key', str(self.settings.snapshot()))
