@@ -1,5 +1,10 @@
 # VerseView Detector desktop app
 
+The frontend also runs in a browser. Use **Remote → Open browser dashboard**
+in the development app, or run `npm run web` from this directory for a separate
+local host. Optional LAN sharing supports another device on the same network.
+See [VerseView Remote](WEB_REMOTE.md) for pairing, profiles and browser limits.
+
 A separate Electron dashboard for macOS and Windows, with local engine events,
 **start/stop, candidate approval, speech settings and cloud-provider configuration**, and a separate sample demo. The
 Python companion owns microphone/STT, settings, and guarded delivery. Version
