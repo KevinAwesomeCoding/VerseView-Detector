@@ -16,7 +16,7 @@ const { verify: verifyBackend } = require('./backend-integrity.cjs');
   const read = relative => extractFile(archive, path.normalize(relative));
   const build = JSON.parse(read('build-info.json'));
   const files = listPackage(archive).filter(file => path.extname(file));
-  const allowed = /^(src\/|main\.cjs$|preload\.cjs$|web-api\.cjs$|web-server\.cjs$|update-service\.cjs$|outline-output\.cjs$|outline-preload\.cjs$|appearance\.cjs$|appearance-preferences\.cjs$|theme-icons\.cjs$|backend-manager\.cjs$|engine-feed\.cjs$|engine-commands\.cjs$|session-export\.cjs$|launch-preferences\.cjs$|profile-transfer\.cjs$|package\.json$|build-info\.json$)/;
+  const allowed = /^(src\/|main\.cjs$|preload\.cjs$|web-api\.cjs$|web-server\.cjs$|update-service\.cjs$|outline-output\.cjs$|outline-preload\.cjs$|appearance\.cjs$|appearance-preferences\.cjs$|theme-icons\.cjs$|backend-manager\.cjs$|engine-feed\.cjs$|engine-commands\.cjs$|panic-shortcut\.cjs$|session-export\.cjs$|launch-preferences\.cjs$|profile-transfer\.cjs$|package\.json$|build-info\.json$)/;
   for (const file of files) {
     const relative = file.replace(/^[/\\]+/, '').replaceAll('\\', '/');
     assert.match(relative, allowed, `Unexpected packaged file: ${relative}`);
