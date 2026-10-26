@@ -2,7 +2,7 @@
 // The renderer supplies an opaque packet identity, never file paths or content.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const MAX_BYTES=8*1024*1024,id=x=>typeof x==='string'&&/^[a-f0-9]{32}$/.test(x);
-async function exportSession({reader,manager,sessionId,exportId,chooseDestination,scope='notes'}){
+async function exportSession({reader,manager,sessionId,exportId,chooseDestination,deliver,scope='notes'}){
  if(!['notes','connections'].includes(scope))throw new Error('Invalid export scope');
  if(!id(sessionId)||!id(exportId))throw new Error('Invalid session export');
  const current=async()=>{
@@ -16,6 +16,7 @@ async function exportSession({reader,manager,sessionId,exportId,chooseDestinatio
  const handle=await fs.promises.open(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0));let bytes;
  try{const stat=await handle.stat();if(!stat.isFile()||stat.size>MAX_BYTES)throw new Error('Export exceeds its limit');const buffer=Buffer.alloc(MAX_BYTES+1);const result=await handle.read(buffer,0,buffer.length,0);bytes=buffer.subarray(0,result.bytesRead);}finally{await handle.close();}
  if(bytes.length>MAX_BYTES||crypto.createHash('sha256').update(bytes).digest('hex')!==packet.sha256)throw new Error('Export content changed. Prepare it again.');
+ if(deliver){await current();return deliver(bytes,packet);}
  const result=await chooseDestination({title:scope==='connections'?'Export settings':'Save captured session',defaultPath:packet.name,filters:[{name:scope==='connections'?'JSON settings':'Text document',extensions:[scope==='connections'?'json':'txt']}],properties:['showOverwriteConfirmation','createDirectory']});
  if(result.canceled||!result.filePath)return {status:'cancelled',message:'Export cancelled. No file was changed.'};
  await current();

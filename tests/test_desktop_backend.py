@@ -18,7 +18,7 @@ class BackendTests(unittest.TestCase):
     def test_close_signals_engine_stop_even_when_owned_bot_is_still_draining(self):
         publisher=ObserverPublisher(True,self.temporary.name)
         runtime=SimpleNamespace(verification=True,state=lambda:'running',stop=Mock(),panic=Mock(),thread=None,
-                                error='',stop_requested=threading.Event(),profile=Path(self.temporary.name))
+                                error='',stop_requested=threading.Event(),profile=Path(self.temporary.name),engine=SimpleNamespace())
         host=BackendHost(settings,publisher,runtime,[])
         try:
             with patch.object(host.bot,'close',return_value=False):
@@ -121,7 +121,7 @@ class BackendTests(unittest.TestCase):
         original = self.path.read_bytes()
         publisher = ObserverPublisher(True, self.temporary.name)
         runtime = SimpleNamespace(verification=True, state=Mock(return_value='stopped'), start=Mock(return_value=True),
-                                  stop=Mock(), panic=Mock(), thread=None, error='', stop_requested=threading.Event(),profile=Path(self.temporary.name))
+                                  stop=Mock(), panic=Mock(), thread=None, error='', stop_requested=threading.Event(),profile=Path(self.temporary.name),engine=SimpleNamespace())
         host = BackendHost(settings, publisher, runtime, [{'id': 0, 'label': 'Synthetic input'}])
         self.addCleanup(host.close)
         runtime.start.assert_not_called()
@@ -143,7 +143,7 @@ class BackendTests(unittest.TestCase):
         self.path.write_text(json.dumps(values))
         publisher = ObserverPublisher(True, self.temporary.name)
         runtime = SimpleNamespace(verification=True, state=Mock(return_value='stopped'), start=Mock(),
-                                  stop=Mock(), panic=Mock(), thread=None, error='', stop_requested=threading.Event(),profile=Path(self.temporary.name))
+                                  stop=Mock(), panic=Mock(), thread=None, error='', stop_requested=threading.Event(),profile=Path(self.temporary.name),engine=SimpleNamespace())
         host = BackendHost(settings, publisher, runtime, [{'id': 0, 'label': 'Synthetic input'}])
         self.addCleanup(host.close)
         import datetime
@@ -156,7 +156,7 @@ class BackendTests(unittest.TestCase):
     def test_host_boot_never_starts_recognition_and_close_stops_only_owned_runtime(self):
         publisher = ObserverPublisher(True, self.temporary.name)
         runtime = SimpleNamespace(verification=True, state=Mock(return_value='stopped'), start=Mock(return_value=True),
-                                  stop=Mock(), panic=Mock(), thread=None, error='', stop_requested=threading.Event(),profile=Path(self.temporary.name))
+                                  stop=Mock(), panic=Mock(), thread=None, error='', stop_requested=threading.Event(),profile=Path(self.temporary.name),engine=SimpleNamespace())
         host = BackendHost(settings, publisher, runtime, [{'id': 0, 'label': 'Synthetic input'}])
         self.addCleanup(publisher.close)
         runtime.start.assert_not_called()
@@ -172,7 +172,7 @@ class BackendTests(unittest.TestCase):
         publisher = ObserverPublisher(True, self.temporary.name)
         runtime = SimpleNamespace(verification=True, state=Mock(return_value='stopped'), start=Mock(),
                                   stop=Mock(), panic=Mock(), thread=None, error='', stop_requested=threading.Event(),
-                                  profile=Path(self.temporary.name))
+                                  profile=Path(self.temporary.name),engine=SimpleNamespace())
         host = BackendHost(settings, publisher, runtime, [{'id': 2, 'label': 'MacBook Air Microphone'}])
         self.addCleanup(host.close)
         self.assertFalse(host.start())
@@ -182,7 +182,7 @@ class BackendTests(unittest.TestCase):
     def test_unexpected_start_error_never_exports_raw_exception(self):
         publisher = ObserverPublisher(True, self.temporary.name)
         runtime = SimpleNamespace(verification=True, state=Mock(return_value='stopped'), start=Mock(side_effect=ValueError('private-key')),
-                                  stop=Mock(), panic=Mock(), thread=None, error='', stop_requested=threading.Event(),profile=Path(self.temporary.name))
+                                  stop=Mock(), panic=Mock(), thread=None, error='', stop_requested=threading.Event(),profile=Path(self.temporary.name),engine=SimpleNamespace())
         host = BackendHost(settings, publisher, runtime, [{'id': 0, 'label': 'Synthetic input'}])
         self.addCleanup(host.close)
         with patch('desktop_backend.logging.getLogger') as logger:

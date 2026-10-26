@@ -12,6 +12,10 @@ const { OutlineOutput } = require('./outline-output.cjs');
 const { iconPath, applyThemeIcon } = require('./theme-icons.cjs');
 const fs = require('node:fs');
 const updates = require('./update-service.cjs');
+const { createWebApi } = require('./web-api.cjs');
+const { createWebServer } = require('./web-server.cjs');
+let remoteServer;
+let remoteStarting;
 
 app.setName('VerseView Detector');
 // Keep the existing desktop profile so upgrades retain settings, sessions and keys.
@@ -206,7 +210,7 @@ ipcMain.handle('preview:profile-transfer',async(event,sessionId,revision,kind,in
   return require('./profile-transfer.cjs').importProfile({reader:observer,manager,commands,sessionId,revision,kind,includeCredentials,chooseFile:o=>dialog.showOpenDialog(window,o)});
 });
 ipcMain.handle('preview:operator', (event, sessionId, action, value) => {
-  if(!trusted(event)||!['list_sessions','preview_session','resume_saved','save_session','set_worship','emergency_save','set_context','verse_preview','chapter_browse','send_reference','preview_suggestion','dismiss_suggestion','clear_suggestions','clear_history','grid_preview', 'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear', 'clear_memory', 'new_session'].includes(action))throw new Error('Invalid operator request');
+  if(!trusted(event)||!['list_sessions','preview_session','resume_saved','save_session','set_worship','set_ask_before_sending','emergency_save','set_context','verse_preview','chapter_browse','send_reference','preview_suggestion','dismiss_suggestion','clear_suggestions','clear_history','grid_preview', 'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear', 'clear_memory', 'new_session'].includes(action))throw new Error('Invalid operator request');
   return commands.submit(sessionId,action,undefined,undefined,undefined,undefined,undefined,value);
 });
 ipcMain.handle('preview:window-pin', (event, enabled) => {
@@ -265,6 +269,9 @@ ipcMain.handle('preview:backend-state', event => {
 });
 ipcMain.handle('preview:launch-backend', async event => {
   if (!trusted(event)) throw new Error('Untrusted preview sender');
+  return launchOwnedBackend();
+});
+async function launchOwnedBackend() {
   const result = await manager.launch();
   if (result.status === 'ready') {
     useObserverDirectory(path.join(backendProfile, 'Observer'));
@@ -276,7 +283,7 @@ ipcMain.handle('preview:launch-backend', async event => {
     }
   }
   return result;
-});
+}
 ipcMain.handle('preview:close-backend', async event => {
   if (!trusted(event)) throw new Error('Untrusted preview sender');
   return manager.close();
@@ -292,6 +299,30 @@ function updateIcon() {
   catch (error) {
     nativeIcon = { theme: iconTheme, error: error.message };
     console.warn('Theme icon unavailable:', error.message);
+  }
+}
+
+async function openRemote(lan = false) {
+  try {
+    if (remoteStarting) await remoteStarting;
+    if (remoteServer && remoteServer.lan !== lan) { await remoteServer.close(); remoteServer = null; }
+    if (!remoteServer) {
+      const api = createWebApi({ observer, commands, manager, launchBackend: launchOwnedBackend,
+        outlineOutput, version: app.getVersion() });
+      // Isolated QA instances can use a free port without disrupting an
+      // operator's existing localhost dashboard and owned backend.
+      const port = qa && process.env.VV_REMOTE_TEST_PORT !== undefined ? Number(process.env.VV_REMOTE_TEST_PORT) : 8787;
+      remoteStarting = createWebServer({ api, lan, port });
+      try { remoteServer = await remoteStarting; } finally { remoteStarting = null; }
+    }
+    await shell.openExternal(remoteServer.urls[0]);
+    if (lan) await dialog.showMessageBox(window, { type: 'info', title: 'VerseView Remote',
+      message: 'Open a pairing link on another device on the same network.',
+      detail: remoteServer.urls.slice(1).join('\n') + '\n\nKeep these links private. Use a trusted private network; HTTP is not encrypted.',
+      buttons: ['Done'], noLink: true });
+  } catch (error) {
+    dialog.showErrorBox('VerseView Remote', error.code === 'EADDRINUSE'
+      ? 'Port 8787 is already in use. Stop the other browser server and try again.' : 'The browser dashboard could not open. Check the local server and try again.');
   }
 }
 
@@ -333,6 +364,12 @@ app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : [{ label: 'File', submenu: [{ role: 'quit' }] }]),
     { role: 'editMenu' },
+    { label: 'Remote', submenu: [
+      { label: 'Open browser dashboard', click: () => openRemote(false) },
+      { label: 'Share dashboard on local network', click: () => openRemote(true) },
+      { type: 'separator' },
+      { label: 'Stop browser server', click: async () => { if (remoteStarting) await remoteStarting; await remoteServer?.close(); remoteServer = null; } }
+    ] },
     { label: 'View', submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
       { type: 'separator' }, { role: 'togglefullscreen' }] },
     { role: 'windowMenu' }
@@ -345,6 +382,8 @@ app.whenReady().then(() => {
 nativeTheme.on('updated', updateBackdrop);
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
+  // Stop accepting browser commands as the app begins its existing shutdown.
+  void remoteServer?.close(); remoteServer = null;
   outlineOutput?.close();
   if (quitting) { observer.stop(); return; }
   if (!manager.child) { observer.stop(); return; }
