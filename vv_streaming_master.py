@@ -6442,6 +6442,11 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
             if is_blocked:
                 _delivery_event(candidate_id, verse, "PARSER", _safe_stream_role(), "parser_guard",
                                 "SUPPRESSED", blocked_reason, guard="false_positive_protection")
+                # An invalid full reference is not a contextual verse request.
+                # Reusing its number with the sermon anchor can present a different
+                # passage (recorded Matthew 15:90 -> Psalm 44:90).
+                if blocked_reason == "Reference is out of range" and ":" in verse:
+                    return False
             if not is_blocked:
                 logger.info(f"🔍 PARSER: {verse} ({int(confidence*100)}% Acc)")
                 deliver_verse(verse, controller, bypass_cooldown=False, confidence=confidence, source="PARSER", candidate_id=candidate_id)

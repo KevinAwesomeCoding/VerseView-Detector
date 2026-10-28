@@ -414,6 +414,51 @@ class DeliveryTests(unittest.TestCase):
         self.ctrl.driver.execute_script.assert_not_called()
         self.assertTrue(self.events('INVALID'))
 
+    def test_out_of_range_full_reference_cannot_fall_back_to_sermon_anchor(self):
+        # Oct 25 18-38-53 log, lines 2555/2610-2620. The book and
+        # number arrive in separate STT chunks but reach the hybrid parser together.
+        cases = (
+            ('Matthew fifteen verse ninety. There it says, for out of the heart comes evil thoughts, murder, and', 'Matthew 15:90', '44'),
+            # Keep this independent of the existing Psalm alias validation fix:
+            # verse 26 is valid in Psalm 44, but not in Matthew 1.
+            ('Matthew chapter one verse twenty six', 'Matthew 1:26', '44'),
+        )
+        for text, rejected, chapter in cases:
+            with self.subTest(text=text), patch.object(engine, 'normalize_numbers_only', engine.norm_eng), patch.object(engine, '_get_contextual_anchor', return_value=('Psalm', chapter, '2')):
+                engine.current_book, engine.current_chapter, engine.current_verse = 'Psalm', chapter, '2'
+                engine._delivery_events.clear()
+                self.assertEqual(engine.parse_eng(text), [rejected])
+                self.assertFalse(engine.detect_verse_hybrid(text, self.ctrl, parser=engine.parse_eng))
+                self.assertEqual([(e['reference'], e['reason']) for e in self.events('SUPPRESSED')],
+                                 [(rejected, 'Reference is out of range')])
+                self.assertFalse(any(e['source'] == 'CONTEXTUAL' for e in self.events()))
+                self.ctrl.driver.execute_script.assert_not_called()
+                self.assertEqual(self.ctrl.history, {})
+
+    def test_recorded_cross_references_survive_unrelated_chapter_high_water(self):
+        for anchor, high_chapter, text, expected in (
+            ('Psalm', '25', 'Matthew chapter twelve verse thirty five', 'Matthew 12:35'),
+            ('Proverbs', '18', 'Ecclesiastes chapter seven verse nine. Be not quick in your spirit', 'Ecclesiastes 7:9'),
+            ('Matthew', '40', 'Hebrews chapter thirteen verses seven and seventeen', 'Hebrews 13:7'),
+        ):
+            with self.subTest(text=text), patch.object(engine, 'normalize_numbers_only', engine.norm_eng):
+                engine.current_book, engine.current_chapter = anchor, high_chapter
+                engine._session_verse_high_water.clear()
+                engine._session_verse_high_water[f'{anchor} {high_chapter}'] = 1
+                ctrl = self.controller()
+                engine._delivery_events.clear()
+                self.assertTrue(engine._detect_explicit_reference(text, ctrl, parser=engine.parse_eng))
+                self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], expected)
+
+    def test_recorded_job_time_phrase_remains_suppressed(self):
+        text = 'When when my when my job is last last two years ago,'
+        with patch.object(engine, 'normalize_numbers_only', engine.norm_hindi):
+            self.assertIn('Job 2', engine.parse_hindi(text))
+            engine.detect_verse_hybrid(text, self.ctrl, parser=engine.parse_hindi)
+        self.assertTrue(any(e['reference'] == 'Job 2' and e['reason'] == 'Number belongs to a time or people phrase'
+                            for e in self.events('SUPPRESSED')))
+        self.ctrl.driver.execute_script.assert_not_called()
+
     def test_chapter_only_does_not_report_delivery(self):
         self.assertFalse(self.send('John 3'))  # context update is not delivery
         self.ctrl.driver.execute_script.assert_not_called()
