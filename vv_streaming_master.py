@@ -7653,6 +7653,18 @@ def create_transcript_handler(controller, is_secondary: bool, tag: str, parser):
         if _drop_if_degenerate(sentence, tag):
             return
 
+        detected_language = (metadata or {}).get("language_code")
+        if detected_language:
+            confidence = (metadata or {}).get("language_confidence")
+            confidence_text = (
+                f" ({confidence:.0%})"
+                if isinstance(confidence, (int, float)) else ""
+            )
+            logger.info(
+                f"🌐 {tag} AssemblyAI detected language: "
+                f"{detected_language}{confidence_text}"
+            )
+
         logger.info(f"📝 {tag} {sentence}", extra=_tx_extra)
         if is_secondary:
             full_sermon_transcript_secondary += " " + sentence.strip()
@@ -7979,7 +7991,7 @@ def build_stt_provider(
     if engine_name == "assemblyai":
         return AssemblyAIProvider({
             "api_key":     ASSEMBLYAI_API_KEY,
-            "language":    (SECONDARY_LANGUAGE or "en") if is_secondary else AAI_LANGUAGE,
+            "language":    SECONDARY_AAI_LANGUAGE if is_secondary else AAI_LANGUAGE,
             "turn_cutoff": AAI_TURN_CUTOFF_SEC,
             "rate":        RATE,
             "chunk":       CHUNK,
@@ -8169,9 +8181,9 @@ async def main():
         _engine_label = "Sarvam AI (Malayalam)"
     elif STT_ENGINE == "assemblyai":
         _engine_label = (
-            "AssemblyAI Universal-3 Multilingual"
-            if AAI_LANGUAGE in ("hi", "ml", "multi")
-            else "AssemblyAI Universal-3 Pro"
+            "AssemblyAI-STT-3.7 Realtime (language ID)"
+            if AAI_LANGUAGE == "multi"
+            else "AssemblyAI-STT-3.7 Realtime"
         )
     elif STT_ENGINE == "gladia":
         _engine_label = "Gladia"
