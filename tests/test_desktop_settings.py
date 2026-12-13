@@ -246,9 +246,9 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.gui.mic_var.get(), '[2] USB test microphone')
 
     def test_catalog_supported_combinations(self):
-        self.assertNotIn('deepgram', providers_for('ml'))
+        self.assertIn('deepgram', providers_for('ml'))
         self.assertIn('gcp', providers_for('ml'))
-        self.assertNotIn('assemblyai_pro', providers_for('hi'))
+        self.assertIn('assemblyai_pro', providers_for('hi'))
         self.assertIn('assemblyai_multilingual', providers_for('multi'))
 
 

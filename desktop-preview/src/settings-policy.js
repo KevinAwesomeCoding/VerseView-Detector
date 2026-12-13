@@ -5,9 +5,9 @@
   const session = typeof module !== 'undefined' && module.exports ? require('./session-policy.js') : root.sessionPolicy;
   const options = typeof module !== 'undefined' && module.exports ? require('./options-policy.js') : root.optionsPolicy;
   const languages = { English: 'en', Malayalam: 'ml', Hindi: 'hi', 'Multi-Language': 'multi' };
-  const providers = { deepgram: 'Deepgram', sarvam: 'Sarvam AI', assemblyai_pro: 'AssemblyAI (Universal-3 Pro)',
-    assemblyai_multilingual: 'AssemblyAI (Universal-3 Multilingual)', gladia: 'Gladia', gcp: 'Google Cloud STT', local_whisper: 'Local Whisper' };
-  const bibles = ['KJV', 'WEB', 'ASV', 'NET', 'NLT', 'NIV', 'ESV', 'NASB', 'NKJV', 'AMP', 'CSB', 'MSG', 'OEB', 'WEBBE'];
+  const providers = { deepgram: 'Deepgram', sarvam: 'Sarvam AI', assemblyai_pro: 'AssemblyAI (STT-3.7 Realtime)',
+    assemblyai_multilingual: 'AssemblyAI (STT-3.7 Realtime + language ID)', gladia: 'Gladia', gcp: 'Google Cloud STT', local_whisper: 'Local Whisper' };
+  const bibles = ['KJV', 'WEB', 'ASV', 'NET', 'NLT', 'NIV', 'ESV', 'NASB', 'NKJV', 'AMP', 'CSB', 'MSG', 'OEB', 'WEBBE', 'BSB'];
   const detectionDefaults = {confidence: .75, manual_confirm: true, verify: true, verse_interrupt: false, spoken_numeral_mode: false, smart_amen: true, auto_clear_verse: true, auto_clear_verse_seconds: 60, auto_save_notes: true};
   const watcherDefaults = {watcher_enabled:false,watcher_provider:'groq',watcher_batch_interval:5,watcher_auto_confidence:.85,watcher_passive_confidence:.60,watcher_window_lines:10,watcher_window_seconds:40,watcher_cooldown:60};
   const watcherProviders={groq:'Groq',cerebras:'Cerebras',mistral:'Mistral',local:'Local LLM'};
@@ -16,8 +16,8 @@
   function providersFor(language) {
     const allowed = ['deepgram', 'gladia', 'gcp', 'local_whisper'];
     if (['ml', 'hi'].includes(language)) allowed.splice(1, 0, 'sarvam');
-    if (language === 'ml') allowed.splice(0, 1);
     if (language === 'en') allowed.splice(1, 0, 'assemblyai_pro', 'assemblyai_multilingual');
+    if (language === 'hi') allowed.splice(1, 0, 'assemblyai_pro');
     if (language === 'multi') allowed.splice(1, 0, 'assemblyai_multilingual');
     return allowed;
   }

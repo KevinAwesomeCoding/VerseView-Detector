@@ -51,6 +51,17 @@ HELLOAO_BOOK_IDS = {
     "3 john": "3JN", "jude": "JUD", "revelation": "REV",
 }
 
+# HelloAO uses translation IDs rather than the short labels exposed in the UI.
+# Keep only verified public-domain aliases here; unknown labels retain the
+# legacy uppercase path behavior for callers using other catalog IDs.
+HELLOAO_TRANSLATION_IDS = {
+    "kjv": "eng_kjv",
+    "web": "ENGWEBP",
+    "asv": "eng_asv",
+    "webbe": "eng_webpb",
+    "bsb": "BSB",
+}
+
 # ── Translation routing ──
 # Maps user-selected translation → which APIs support it
 TRANSLATION_APIS = {
@@ -68,7 +79,21 @@ TRANSLATION_APIS = {
     "nkjv": ["helloao"],
     "csb":  ["helloao"],
     "msg":  ["helloao"],
+    "bsb":  ["helloao"],
 }
+
+_HELLOAO_NON_BODY_CONTENT_TYPES = frozenset({
+    "heading", "verse_number", "footnote", "note", "cross_reference",
+    "poetry_indent", "line_break", "hebrew_subtitle",
+})
+
+
+def _helloao_is_non_body_item(item: dict) -> bool:
+    item_type = item.get("type")
+    return (
+        isinstance(item_type, str)
+        and item_type in _HELLOAO_NON_BODY_CONTENT_TYPES
+    )
 
 
 def _parse_ref(ref: str):
@@ -135,20 +160,21 @@ def _fetch_helloao(ref: str, translation: str) -> str | None:
     if not book_id:
         return None
     tl = translation.upper()
+    translation_id = HELLOAO_TRANSLATION_IDS.get(
+        translation.lower(), translation.upper()
+    )
     try:
-        url = f"https://bible.helloao.org/api/{tl}/{book_id}/{chapter}.json"
+        url = f"https://bible.helloao.org/api/{translation_id}/{book_id}/{chapter}.json"
         r   = requests.get(url, timeout=TIMEOUT, verify=certifi.where())
         if r.status_code == 200:
             data     = r.json()
-            verses   = data.get("chapter", {}).get("verses", [])
+            chapter  = data.get("chapter", {})
+            verses   = _helloao_chapter_verses(chapter)
             verse_int = int(verse)
             for v in verses:
                 if v.get("number") == verse_int:
-                    text = " ".join(
-                        item.get("text", "")
-                        for item in v.get("content", [])
-                        if isinstance(item, dict)
-                    ).strip()
+                    content = v.get("content", [])
+                    text = _parse_helloao_verse_content(content)
                     if text:
                         logger.debug(f"✅ helloao: {ref} [{tl}]")
                         return text
@@ -216,26 +242,68 @@ def fetch_verse(ref: str, translation: str = "kjv") -> str | None:
     return None
 
 
-def _parse_helloao_verse_content(content: list) -> str:
+def _parse_helloao_verse_content(content: list | tuple | dict | str | None) -> str:
     """Extract plain text from a helloao verse content array.
-    Items can be dicts with 'text' key, dicts with other keys (headings, verse
-    numbers, footnote markers), or raw strings — we only want the spoken text."""
+    Items can be plain strings or dicts with a 'text' key. Formatting markers,
+    inline headings, and footnote references do not contain verse body text and
+    are skipped.
+    If no recognized body text exists, retain the legacy fallback to any text
+    field so unfamiliar API content types do not make a valid verse disappear."""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, dict):
+        content = (content,)
+    if not isinstance(content, (list, tuple)):
+        return ""
     parts = []
     for item in content:
         if isinstance(item, str):
-            # raw string node — usually whitespace, skip
+            if item.strip():
+                parts.append(item.strip())
             continue
         if not isinstance(item, dict):
             continue
         # Only accept items whose sole or primary purpose is body text
-        item_type = item.get("type", "")
-        if item_type in ("heading", "verse_number", "footnote", "note",
-                         "cross_reference", "poetry_indent"):
+        if _helloao_is_non_body_item(item):
             continue
-        t = item.get("text", "").strip()
+        raw_text = item.get("text", "")
+        if not isinstance(raw_text, str):
+            continue
+        t = raw_text.strip()
         if t:
             parts.append(t)
-    return " ".join(parts).strip()
+    if parts:
+        return " ".join(parts).strip()
+    return " ".join(
+        item["text"] for item in content
+        if isinstance(item, dict)
+        and not _helloao_is_non_body_item(item)
+        and isinstance(item.get("text"), str)
+        and item["text"].strip()
+    ).strip()
+
+
+def _helloao_chapter_verses(chapter: dict) -> list[dict]:
+    """Read verse rows from either HelloAO chapter response layout.
+
+    Older responses exposed ``chapter.verses``. The documented standard API
+    uses ``chapter.content`` with verse objects interleaved with headings and
+    line breaks, so retain both layouts while ignoring non-verse entries.
+    """
+    if not isinstance(chapter, dict):
+        return []
+    verses = chapter.get("verses")
+    if isinstance(verses, list):
+        rows = [item for item in verses if isinstance(item, dict)]
+        if rows:
+            return rows
+    content = chapter.get("content")
+    if not isinstance(content, list):
+        return []
+    return [
+        item for item in content
+        if isinstance(item, dict) and item.get("type") == "verse"
+    ]
 
 
 def _fetch_chapter_helloao(book: str, chapter: str, translation: str) -> list:
@@ -243,22 +311,20 @@ def _fetch_chapter_helloao(book: str, chapter: str, translation: str) -> list:
     if not book_id:
         return []
     tl = translation.upper()
+    translation_id = HELLOAO_TRANSLATION_IDS.get(
+        translation.lower(), translation.upper()
+    )
     try:
-        url = f"https://bible.helloao.org/api/{tl}/{book_id}/{chapter}.json"
+        url = f"https://bible.helloao.org/api/{translation_id}/{book_id}/{chapter}.json"
         r   = requests.get(url, timeout=10, verify=certifi.where())
         if r.status_code != 200:
             logger.debug(f"fetch_chapter helloao: HTTP {r.status_code} [{tl}]")
             return []
-        verses  = r.json().get("chapter", {}).get("verses", [])
+        chapter = r.json().get("chapter", {})
+        verses  = _helloao_chapter_verses(chapter)
         result  = []
         for v in verses:
             text = _parse_helloao_verse_content(v.get("content", []))
-            if not text:
-                # second pass — just grab any "text" field regardless of type
-                text = " ".join(
-                    item.get("text", "") for item in v.get("content", [])
-                    if isinstance(item, dict) and item.get("text", "").strip()
-                ).strip()
             if text:
                 result.append({"num": v.get("number"), "text": text})
         return result

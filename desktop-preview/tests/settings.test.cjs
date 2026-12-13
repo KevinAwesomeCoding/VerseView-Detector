@@ -35,9 +35,9 @@ test('settings decoder drops arbitrary fields and invalid URLs', () => {
   assert.equal(policy.decode({ revision: '../../settings', values, devices: [] }), null);
 });
 test('supported provider options depend on language', () => {
-  assert.equal(policy.providersFor('ml').includes('deepgram'), false);
+  assert.equal(policy.providersFor('ml').includes('deepgram'), true);
   assert.equal(policy.providersFor('ml').includes('gcp'), true);
-  assert.equal(policy.providersFor('hi').includes('assemblyai_pro'), false);
+  assert.equal(policy.providersFor('hi').includes('assemblyai_pro'), true);
   assert.equal(policy.providersFor('multi').includes('assemblyai_multilingual'), true);
 });
 function setup(t) {

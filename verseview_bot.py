@@ -405,7 +405,7 @@ class VerseViewApp(ctk.CTk):
         self.bible_var, self.bible_menu = add_option([
             "KJV", "WEB", "ASV", "NET", "NLT",
             "NIV", "ESV", "NASB", "NKJV", "AMP",
-            "CSB", "MSG", "OEB", "WEBBE",
+            "CSB", "MSG", "OEB", "WEBBE", "BSB",
         ])
 
 
@@ -1530,10 +1530,10 @@ class VerseViewApp(ctk.CTk):
 
 
             missing = []
-            if not s["deepgram_api_key"] and self._lang_code() != "ml":
+            # This legacy window has no provider selector; configure() uses
+            # Deepgram's default for every language, including Malayalam.
+            if not s["deepgram_api_key"]:
                 missing.append("Deepgram API Key")
-            if not s["sarvam_api_key"] and self._lang_code() == "ml":
-                missing.append("Sarvam API Key")
             if missing:
                 mb.showwarning("Missing Keys", f"Please enter in Advanced Settings:\n\n{chr(10).join(missing)}")
                 self._append_log(f"⚠️ Missing keys: {', '.join(missing)}")

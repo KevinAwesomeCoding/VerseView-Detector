@@ -27,7 +27,7 @@ import settings as cfg  # type: ignore
 import vv_streaming_master as engine  # type: ignore
 import session_state as _session  # type: ignore
 from desktop_control import DesktopControl
-from desktop_settings import DesktopSettings, GuiSettings
+from desktop_settings import DesktopSettings, GuiSettings, provider_labels_for
 import observer_feed
 from live_points_app import LivePointsController  # type: ignore
 try:
@@ -697,23 +697,12 @@ class VerseViewApp(ctk.CTk):
 
         def _on_lang_changed(val):
             is_ml    = val == "Malayalam"
-            is_hi    = val == "Hindi"
-            is_multi = val == "Multi-Language"
             self.ml_raw_cb.configure(state="normal" if is_ml else "disabled")
             self.ml_translit_cb.configure(state="normal" if is_ml else "disabled")
 
-            # AssemblyAI streaming only supports EN/ES/DE/FR/IT/PT.
-            # Malayalam uses Sarvam only.
-            # Hindi can use Deepgram (Nova-3) or Sarvam AI — user picks in STT Engine.
-            # Multi-Language can only use the Multilingual model.
-            if is_ml:
-                new_opts = ["Sarvam AI", "Gladia", "Google Cloud STT", "Local Whisper"]
-            elif is_hi:
-                new_opts = ["Deepgram", "Sarvam AI", "Gladia", "Google Cloud STT", "Local Whisper"]
-            elif is_multi:
-                new_opts = ["Deepgram", "AssemblyAI (Universal-3 Multilingual)", "Gladia", "Google Cloud STT", "Local Whisper"]
-            else:
-                new_opts = ["Deepgram", "AssemblyAI (Universal-3 Pro)", "AssemblyAI (Universal-3 Multilingual)", "Gladia", "Google Cloud STT", "Local Whisper"]
+            # Deepgram Nova-3 supports Malayalam alongside Sarvam.
+            # Shared settings policy excludes providers unsupported for a language.
+            new_opts = provider_labels_for(val)
 
             self.stt_engine_menu.configure(values=new_opts)
             # Reset to the first (default) option for the new language
@@ -727,8 +716,8 @@ class VerseViewApp(ctk.CTk):
         sep_label("STT Engine")
         self.stt_engine_var, self.stt_engine_menu = add_option([
             "Deepgram",
-            "AssemblyAI (Universal-3 Pro)",
-            "AssemblyAI (Universal-3 Multilingual)",
+            "AssemblyAI (STT-3.7 Realtime)",
+            "AssemblyAI (STT-3.7 Realtime + language ID)",
             "Gladia",
             "Google Cloud STT",
             "Local Whisper",
@@ -761,7 +750,7 @@ class VerseViewApp(ctk.CTk):
         self.bible_var, self.bible_menu = add_option([
             "KJV", "WEB", "ASV", "NET", "NLT",
             "NIV", "ESV", "NASB", "NKJV", "AMP",
-            "CSB", "MSG", "OEB", "WEBBE",
+            "CSB", "MSG", "OEB", "WEBBE", "BSB",
         ])
 
 
@@ -1385,22 +1374,15 @@ class VerseViewApp(ctk.CTk):
         self.sec_engine_menu = ctk.CTkOptionMenu(
             sec_sub,
             variable=self.sec_engine_var,
-            values=["Deepgram", "AssemblyAI (Universal-3 Pro)", "AssemblyAI (Universal-3 Multilingual)", "Google Cloud STT"],
+            values=["Deepgram", "AssemblyAI (STT-3.7 Realtime)", "AssemblyAI (STT-3.7 Realtime + language ID)", "Google Cloud STT"],
             state="disabled",
         )
         self.sec_engine_menu.grid(row=1, column=1, sticky="ew", pady=PAD_XS)
 
         def _on_sec_lang_changed(val):
             """Swap secondary engine options when secondary language changes.
-            AssemblyAI streaming only supports EN/ES/DE/FR/IT/PT."""
-            if "Malayalam" in val:
-                new_opts = ["Sarvam AI", "Google Cloud STT"]
-            elif val == "Hindi":
-                new_opts = ["Deepgram", "Google Cloud STT"]
-            elif val == "Multi-Language":
-                new_opts = ["Deepgram", "AssemblyAI (Universal-3 Multilingual)", "Google Cloud STT"]
-            else:
-                new_opts = ["Deepgram", "AssemblyAI (Universal-3 Pro)", "AssemblyAI (Universal-3 Multilingual)", "Google Cloud STT"]
+            AssemblyAI-STT-3.7 Realtime does not list Malayalam support."""
+            new_opts = provider_labels_for(val)
             self.sec_engine_menu.configure(values=new_opts)
             self.sec_engine_var.set(new_opts[0])
             self._update_log_headers()
@@ -1448,7 +1430,7 @@ class VerseViewApp(ctk.CTk):
         ).grid(row=rr, column=1, sticky="ew", padx=(PAD_S, PAD_M), pady=(PAD_S, PAD_M))
 
         # ── API Keys ──
-        card = self._section_card(f, "API Keys")
+        card = self._section_card(f, "API Keys & Endpoints")
         key_fields = [
             ("Deepgram Key",              "dg_key_entry"),
             ("Cerebras API Key",          "cb_key_entry"),
@@ -1458,6 +1440,7 @@ class VerseViewApp(ctk.CTk):
             ("Sarvam Key",                "sv_key_entry"),
             ("Sarvam API Key (Backup / Personal)", "sv_key_backup_entry"),
             ("AssemblyAI Key",            "aai_key_entry"),
+            ("Gladia API Base URL",        "gladia_api_url_entry"),
             ("Gladia API Key",            "gladia_key_entry"),
             ("GCP Credentials Path",      "gcp_path_entry"),
             ("Local Whisper Endpoint",    "whisper_url_entry"),
@@ -1467,7 +1450,13 @@ class VerseViewApp(ctk.CTk):
         ]
         for j, (lbl, attr) in enumerate(key_fields):
             setattr(self, attr, self._card_field(
-                card, j, lbl, show="•", width=200, placeholder="Paste key here"))
+                card, j, lbl, show="" if attr == "gladia_api_url_entry" else "•", width=200,
+                placeholder=(
+                    "Blank = managed server"
+                    if attr == "whisper_url_entry" else
+                    "https://eu.api.gladia.io (or your workspace region)"
+                    if attr == "gladia_api_url_entry" else "Paste key here"
+                )))
 
         # ── Google Cloud Credentials ──
         # The path field above accepts a raw path (backward compatible), but the
@@ -2026,20 +2015,12 @@ class VerseViewApp(ctk.CTk):
             lang_map = {"en": "English", "ml": "Malayalam", "hi": "Hindi", "multi": "Multi-Language"}
             _sec_label = lang_map.get(saved_sec_lang, "English")
             self.sec_lang_var.set(_sec_label)
-            # Sync secondary engine dropdown options — AAI not allowed for ml/hi
-            if saved_sec_lang == "ml":
-                self.sec_engine_menu.configure(values=["Sarvam AI", "Google Cloud STT"])
-            elif saved_sec_lang == "hi":
-                self.sec_engine_menu.configure(values=["Deepgram", "Google Cloud STT"])
-            elif saved_sec_lang == "multi":
-                self.sec_engine_menu.configure(values=["Deepgram", "AssemblyAI (Universal-3 Multilingual)", "Google Cloud STT"])
-            else:
-                self.sec_engine_menu.configure(values=["Deepgram", "AssemblyAI (Universal-3 Pro)", "AssemblyAI (Universal-3 Multilingual)", "Google Cloud STT"])
+            self.sec_engine_menu.configure(values=provider_labels_for(saved_sec_lang))
         saved_sec_engine = s.get("secondary_stt_engine", "deepgram")
         _sec_engine_label_map = {
-            "assemblyai_pro":           "AssemblyAI (Universal-3 Pro)",
-            "assemblyai_multilingual":  "AssemblyAI (Universal-3 Multilingual)",
-            "assemblyai":               "AssemblyAI (Universal-3 Pro)",  # backward compat
+            "assemblyai_pro":           "AssemblyAI (STT-3.7 Realtime)",
+            "assemblyai_multilingual":  "AssemblyAI (STT-3.7 Realtime + language ID)",
+            "assemblyai":               "AssemblyAI (STT-3.7 Realtime)",  # backward compat
             "sarvam":                   "Sarvam AI",
             "gladia":                   "Gladia",
             "gcp":                      "Google Cloud STT",
@@ -2056,25 +2037,15 @@ class VerseViewApp(ctk.CTk):
 
         # STT Engine — must restore dropdown options first based on saved language
         saved_lang_code = self._lang_code()
-        if saved_lang_code == "ml":
-            self.stt_engine_menu.configure(values=["Sarvam AI"])
-        elif saved_lang_code == "hi":
-            self.stt_engine_menu.configure(values=["Deepgram", "Sarvam AI"])
-        elif saved_lang_code == "multi":
-            self.stt_engine_menu.configure(values=["Deepgram", "AssemblyAI (Universal-3 Multilingual)"])
-        else:
-            self.stt_engine_menu.configure(values=["Deepgram", "AssemblyAI (Universal-3 Pro)", "AssemblyAI (Universal-3 Multilingual)"])
+        self.stt_engine_menu.configure(values=provider_labels_for(saved_lang_code))
         saved_engine = s.get("stt_engine", "deepgram")
-        # Clamp: if a stale engine code was saved for a language that doesn't support it,
-        # silently fall back to the correct default for that language.
+        # Clamp stale AssemblyAI Malayalam settings to a supported provider.
         if saved_engine in ("assemblyai", "assemblyai_pro", "assemblyai_multilingual") and saved_lang_code == "ml":
             saved_engine = "sarvam"
-        elif saved_engine in ("assemblyai", "assemblyai_pro", "assemblyai_multilingual") and saved_lang_code == "hi":
-            saved_engine = "deepgram"
         engine_label = {
-            "assemblyai_pro":           "AssemblyAI (Universal-3 Pro)",
-            "assemblyai_multilingual":  "AssemblyAI (Universal-3 Multilingual)",
-            "assemblyai":               "AssemblyAI (Universal-3 Pro)",  # backward compat
+            "assemblyai_pro":           "AssemblyAI (STT-3.7 Realtime)",
+            "assemblyai_multilingual":  "AssemblyAI (STT-3.7 Realtime + language ID)",
+            "assemblyai":               "AssemblyAI (STT-3.7 Realtime)",  # backward compat
             "sarvam":                   "Sarvam AI",
             "gladia":                   "Gladia",
             "gcp":                      "Google Cloud STT",
@@ -2150,6 +2121,7 @@ class VerseViewApp(ctk.CTk):
             ("sv_key_entry",       "sarvam_api_key"),
             ("sv_key_backup_entry", "sarvam_api_key_backup"),
             ("aai_key_entry",      "assemblyai_api_key"),
+            ("gladia_api_url_entry", "gladia_api_url"),
             ("gladia_key_entry",   "gladia_api_key"),
             ("gcp_path_entry",     "gcp_credentials_path"),
             ("whisper_url_entry",  "local_whisper_endpoint"),
@@ -2290,6 +2262,7 @@ class VerseViewApp(ctk.CTk):
             "sarvam_api_key":             self.sv_key_entry.get(),
             "sarvam_api_key_backup":      self.sv_key_backup_entry.get(),
             "gladia_api_key":             self.gladia_key_entry.get().strip(),
+            "gladia_api_url":             self.gladia_api_url_entry.get().strip() or "https://eu.api.gladia.io",
             "gcp_credentials_path":       self.gcp_path_entry.get().strip(),
             "local_whisper_endpoint":     self.whisper_url_entry.get().strip(),
             # ── all 3 Discord webhook URLs ──
@@ -2730,7 +2703,9 @@ class VerseViewApp(ctk.CTk):
         """Return the internal engine identifier from the dropdown label."""
         label = self.stt_engine_var.get() if hasattr(self, "stt_engine_var") else "Deepgram"
         if "assemblyai" in label.lower():
-            return "assemblyai_multilingual" if "multilingual" in label.lower() else "assemblyai_pro"
+            return ("assemblyai_multilingual"
+                    if "multilingual" in label.lower() or "language id" in label.lower()
+                    else "assemblyai_pro")
         if "sarvam" in label.lower():
             return "sarvam"
         if "gladia" in label.lower():
@@ -2745,7 +2720,9 @@ class VerseViewApp(ctk.CTk):
         """Return the internal engine identifier for the secondary STT stream."""
         label = self.sec_engine_var.get() if hasattr(self, "sec_engine_var") else "Deepgram"
         if "assemblyai" in label.lower():
-            return "assemblyai_multilingual" if "multilingual" in label.lower() else "assemblyai_pro"
+            return ("assemblyai_multilingual"
+                    if "multilingual" in label.lower() or "language id" in label.lower()
+                    else "assemblyai_pro")
         if "sarvam" in label.lower():
             return "sarvam"
         if "gladia" in label.lower():
@@ -2870,16 +2847,16 @@ class VerseViewApp(ctk.CTk):
             # Secondary language → English
             self.sec_lang_var.set("English")
             self.sec_engine_menu.configure(
-                values=["Deepgram", "AssemblyAI (Universal-3 Pro)", "AssemblyAI (Universal-3 Multilingual)"]
+                values=["Deepgram", "AssemblyAI (STT-3.7 Realtime)", "AssemblyAI (STT-3.7 Realtime + language ID)"]
             )
             # Preserve the user's saved secondary engine if it is valid for English,
             # otherwise fall back to Deepgram.
             s = self._collect_settings()
             saved_sec_engine = s.get("secondary_stt_engine", "deepgram")
             _label_map = {
-                "assemblyai_pro":          "AssemblyAI (Universal-3 Pro)",
-                "assemblyai_multilingual": "AssemblyAI (Universal-3 Multilingual)",
-                "assemblyai":              "AssemblyAI (Universal-3 Pro)",
+                "assemblyai_pro":          "AssemblyAI (STT-3.7 Realtime)",
+                "assemblyai_multilingual": "AssemblyAI (STT-3.7 Realtime + language ID)",
+                "assemblyai":              "AssemblyAI (STT-3.7 Realtime)",
                 "deepgram":                "Deepgram",
             }
             # sarvam is not valid for English secondary; fall back to deepgram
@@ -3032,7 +3009,7 @@ class VerseViewApp(ctk.CTk):
             _sec_lang   = s.get("secondary_language")
 
             # Primary stream key validation
-            if _engine == "deepgram" and _lang_code != "ml":
+            if _engine == "deepgram":
                 if not s["deepgram_api_key"]:
                     missing.append("Deepgram API Key")
             if _engine == "sarvam":
@@ -3054,10 +3031,6 @@ class VerseViewApp(ctk.CTk):
                         "ℹ️ No GCP key file configured — will use Application "
                         "Default Credentials (gcloud ADC) if available."
                     )
-            if _engine == "local_whisper":
-                if not s.get("local_whisper_endpoint"):
-                    missing.append("Local Whisper Endpoint URL")
-
             # Secondary stream key validation
             if s.get("dual_stt_enabled") and _sec_lang:
                 if _sec_engine == "deepgram" and not s["deepgram_api_key"]:
@@ -3076,9 +3049,6 @@ class VerseViewApp(ctk.CTk):
                             "ℹ️ No GCP key file for secondary stream — will use "
                             "Application Default Credentials (gcloud ADC) if available."
                         )
-                if _sec_engine == "local_whisper" and not s.get("local_whisper_endpoint"):
-                    missing.append("Local Whisper Endpoint URL (required for secondary stream)")
-
             if missing:
                 mb.showwarning("Missing Keys", f"Please enter in Advanced Settings:\n\n{chr(10).join(missing)}")
                 self._append_log(f"⚠️ Missing keys: {', '.join(missing)}")
@@ -3104,6 +3074,7 @@ class VerseViewApp(ctk.CTk):
                 sarvam_api_key            = s["sarvam_api_key"],
                 sarvam_api_key_backup     = s.get("sarvam_api_key_backup", ""),
                 gladia_api_key            = s.get("gladia_api_key", ""),
+                gladia_api_url            = s.get("gladia_api_url", "https://eu.api.gladia.io"),
                 gcp_credentials_path      = cfg.resolve_gcp_credentials_path(s),
                 local_whisper_endpoint    = s.get("local_whisper_endpoint", ""),
                 discord_webhook_url       = s["discord_webhook_url"],
@@ -3936,7 +3907,7 @@ class VerseViewApp(ctk.CTk):
         ).pack(pady=(0, 12))
 
     # ══════════════════════════════════════════════════════════════════════════
-    #  CONTEXTUAL VERSE WATCHER — Suggestions panel (Part 2)
+    #  CONTEXTUAL VERSE WATCHER — Suggestions panel
     # ══════════════════════════════════════════════════════════════════════════
     #
     #  Data flow:  engine watcher thread → engine._handle_watcher_suggestion →
@@ -3948,7 +3919,7 @@ class VerseViewApp(ctk.CTk):
     #  schedules; all widget work runs in short after() callbacks on the GUI
     #  thread, exactly like _on_bridge_ready / _bot_log elsewhere in this file.
 
-    # Panel tunables (Part 3 will lift these into settings alongside the watcher's).
+    # UI-only limits for keeping the suggestions panel bounded and current.
     _SUGG_MAX_ROWS   = 6      # hard cap so a long service can't grow the panel
     _SUGG_EXPIRE_SEC = 90     # auto-remove a row this many seconds after it appears
 

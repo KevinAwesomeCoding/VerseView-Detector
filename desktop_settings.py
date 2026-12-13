@@ -12,10 +12,10 @@ import desktop_options
 
 LANGUAGES = {'English': 'en', 'Malayalam': 'ml', 'Hindi': 'hi', 'Multi-Language': 'multi'}
 PROVIDERS = {'deepgram': 'Deepgram', 'sarvam': 'Sarvam AI',
-             'assemblyai_pro': 'AssemblyAI (Universal-3 Pro)',
-             'assemblyai_multilingual': 'AssemblyAI (Universal-3 Multilingual)',
+             'assemblyai_pro': 'AssemblyAI (STT-3.7 Realtime)',
+             'assemblyai_multilingual': 'AssemblyAI (STT-3.7 Realtime + language ID)',
              'gladia': 'Gladia', 'gcp': 'Google Cloud STT', 'local_whisper': 'Local Whisper'}
-BIBLES = ['KJV', 'WEB', 'ASV', 'NET', 'NLT', 'NIV', 'ESV', 'NASB', 'NKJV', 'AMP', 'CSB', 'MSG', 'OEB', 'WEBBE']
+BIBLES = ['KJV', 'WEB', 'ASV', 'NET', 'NLT', 'NIV', 'ESV', 'NASB', 'NKJV', 'AMP', 'CSB', 'MSG', 'OEB', 'WEBBE', 'BSB']
 DETECTION_DEFAULTS = {'confidence': .75, 'manual_confirm': True, 'verify': True,
                       'verse_interrupt': False, 'spoken_numeral_mode': False, 'smart_amen': True,
                       'auto_clear_verse': True, 'auto_clear_verse_seconds': 60, 'auto_save_notes': True}
@@ -62,13 +62,24 @@ def providers_for(language):
     allowed = ['deepgram', 'gladia', 'gcp', 'local_whisper']
     if language in ('ml', 'hi'):
         allowed.insert(1, 'sarvam')
-    if language == 'ml':
-        allowed.remove('deepgram')
     if language == 'en':
         allowed[1:1] = ['assemblyai_pro', 'assemblyai_multilingual']
+    if language == 'hi':
+        allowed.insert(1, 'assemblyai_pro')
     if language == 'multi':
         allowed.insert(1, 'assemblyai_multilingual')
     return allowed
+
+
+def provider_labels_for(language):
+    """Return display labels for the language's accepted GUI providers."""
+    code = LANGUAGES.get(language, language)
+    keys = providers_for(code)
+    if code == 'ml' and 'sarvam' in keys:
+        # Preserve the desktop UI's established Malayalam first choice.
+        keys.remove('sarvam')
+        keys.insert(0, 'sarvam')
+    return [PROVIDERS[key] for key in keys]
 
 
 def valid_url(value):
