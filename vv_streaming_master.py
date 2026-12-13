@@ -5752,6 +5752,39 @@ def _reject_verse_out_of_range(ref: str) -> bool:
         "jude":          [25],
         "revelation":    [20,29,22,11,14,17,17,13,21,11,19,17,18,20,8,21,18,24,21,15,27,21],
     }
+    if translation == "kjv":
+        from bible_metadata import KJV_CHAPTER_SIZES
+        _CHAPTER_VERSE_COUNTS = {**KJV_CHAPTER_SIZES, "psalms": KJV_CHAPTER_SIZES["psalm"]}
+    return _CHAPTER_VERSE_COUNTS
+
+
+def _reject_verse_out_of_range(ref: str) -> bool:
+    """Return True if the verse number in ref exceeds the known maximum for that
+    specific book+chapter, or the longest known Bible chapter as a universal backstop.
+    Logs a rejection line so it is visible in the log without presenting.
+
+    Bug 2 fix: The simple '>200' check was not enough — it let through phantom
+    verses like Isaiah 53:29 (Isaiah 53 has only 12 verses).  A per-chapter table
+    covering every Bible chapter is included so out-of-range verse numbers are
+    caught before they hit the display.
+    """
+    if ":" not in ref:
+        return False
+    try:
+        verse_num = int(ref.rsplit(":", 1)[-1].split()[0])
+        if verse_num > _MAX_VERSE_NUMBER:
+            logger.info(f"🚫 REJECTED: verse number out of range ({ref})")
+            return True
+    except (ValueError, IndexError):
+        return False
+
+    # Per-chapter verse count table (Bug 2 fix).
+    # Format: book_name_lower → [verses_in_ch1, verses_in_ch2, …]
+    # Only books that have been involved in false-positive incidents need to be
+    # listed; unlisted books fall back to the '>200' guard above.
+    _CHAPTER_VERSE_COUNTS = _chapter_verse_counts_for_translation(
+        str(BIBLE_TRANSLATION).lower()
+    )
 
     # Canonicalize the ref's book name (handles "1 Corinthians", "Song of Solomon", etc.)
     try:
@@ -5763,9 +5796,6 @@ def _reject_verse_out_of_range(ref: str) -> bool:
         chap_num    = int(chap_str)
         verse_num   = int(verse_str.split()[0])
 
-        if str(BIBLE_TRANSLATION).lower() == "kjv":
-            from bible_metadata import KJV_CHAPTER_SIZES
-            _CHAPTER_VERSE_COUNTS = {**KJV_CHAPTER_SIZES, "psalms": KJV_CHAPTER_SIZES["psalm"]}
         counts = _CHAPTER_VERSE_COUNTS.get(book_key)
         if counts and 1 <= chap_num <= len(counts):
             max_verse = counts[chap_num - 1]
