@@ -1,38 +1,110 @@
 import asyncio
 import base64
 import logging
+import re
 import time
 
 from .base import STTProvider
-from .utils import open_microphone, teardown_microphone
+from .utils import open_microphone, sleep_or_stop, teardown_microphone
 
 logger = logging.getLogger("VerseViewSTT")
 
 
 # Substrings that signal Sarvam credit/quota exhaustion (case-insensitive).
-_QUOTA_SIGNALS = ("quota", "credit", "limit exceeded", "insufficient", "balance")
+_QUOTA_ERROR_CODES = {
+    "insufficient_quota_error",
+    "seat_budget_exhausted_error",
+}
+_QUOTA_SIGNALS = (
+    "insufficient_quota",
+    "seat_budget_exhausted",
+    "quota exhausted",
+    "quota exceeded",
+    "credit balance",
+    "no credits available",
+)
+
+
+def _error_code(exc):
+    """Return a structured Sarvam error code when an SDK exposes one."""
+    for value in (
+        getattr(exc, "code", None),
+        getattr(exc, "error_code", None),
+    ):
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+
+    for container in (
+        getattr(exc, "body", None),
+        getattr(exc, "data", None),
+        getattr(exc, "error", None),
+        getattr(exc, "response", None),
+    ):
+        if isinstance(container, dict):
+            nested = container.get("error", container)
+            if isinstance(nested, dict):
+                code = nested.get("code") or nested.get("error_code")
+                if isinstance(code, str) and code.strip():
+                    return code.strip().lower()
+        else:
+            code = getattr(container, "code", None)
+            if isinstance(code, str) and code.strip():
+                return code.strip().lower()
+    return None
+
+
+def _status_code(exc):
+    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    if status is None:
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+    try:
+        return int(status)
+    except (TypeError, ValueError):
+        return None
+
+
+def _message_has_status(message: str, status: int) -> bool:
+    return re.search(rf"\b{status}\b", message) is not None
 
 
 def _is_quota_error(exc) -> bool:
     """True when an exception looks like a Sarvam credit/quota exhaustion signal.
 
-    Detects, case-insensitively:
-      • HTTP 402 (Payment Required) / 429 (Too Many Requests) — by status_code
-        attribute or as a substring of the error text (the failed websocket
-        handshake usually embeds the status / body in the exception message)
-      • any of the quota/credit keywords in the exception message
+    Detects HTTP 402 directly and recognizes quota details on HTTP 429. A plain
+    429 can also mean transient rate limiting or model capacity, so it should
+    reconnect with backoff instead of switching API keys.
     """
     msg = str(exc).lower()
-    if any(sig in msg for sig in _QUOTA_SIGNALS):
+    status = _status_code(exc)
+    code = _error_code(exc)
+    if status == 402 or _message_has_status(msg, 402):
         return True
-    if "402" in msg or "429" in msg:
+    if code in _QUOTA_ERROR_CODES:
         return True
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(exc, "status", None)
-    if status in (402, 429):
+    has_quota_detail = any(signal in msg for signal in _QUOTA_SIGNALS)
+    # Sarvam also uses 429 for transient rate limits and model capacity; only
+    # treat that status as a key-quota failure when the response says so.
+    return has_quota_detail and (
+        status in (None, 429) or _message_has_status(msg, 429)
+    )
+
+
+def _is_auth_error(exc) -> bool:
+    """Recognize permanent Sarvam credential/access failures without logging keys."""
+    if _status_code(exc) in (401, 403):
         return True
-    return False
+    if _error_code(exc) in {"invalid_api_key_error", "invalid_subscription_key"}:
+        return True
+    message = str(exc).lower()
+    return (
+        _message_has_status(message, 401)
+        or _message_has_status(message, 403)
+        or any(signal in message for signal in (
+            "forbidden", "unauthorized", "invalid_api_key_error",
+            "invalid_subscription_key",
+        ))
+    )
 
 
 class SarvamProvider(STTProvider):
@@ -125,11 +197,41 @@ class SarvamProvider(STTProvider):
         # credit/quota error, and never switches back for the rest of the session.
         using_backup = False
         active_key   = api_key_primary
-        client       = AsyncSarvamAI(api_subscription_key=active_key)
+        try:
+            client = AsyncSarvamAI(api_subscription_key=active_key)
+        except Exception as exc:
+            logger.error(
+                f"Sarvam client setup failed {tag} ({type(exc).__name__}); "
+                "provider will not start"
+            )
+            teardown_microphone(audio, stream, chunk, rate)
+            return
+
+        def _activate_backup(reason):
+            nonlocal using_backup, active_key, client
+            try:
+                backup_client = AsyncSarvamAI(api_subscription_key=api_key_backup)
+            except Exception as switch_exc:
+                logger.error(
+                    f"Sarvam backup client setup failed {tag} "
+                    f"({type(switch_exc).__name__}); stopping provider"
+                )
+                return False
+            logger.warning(f"⚠️ Sarvam {reason} — switching to backup key")
+            using_backup = True
+            active_key = api_key_backup
+            client = backup_client
+            if callable(on_key_switch):
+                try:
+                    on_key_switch()
+                except Exception:
+                    pass
+            return True
 
         # Per-session reconnect cooldown — stored as a one-element list so inner
         # coroutine closures can mutate it without a global declaration.
         _ignore_until = [0.0]
+        transient_attempt = 0
 
         mode_label = "translit/Manglish" if transliteration else "transcribe/Malayalam"
         mode_param = "translit" if transliteration else "transcribe"
@@ -162,18 +264,30 @@ class SarvamProvider(STTProvider):
                             f"Sarvam AI connected — {language_code} saaras:v3 "
                             f"({mode_label}, {'backup' if using_backup else 'primary'} key)"
                         )
+                        transient_attempt = 0
                         # Discard 3 s of audio after every (re)connect to avoid
                         # the model transcribing mid-sentence noise at the boundary.
                         _ignore_until[0] = time.time() + 3.0
                         logger.info("⏳ Ignoring post-reconnect audio (3s cooldown)")
+                        microphone_read_failed = asyncio.Event()
 
                         # ── send_audio ─────────────────────────────────────────
                         async def send_audio():
                             try:
                                 while not stop_event.is_set():
-                                    burst = await loop.run_in_executor(
-                                        None, _read_burst_blocking
-                                    )
+                                    try:
+                                        burst = await loop.run_in_executor(
+                                            None, _read_burst_blocking
+                                        )
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception as read_exc:
+                                        microphone_read_failed.set()
+                                        logger.error(
+                                            f"Sarvam microphone read failed {tag} "
+                                            f"({type(read_exc).__name__})"
+                                        )
+                                        return
                                     try:
                                         await ws.transcribe(
                                             audio=base64.b64encode(burst).decode("utf-8")
@@ -198,7 +312,10 @@ class SarvamProvider(STTProvider):
                                 if _is_quota_error(exc):
                                     _quota_err[0] = exc
                                 else:
-                                    logger.error(f"Sarvam send error {tag}: {exc}")
+                                    logger.error(
+                                        f"Sarvam send error {tag} "
+                                        f"({type(exc).__name__})"
+                                    )
 
                         # ── keepalive ──────────────────────────────────────────
                         # Sarvam's WebSocket drops idle connections after ~30 s.
@@ -276,7 +393,8 @@ class SarvamProvider(STTProvider):
 
                                     except Exception as exc:
                                         logger.error(
-                                            f"Sarvam message error {tag}: {exc}"
+                                            f"Sarvam message error {tag} "
+                                            f"({type(exc).__name__})"
                                         )
 
                             except asyncio.CancelledError:
@@ -287,32 +405,39 @@ class SarvamProvider(STTProvider):
                                 elif not stop_event.is_set():
                                     logger.warning(
                                         f"Sarvam session ended {tag}, "
-                                        f"reconnecting: {exc}"
+                                        f"reconnecting ({type(exc).__name__})"
                                     )
 
                         # ── run until stop, session drop, or quota error ───────
                         sender   = asyncio.create_task(send_audio())
                         pinger   = asyncio.create_task(keepalive())
                         receiver = asyncio.create_task(recv_transcripts())
+                        stop_future = asyncio.create_task(stop_event.wait())
 
                         # Wake on stop, on the receiver ending, OR on the sender
                         # ending (a send-side quota error must reconnect/fall back
                         # promptly even while the receiver is still idle-waiting).
-                        await asyncio.wait(
-                            [
-                                asyncio.ensure_future(stop_event.wait()),
-                                receiver,
-                                sender,
-                            ],
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-
-                        sender.cancel()
-                        pinger.cancel()
-                        receiver.cancel()
-                        await asyncio.gather(sender, pinger, receiver, return_exceptions=True)
+                        try:
+                            await asyncio.wait(
+                                {stop_future, receiver, sender},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                        finally:
+                            stop_future.cancel()
+                            sender.cancel()
+                            pinger.cancel()
+                            receiver.cancel()
+                            await asyncio.gather(
+                                stop_future, sender, pinger, receiver,
+                                return_exceptions=True,
+                            )
 
                         if stop_event.is_set():
+                            break
+                        if microphone_read_failed.is_set():
+                            logger.error(
+                                f"Sarvam microphone read failed {tag}; stopping provider"
+                            )
                             break
 
                         # A child task flagged credit/quota exhaustion — route it
@@ -321,12 +446,26 @@ class SarvamProvider(STTProvider):
                             raise _quota_err[0]
 
                         logger.info("🔄 Sarvam session ended. Reconnecting in 2s...")
-                        await asyncio.sleep(2)
+                        await sleep_or_stop(stop_event, 2)
 
                 except asyncio.CancelledError:
                     break
                 except Exception as exc:
                     if stop_event.is_set():
+                        break
+
+                    # Invalid/missing keys are permanent on this connection.
+                    # Try the configured backup once, then stop instead of
+                    # reconnecting forever with credentials the service rejects.
+                    if _is_auth_error(exc):
+                        if not using_backup and api_key_backup:
+                            if _activate_backup("primary key was rejected"):
+                                continue
+                            break
+                        logger.error(
+                            "❌ Sarvam rejected the configured API key or denied "
+                            "streaming access (HTTP 403). Check Advanced Settings."
+                        )
                         break
 
                     # ── Credit / quota exhaustion → key fallback ───────────────
@@ -338,17 +477,8 @@ class SarvamProvider(STTProvider):
                                     "key configured — stopping Sarvam stream."
                                 )
                                 break
-                            logger.warning(
-                                "⚠️ Sarvam primary key exhausted — switching to backup key"
-                            )
-                            using_backup = True
-                            active_key   = api_key_backup
-                            client       = AsyncSarvamAI(api_subscription_key=active_key)
-                            if callable(on_key_switch):
-                                try:
-                                    on_key_switch()
-                                except Exception:
-                                    pass
+                            if not _activate_backup("primary key exhausted"):
+                                break
                             # Reconnect immediately with the backup key (no retry wait).
                             continue
                         else:
@@ -358,8 +488,13 @@ class SarvamProvider(STTProvider):
                             break
 
                     # ── Non-quota error — generic transient retry ──────────────
-                    logger.error(f"Sarvam error: {exc} — retrying in 5s...")
-                    await asyncio.sleep(5)
+                    retry_delay = min(5 * (2 ** transient_attempt), 60)
+                    transient_attempt = min(transient_attempt + 1, 5)
+                    logger.error(
+                        f"Sarvam error ({type(exc).__name__}); "
+                        f"retrying in {retry_delay}s..."
+                    )
+                    await sleep_or_stop(stop_event, retry_delay)
 
         finally:
             teardown_microphone(audio, stream, chunk, rate)
