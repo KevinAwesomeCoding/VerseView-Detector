@@ -1,6 +1,12 @@
 # -*- coding: utf-8 -*-
 import re
 import unicodedata
+from parse_reference_eng import (
+    BOOK_ABBREVIATIONS as _BOOK_ABBREVIATIONS_ML,
+    BOOK_CHAPTER_COUNTS as _BOOK_CHAPTER_COUNTS_ML,
+    BOOKS_ENG as _ENGLISH_BOOK_ALIASES_ML,
+    valid_verse_number as _valid_verse_number_ml,
+)
 
 # ------------------- English Dictionaries (For Code-Switching) -------------------
 BOOKS_ENG = {
@@ -148,7 +154,7 @@ BOOKS_ENG = {
     # Titus
     "titus": "Titus", "tit": "Titus",
     # Philemon
-    "philemon": "Philemon", "phm": "Philemon", "philemon": "Philemon",
+    "philemon": "Philemon", "phm": "Philemon",
     # Hebrews
     "hebrews": "Hebrews", "heb": "Hebrews",
     # James
@@ -174,6 +180,11 @@ BOOKS_ENG = {
     "revelation": "Revelation", "revelations": "Revelation", "rev": "Revelation",
     "re": "Revelation", "apocalypse": "Revelation",
 }
+BOOKS_ENG.update(_BOOK_ABBREVIATIONS_ML)
+# Keep English code-switch recognition aligned with the primary English parser.
+# Preserve Malayalam-specific mappings for aliases with competing meanings.
+for _english_alias, _canonical_book in _ENGLISH_BOOK_ALIASES_ML.items():
+    BOOKS_ENG.setdefault(_english_alias, _canonical_book)
 
 # ── EXPANDED: now covers fourth–twentieth for verse-jump phrases ──
 ORDINAL_WORDS_ENG = {
@@ -193,44 +204,38 @@ NUMBER_MAP_ENG = {
     "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
 }
 
-NOISE_ENG = (r"\b(let s|let us|read|the|a|an|chapter|chap|ch"
-             r"|verse|verses|versus|vs|forward|attention|to|now|our"
-             r"|turn|open|look|see|go|pay|pages|bible|book|books"
-             r"|words|word|says|said|saying|it|in|and|at|from"
-             r"|today|we|will|are|is|was|back|going|return|again|of)\b")
-
-REF_RE_ENG = re.compile(
-    r"(?P<book>(?:[123] )?[a-z]+(?:[a-z ]+)?)"
-    r"\s+"
-    r"(?P<chap>\d{1,3})"
-    r"(?:[:\s]+"
-    r"(?P<verses>\d{1,3}))?",
-    re.IGNORECASE
-)
-
 # ------------------- Malayalam Book Dictionary -------------------
+# Malayalam spelling variants and selected short forms are cross-checked against
+# the OpenBible.info Malayalam alias list (MIT-licensed) and published Malayalam
+# Bible contents lists. Short forms are reviewed individually because some are
+# ordinary words outside a reference.
 BOOKS_ML = {
 
     # Genesis
     "ഉല്പത്തി": "Genesis", "ഉൽപ്പത്തി": "Genesis", "ഉൽഭവം": "Genesis",
+    "ഉൽപത്തി": "Genesis",
     "ഉൽ": "Genesis", "ഉത്": "Genesis",
 
     # Exodus
-    "പുറപ്പാട്": "Exodus", "പുറ": "Exodus",
+    "പുറപ്പാട്": "Exodus", "പുറപ്പാടു": "Exodus", "പുറ": "Exodus",
 
     # Leviticus
-    "ലേവ്യപുസ്തകം": "Leviticus", "ലേവ്യർ": "Leviticus", "ലേവ്യ": "Leviticus",
-    "ലേവ്യപു": "Leviticus",
+    "ലേവ്യപുസ്തകം": "Leviticus", "ലേവ്യാപുസ്തകം": "Leviticus",
+    "ലേവ്യർ": "Leviticus", "ലേവ്യ": "Leviticus",
+    "ലേവ്യപു": "Leviticus", "ലേവ്യാ": "Leviticus",
 
     # Numbers
-    "സംഖ്യാപുസ്തകം": "Numbers", "സംഖ്യ": "Numbers", "സംഖ്യാ": "Numbers",
+    "സംഖ്യാപുസ്തകം": "Numbers", "സംഖ്യപുസ്തകം": "Numbers",
+    "സംഖ്യ": "Numbers", "സംഖ്യാ": "Numbers",
 
     # Deuteronomy
-    "ആവർത്തനം": "Deuteronomy", "ദ്വിതീയ നിയമം": "Deuteronomy",
+    "ആവർത്തനം": "Deuteronomy", "ആവർത്തനപുസ്തകം": "Deuteronomy",
+    "നിയമാവർത്തനം": "Deuteronomy",
+    "ദ്വിതീയ നിയമം": "Deuteronomy", "ആവർ": "Deuteronomy",
     "ദ്വിതീയ": "Deuteronomy",
 
     # Joshua
-    "യോശുവ": "Joshua", "ജോഷ്വ": "Joshua", "ജോഷ്വാ": "Joshua",
+    "യോശുവ": "Joshua", "യോശു": "Joshua", "ജോഷ്വ": "Joshua", "ജോഷ്വാ": "Joshua",
 
     # Judges
     "ന്യായാധിപന്മാർ": "Judges", "ന്യായ": "Judges", "ന്യായാ": "Judges",
@@ -262,12 +267,14 @@ BOOKS_ML = {
 
     # 1 Chronicles
     "1 ദിനവൃത്താന്തം": "1 Chronicles", "1ദിനവൃത്താന്തം": "1 Chronicles",
+    "1 ദിന": "1 Chronicles",
     "ഒന്ന് ദിനവൃത്താന്തം": "1 Chronicles",
     "1 ദിനവൃത്താന്തങ്ങൾ": "1 Chronicles", "1ദിനവൃത്താന്തങ്ങൾ": "1 Chronicles",
     "ഒന്ന് ദിനവൃത്താന്തങ്ങൾ": "1 Chronicles",
 
     # 2 Chronicles
     "2 ദിനവൃത്താന്തം": "2 Chronicles", "2ദിനവൃത്താന്തം": "2 Chronicles",
+    "2 ദിന": "2 Chronicles",
     "രണ്ട് ദിനവൃത്താന്തം": "2 Chronicles",
     "2 ദിനവൃത്താന്തങ്ങൾ": "2 Chronicles", "2ദിനവൃത്താന്തങ്ങൾ": "2 Chronicles",
     "രണ്ട് ദിനവൃത്താന്തങ്ങൾ": "2 Chronicles",
@@ -276,7 +283,7 @@ BOOKS_ML = {
     "എസ്രാ": "Ezra", "എസ്ര": "Ezra",
 
     # Nehemiah
-    "നെഹെമ്യാവു": "Nehemiah", "നെഹെമ്യാ": "Nehemiah",
+    "നെഹെമ്യാവ്": "Nehemiah", "നെഹെമ്യാവു": "Nehemiah", "നെഹെമ്യാ": "Nehemiah",
     "നെഹമിയ": "Nehemiah", "നെഹ": "Nehemiah",
 
     # Esther
@@ -298,25 +305,26 @@ BOOKS_ML = {
 
     # Song of Solomon
     "ഉത്തമഗീതം": "Song of Solomon", "പരമഗീതം": "Song of Solomon",
-    "ഉത്തമ ഗീതം": "Song of Solomon",
+    "ഉത്തമ ഗീതം": "Song of Solomon", "ഉത്ത": "Song of Solomon",
 
     # Isaiah
     "യെശയ്യാവ്": "Isaiah", "യെശയ്യാ": "Isaiah", "യെശയ്യ": "Isaiah",
-    "ഏഷ്യാ": "Isaiah",
+    "യെശയ്യാവു": "Isaiah", "യെശ": "Isaiah", "ഏഷ്യാ": "Isaiah",
 
     # Jeremiah
     "യിരെമ്യാവ്": "Jeremiah", "ഇര മ്യാവൂ": "Jeremiah",
-    "യിരെമ്യാ": "Jeremiah", "യിരെ": "Jeremiah",
+    "യിരെമ്യാവു": "Jeremiah", "യിരെമ്യാ": "Jeremiah",
+    "യിരേമ്യാവ്": "Jeremiah", "യിരെ": "Jeremiah",
 
     # Lamentations
-    "വിലാപങ്ങൾ": "Lamentations", "വിലാപം": "Lamentations",
+    "വിലാപങ്ങൾ": "Lamentations", "വിലാപം": "Lamentations", "വിലാ": "Lamentations",
 
     # Ezekiel
-    "യെഹെസ്കേൽ": "Ezekiel", "യഹ് സ്കിൽ": "Ezekiel",
+    "യെഹെസ്കേൽ": "Ezekiel", "യെഹേസ്കേൽ": "Ezekiel", "യഹ് സ്കിൽ": "Ezekiel",
     "എസക്കിയേൽ": "Ezekiel", "യഹ്സ്കേൽ": "Ezekiel",
 
     # Daniel
-    "ദാനിയേൽ": "Daniel", "ദാനി": "Daniel",
+    "ദാനിയേൽ": "Daniel", "ദാനീയേൽ": "Daniel", "ദാനി": "Daniel",
 
     # Hosea — all Sarvam ASR variants (ശ/ഷ confusion, doubled-consonant, etc.)
     "ഹോശേയാവ്": "Hosea", "ഹോശേയാ": "Hosea", "ഹോസിയ": "Hosea",
@@ -333,7 +341,8 @@ BOOKS_ML = {
     "ആമോസ്": "Amos",
 
     # Obadiah
-    "ഒബദ്യാവ്": "Obadiah", "ഒബദ്യാ": "Obadiah", "ഓബദ്യാവ്": "Obadiah",
+    "ഒബദ്യാവ്": "Obadiah", "ഒബദ്യാ": "Obadiah",
+    "ഓബദ്യാവ്": "Obadiah", "ഓബദ്യാവു": "Obadiah",
 
     # Jonah
     "യോന": "Jonah", "യോനാ": "Jonah",
@@ -342,14 +351,14 @@ BOOKS_ML = {
     "മീഖാ പുസ്തകം": "Micah", "മീഖാപുസ്തകം": "Micah", "മീഖാ": "Micah",
 
     # Nahum
-    "നാഹും": "Nahum", "നഹൊം": "Nahum",
+    "നഹൂം": "Nahum", "നാഹും": "Nahum", "നഹൊം": "Nahum",
 
     # Habakkuk
-    "ഹബക്കൂക്ക്": "Habakkuk", "അബൂക്ക": "Habakkuk",
+    "ഹബക്കൂക്ക്": "Habakkuk", "ഹബക്കൂക്": "Habakkuk", "അബൂക്ക": "Habakkuk",
     "അബുക്ക": "Habakkuk", "ഹബ": "Habakkuk",
 
     # Zephaniah
-    "സെഫന്യാവ്": "Zephaniah", "സെഫന്യാവു": "Zephaniah",
+    "സെഫന്യാവ്": "Zephaniah", "സെഫാനിയാവ്": "Zephaniah", "സെഫന്യാവു": "Zephaniah",
     "സഫ ന്യ": "Zephaniah", "സെഫന്യാ": "Zephaniah",
 
     # Haggai
@@ -366,7 +375,7 @@ BOOKS_ML = {
     "മത്തായി": "Matthew", "മത്തായിയുടെ": "Matthew", "മത്": "Matthew",
 
     # Mark
-    "മർക്കോസ്": "Mark", "മർക്ക്": "Mark", "മർ": "Mark",
+    "മർക്കോസ്": "Mark", "മർക്കൊസ്": "Mark", "മർക്ക്": "Mark", "മർ": "Mark",
 
     # Luke
     "ലൂക്കോസ്": "Luke", "ലൂക്കാ": "Luke",
@@ -377,7 +386,8 @@ BOOKS_ML = {
     "ജോഹന്നോൻ": "John",
 
     # Acts
-    "അപ്പൊസ്തലപ്രവൃത്തികൾ": "Acts", "അപ്പോസ്തോല പ്രവർത്തി": "Acts",
+    "അപ്പൊസ്തലപ്രവൃത്തികൾ": "Acts", "അപ്പൊസ്തലന്മാരുടെ പ്രവൃത്തികൾ": "Acts",
+    "അപ്പൊ. പ്രവൃത്തികൾ": "Acts", "അപ്പോസ്തോല പ്രവർത്തി": "Acts",
     "അപ്പൊ": "Acts",
 
     # Romans
@@ -385,11 +395,13 @@ BOOKS_ML = {
 
     # 1 Corinthians
     "1 കൊരിന്ത്യർ": "1 Corinthians", "1കൊരിന്ത്യർ": "1 Corinthians",
+    "1 കൊരി": "1 Corinthians",
     "ഒന്ന് കൊരിന്ത്യർ": "1 Corinthians", "ഒന്ന് കൊരിന്ത്യര്": "1 Corinthians",
     "ഒന്നാം കൊരിന്ത്യർ": "1 Corinthians",
 
     # 2 Corinthians
     "2 കൊരിന്ത്യർ": "2 Corinthians", "2കൊരിന്ത്യർ": "2 Corinthians",
+    "2 കൊരി": "2 Corinthians",
     "രണ്ട് കൊരിന്ത്യർ": "2 Corinthians", "രണ്ട് കൊരിന്ത്യര്": "2 Corinthians",
     "2 കൊരിന്ത്യര്": "2 Corinthians", "രണ്ടാം കൊരിന്ത്യർ": "2 Corinthians",
 
@@ -397,24 +409,27 @@ BOOKS_ML = {
     "ഗലാത്യർ": "Galatians", "ഗലാത്യ ലേഖനം": "Galatians", "ഗലാ": "Galatians",
 
     # Ephesians
-    "എഫെസ്യർ": "Ephesians", "എഫെസ്യ ലേഖനം": "Ephesians", "എഫ": "Ephesians",
+    "എഫേസ്യർ": "Ephesians", "എഫെസ്യർ": "Ephesians", "എഫെസ്യ ലേഖനം": "Ephesians",
+    "എഫെ": "Ephesians", "എഫ": "Ephesians",
 
     # Philippians
     "ഫിലിപ്പിയർ": "Philippians", "ഫിലി": "Philippians",
 
     # Colossians
-    "കൊലോസ്യർ": "Colossians", "കൊലോസ്യർ ലേഖനം": "Colossians",
+    "കൊലൊസ്സ്യർ": "Colossians", "കൊലോസ്യർ": "Colossians", "കൊലോസ്യർ ലേഖനം": "Colossians",
     "കൊലൊ": "Colossians",
 
     # 1 Thessalonians
-    "1 തെസ്സലോനിക്ക്യർ": "1 Thessalonians",
+    "1 തെസ്സലോനിക്കർ": "1 Thessalonians", "1 തെസ്സലോനിക്ക്യർ": "1 Thessalonians",
+    "1 തെസ്സ": "1 Thessalonians",
     "ഒന്നു തെസ്സലോനിക്ക": "1 Thessalonians",
     "1തെസ്സലോനിക്ക്യർ": "1 Thessalonians",
     "ഒന്ന് തെസ്സലോനിക്ക്യർ": "1 Thessalonians",
     "ഒന്നാം തെസ്സ": "1 Thessalonians",
 
     # 2 Thessalonians
-    "2 തെസ്സലോനിക്ക്യർ": "2 Thessalonians",
+    "2 തെസ്സലോനിക്കർ": "2 Thessalonians", "2 തെസ്സലോനിക്ക്യർ": "2 Thessalonians",
+    "2 തെസ്സ": "2 Thessalonians",
     "2തെസ്സലോനിക്ക്യർ": "2 Thessalonians",
     "രണ്ട് തെസ്സലോനിക്ക്യർ": "2 Thessalonians",
     "രണ്ട് സിലോണിൽ": "2 Thessalonians",
@@ -422,13 +437,17 @@ BOOKS_ML = {
     "2 തെസ്സലൊനീക്യർ": "2 Thessalonians",
 
     # 1 Timothy
+    "1 തിമൊഥെയൊസ്": "1 Timothy", "1തിമൊഥെയൊസ്": "1 Timothy",
     "1 തിമോത്തെയോസ്": "1 Timothy", "1തിമോത്തെയോസ്": "1 Timothy",
+    "1 തിമൊ": "1 Timothy",
     "ഒന്ന് തീമോത്തിയോസ്": "1 Timothy", "1തിമോത്തി": "1 Timothy",
     "1 തിമോത്തി": "1 Timothy", "ഒന്ന് തിമോത്തി": "1 Timothy",
     "ഒന്നാം തിമൊ": "1 Timothy",
 
     # 2 Timothy
+    "2 തിമൊഥെയൊസ്": "2 Timothy", "2തിമൊഥെയൊസ്": "2 Timothy",
     "2 തിമോത്തിയോസ്": "2 Timothy", "2 തിമോത്തി": "2 Timothy",
+    "2 തിമൊ": "2 Timothy",
     "രണ്ട് തി മതി": "2 Timothy", "2തിമോത്തെയോസ്": "2 Timothy",
     "രണ്ട് തിമോത്തെയോസ്": "2 Timothy", "രണ്ടാം തിമൊ": "2 Timothy",
 
@@ -449,11 +468,13 @@ BOOKS_ML = {
 
     # 1 Peter
     "1 പത്രോസ്": "1 Peter", "1പത്രോസ്": "1 Peter",
+    "1 പത്രൊ": "1 Peter",
     "പത്രോസിനെ ഒന്നാം ലേഖനം": "1 Peter", "ഒന്ന് പത്രോസ്": "1 Peter",
     "ഒന്നാം പത്ര": "1 Peter",
 
     # 2 Peter
     "2 പത്രോസ്": "2 Peter", "2പത്രോസ്": "2 Peter",
+    "2 പത്രൊ": "2 Peter",
     "രണ്ട് പത്രോസ്": "2 Peter", "രണ്ടു പത്രോസ്": "2 Peter",
     "പത്രോസിനെ രണ്ടാം ലേഖനം": "2 Peter", "രണ്ടാം പത്ര": "2 Peter",
 
@@ -610,6 +631,65 @@ ORDINAL_MAP_ML = {
     "നൂറ്": "100", "നൂറു": "100",
 }
 
+# Common Malayalam 21–99 forms are normally written as one word. Generate the
+# regular tens+unit spellings here, including ordinal endings used before
+# അധ്യായം/വാക്യം. Include a small set of common spellings that elide the
+# linking യ alongside the fuller forms.
+_ML_TENS_STEMS = (
+    (20, "ഇരുപത്തി"), (30, "മുപ്പത്തി"), (40, "നാൽപ്പത്തി"),
+    (50, "അമ്പത്തി"), (50, "അൻപത്തി"), (60, "അറുപത്തി"), (70, "എഴുപത്തി"),
+    (80, "എൺപത്തി"), (90, "തൊണ്ണൂറ്റി"),
+)
+_ML_UNIT_ENDINGS = (
+    (1, "യൊന്ന്", "യൊന്നാം", "ൊന്ന്", "ൊന്നാം"),
+    (2, "രണ്ട്", "രണ്ടാം", None, None),
+    (3, "മൂന്ന്", "മൂന്നാം", None, None),
+    (4, "നാല്", "നാലാം", None, None),
+    (5, "യഞ്ച്", "യഞ്ചാം", "ഞ്ച്", "ഞ്ചാം"),
+    (6, "യാറ്", "യാറാം", None, None),
+    (7, "യേഴ്", "യേഴാം", None, None),
+    (8, "യെട്ട്", "യെട്ടാം", "െട്ട്", "െട്ടാം"),
+    (9, "യൊൻപത്", "യൊൻപതാം", None, None),
+)
+_ML_COMPOUND_NUMBER_WORDS = {}
+for _tens_value, _tens_stem in _ML_TENS_STEMS:
+    for _unit_value, _cardinal_end, _ordinal_end, _short_cardinal, _short_ordinal in _ML_UNIT_ENDINGS:
+        _ML_COMPOUND_NUMBER_WORDS[_tens_stem + _cardinal_end] = str(_tens_value + _unit_value)
+        _ML_COMPOUND_NUMBER_WORDS[_tens_stem + _ordinal_end] = str(_tens_value + _unit_value)
+        _ML_COMPOUND_NUMBER_WORDS[
+            _tens_stem + _ordinal_end[:-2] + "ാമത്തെ"
+        ] = str(_tens_value + _unit_value)
+        if _short_cardinal and _tens_value < 90:
+            _short_stem = _tens_stem[:-1]
+            _ML_COMPOUND_NUMBER_WORDS[_short_stem + _short_cardinal] = str(_tens_value + _unit_value)
+            _ML_COMPOUND_NUMBER_WORDS[_short_stem + _short_ordinal] = str(_tens_value + _unit_value)
+            _ML_COMPOUND_NUMBER_WORDS[
+                _short_stem + _short_ordinal[:-2] + "ാമത്തെ"
+            ] = str(_tens_value + _unit_value)
+
+# The verse-navigation forms most likely to be spoken as chapter ordinals.
+ORDINAL_MAP_ML.update({
+    "മുപ്പതാം": "30", "നാൽപ്പതാം": "40", "നാല്പതാം": "40",
+    "അമ്പതാം": "50", "അറുപതാം": "60", "എഴുപതാം": "70",
+    "എൺപതാം": "80", "തൊണ്ണൂറാം": "90", "നൂറാം": "100",
+    "മുപ്പതാമത്തെ": "30", "നാൽപ്പതാമത്തെ": "40", "നാല്പതാമത്തെ": "40",
+    "അമ്പതാമത്തെ": "50", "അറുപതാമത്തെ": "60", "എഴുപതാമത്തെ": "70",
+    "എൺപതാമത്തെ": "80", "തൊണ്ണൂറാമത്തെ": "90", "നൂറാമത്തെ": "100",
+    "നൂറ്റമ്പത്": "150", "നൂറ്റിയമ്പത്": "150",
+    "നൂറ്റമ്പതാം": "150", "നൂറ്റിയമ്പതാം": "150",
+    "നൂറ്റമ്പതാമത്തെ": "150", "നൂറ്റിയമ്പതാമത്തെ": "150",
+})
+_ML_COMPOUND_NUMBER_PATTERN = re.compile(
+    r"(?<![\w\u0d00-\u0d7f])(" +
+    "|".join(re.escape(word) for word in sorted(_ML_COMPOUND_NUMBER_WORDS, key=len, reverse=True)) +
+    r")(?![\w\u0d00-\u0d7f])"
+)
+_ML_ORDINAL_NUMBER_PATTERN = re.compile(
+    r"(?<![\w\u0d00-\u0d7f])(" +
+    "|".join(re.escape(word) for word in sorted(ORDINAL_MAP_ML, key=len, reverse=True)) +
+    r")(?![\w\u0d00-\u0d7f])"
+)
+
 NOISE_ML = [
     "അധ്യായം", "അധ്യാ.", "വാക്യം", "വാക്യങ്ങൾ", "വാ.", "പുസ്തകം",
     "ലേഖനം", "എഴുതിയ", "പ്രകാരം", "തുറക്കൂ", "വായിക്കൂ", "നോക്കൂ",
@@ -643,12 +723,44 @@ def convert_word_numbers_eng(text):
         w = words[i]
         if i + 1 < len(words) and w in NUMBER_MAP_ENG and words[i + 1] == "hundred":
             base = int(NUMBER_MAP_ENG[w]) * 100
-            if i + 2 < len(words) and words[i + 2] in NUMBER_MAP_ENG:
-                result.append(str(base + int(NUMBER_MAP_ENG[words[i + 2]])))
-                i += 3
+            next_index = i + 2
+            if next_index < len(words) and words[next_index] == "and":
+                next_index += 1
+            if next_index < len(words) and words[next_index] in NUMBER_MAP_ENG:
+                remainder = int(NUMBER_MAP_ENG[words[next_index]])
+                next_index += 1
+                unit_index = next_index
+                if unit_index < len(words) and words[unit_index] == "and":
+                    unit_index += 1
+                if (remainder >= 20 and remainder % 10 == 0
+                        and unit_index < len(words) and words[unit_index] in NUMBER_MAP_ENG
+                        and 1 <= int(NUMBER_MAP_ENG[words[unit_index]]) <= 9):
+                    remainder += int(NUMBER_MAP_ENG[words[unit_index]])
+                    next_index = unit_index + 1
+                result.append(str(base + remainder))
             else:
                 result.append(str(base))
-                i += 2
+            i = next_index
+            continue
+        if w == "hundred":
+            next_index = i + 1
+            if next_index < len(words) and words[next_index] == "and":
+                next_index += 1
+            if next_index < len(words) and words[next_index] in NUMBER_MAP_ENG:
+                remainder = int(NUMBER_MAP_ENG[words[next_index]])
+                next_index += 1
+                unit_index = next_index
+                if unit_index < len(words) and words[unit_index] == "and":
+                    unit_index += 1
+                if (remainder >= 20 and remainder % 10 == 0
+                        and unit_index < len(words) and words[unit_index] in NUMBER_MAP_ENG
+                        and 1 <= int(NUMBER_MAP_ENG[words[unit_index]]) <= 9):
+                    remainder += int(NUMBER_MAP_ENG[words[unit_index]])
+                    next_index = unit_index + 1
+                result.append(str(100 + remainder))
+            else:
+                result.append("100")
+            i = next_index
             continue
         if i + 1 < len(words) and w in NUMBER_MAP_ENG and words[i + 1] in NUMBER_MAP_ENG:
             fv = int(NUMBER_MAP_ENG[w])
@@ -656,6 +768,26 @@ def convert_word_numbers_eng(text):
             if fv >= 20 and fv % 10 == 0 and 1 <= sv <= 9:
                 result.append(str(fv + sv))
                 i += 2
+                continue
+            if 1 <= fv <= 9 and sv >= 20 and sv % 10 == 0:
+                prev_is_word = bool(result) and not result[-1].isdigit()
+                next_is_ones = (
+                    i + 2 < len(words) and words[i + 2] in NUMBER_MAP_ENG
+                    and 1 <= int(NUMBER_MAP_ENG[words[i + 2]]) <= 9
+                )
+                if prev_is_word and next_is_ones:
+                    # Preserve "chapter three twenty three" as 3, 23 rather
+                    # than folding the chapter and verse into 323.
+                    result.append(str(fv))
+                    i += 1
+                    continue
+                combined = fv * 100 + sv
+                if next_is_ones:
+                    combined += int(NUMBER_MAP_ENG[words[i + 2]])
+                    i += 3
+                else:
+                    i += 2
+                result.append(str(combined))
                 continue
         result.append(str(NUMBER_MAP_ENG[w]) if w in NUMBER_MAP_ENG else w)
         i += 1
@@ -672,24 +804,13 @@ _COSIGNAL_RE_ML = re.compile(
     re.IGNORECASE
 )
 
-# Maximum chapters per book — used to reject implausible chapter numbers
-_BOOK_CHAPTER_COUNTS_ML = {
-    "Genesis": 50, "Exodus": 40, "Leviticus": 27, "Numbers": 36, "Deuteronomy": 34,
-    "Joshua": 24, "Judges": 21, "Ruth": 4,
-    "1 Samuel": 31, "2 Samuel": 24, "1 Kings": 22, "2 Kings": 25,
-    "1 Chronicles": 29, "2 Chronicles": 36,
-    "Ezra": 10, "Nehemiah": 13, "Esther": 10, "Job": 42,
-    "Psalm": 150, "Proverbs": 31, "Ecclesiastes": 12, "Song of Solomon": 8,
-    "Isaiah": 66, "Jeremiah": 52, "Lamentations": 5, "Ezekiel": 48, "Daniel": 12,
-    "Hosea": 14, "Joel": 3, "Amos": 9, "Obadiah": 1, "Jonah": 4, "Micah": 7,
-    "Nahum": 3, "Habakkuk": 3, "Zephaniah": 3, "Haggai": 2, "Zechariah": 14, "Malachi": 4,
-    "Matthew": 28, "Mark": 16, "Luke": 24, "John": 21, "Acts": 28, "Romans": 16,
-    "1 Corinthians": 16, "2 Corinthians": 13, "Galatians": 6, "Ephesians": 6,
-    "Philippians": 4, "Colossians": 4, "1 Thessalonians": 5, "2 Thessalonians": 3,
-    "1 Timothy": 6, "2 Timothy": 4, "Titus": 3, "Philemon": 1, "Hebrews": 13,
-    "James": 5, "1 Peter": 5, "2 Peter": 3, "1 John": 5, "2 John": 1, "3 John": 1,
-    "Jude": 1, "Revelation": 22,
-}
+def _has_valid_chapter(book: str, chapter: str) -> bool:
+    canonical = "Psalm" if book == "Psalms" else book
+    try:
+        chapter_number = int(chapter)
+    except (TypeError, ValueError):
+        return False
+    return 1 <= chapter_number <= _BOOK_CHAPTER_COUNTS_ML.get(canonical, 0)
 
 def resolve_book_eng(bookraw: str):
     b = bookraw.strip().lower()
@@ -720,13 +841,82 @@ def norm_for_match(s: str) -> str:
 def normalize_digits_ml(s: str) -> str:
     return s.translate(ML_DIGITS)
 
+
+# Common romanizations of Malayalam fuse tens and units into one word (for
+# example, irupathonnu = 21 and muppathirandu = 32). The standalone Manglish
+# substitutions below cannot see these as separate tokens, so normalize these
+# known phonological stems first. Keep the generated forms exact-token bounded
+# to avoid changing ordinary English words embedded in a transcript.
+_MANGLISH_TENS_STEMS = (
+    (20, ("irupath", "irupathi", "irupatt", "irupatti")),
+    (30, ("muppath", "muppathi", "muppatt", "muppatti")),
+    (40, ("nalpath", "naalpath", "nalpathi", "naalpathi",
+          "nalpatt", "naalpatt", "nalpatti", "naalpatti")),
+    (50, ("anpath", "anpathi", "ambath", "ambathi", "ampath", "ampathi",
+          "anpatt", "anpatti", "ambatt", "ambatti")),
+    (60, ("arupath", "arupathi", "arupatt", "arupatti")),
+    (70, ("ezhupath", "ezhupathi", "ezhupatt", "ezhupatti")),
+    (80, ("enpath", "enpathi", "enpatt", "enpatti")),
+    (90, ("thonnur", "thonnuri", "thonnurri", "thonnootti",
+          "thonnutti", "thonooti")),
+)
+_MANGLISH_UNIT_FORMS = (
+    (1, ("onnu", "onn")),
+    (2, ("randu", "rantu")),
+    (3, ("moonu", "moonnu")),
+    (4, ("naalu", "nalu")),
+    (5, ("anchu", "anju")),
+    (6, ("aaru", "aru")),
+    (7, ("ezhu", "yezh")),
+    (8, ("ettu", "ett")),
+    (9, ("onpathu", "onpath", "ombathu", "ombath")),
+)
+_MANGLISH_COMPOUND_NUMBERS = {
+    stem + unit: str(tens + ones)
+    for tens, stems in _MANGLISH_TENS_STEMS
+    for stem in stems
+    for ones, units in _MANGLISH_UNIT_FORMS
+    for unit in units
+}
+_MANGLISH_COMPOUND_NUMBER_RE = re.compile(
+    r"\b(" + "|".join(
+        re.escape(word) for word in sorted(_MANGLISH_COMPOUND_NUMBERS, key=len, reverse=True)
+    ) + r")\b",
+    re.IGNORECASE,
+)
+
+
 def normalize_romanized_ml(s: str) -> str:
     """Recognize common Manglish Gospel references supplied by Sarvam translit."""
+    s = _MANGLISH_COMPOUND_NUMBER_RE.sub(
+        lambda match: _MANGLISH_COMPOUND_NUMBERS[match.group(1).lower()], s
+    )
     replacements = (
         (r'\byohann(?:a|an)(?:nte|te)?\b(?:\s+ande)?', 'john'),
         (r'\bmath(?:a|aa)yi(?:yude|ude)?\b', 'matthew'),
         (r'\bmarkos(?:inte)?\b', 'mark'),
         (r'\blook(?:a|os)(?:yude)?\b', 'luke'),
+        # Malayalam number names in common Manglish spellings. The word
+        # boundaries prevent these from rewriting unrelated English words.
+        (r'\b(?:pathinonnu|pathin\s+onnu)\b', '11'),
+        (r'\b(?:panthrandu|pantrand(u)?)\b', '12'),
+        (r'\b(?:pathimoonnu|pathimoonu)\b', '13'),
+        (r'\b(?:pathinaalu|pathinalu)\b', '14'),
+        (r'\b(?:pathinanchu|pathin\s+anchu)\b', '15'),
+        (r'\b(?:pathinaaru|pathinaru)\b', '16'),
+        (r'\b(?:pathinezhu|pathinezh(u)?)\b', '17'),
+        (r'\b(?:pathinettu|pathinett(u)?)\b', '18'),
+        (r'\b(?:pathombathu|pathonpathu|pathonpath)\b', '19'),
+        (r'\b(?:irupathu|irupath|irupathi)\b', '20'),
+        (r'\b(?:muppathu|muppath|muppathi)\b', '30'),
+        (r'\b(?:nalpathu|nalpath|naalpathu|naalpath|naalpathi)\b', '40'),
+        (r'\b(?:anpathu|anpath|anpathi|ambathu|ambath|ampathu|ampathi)\b', '50'),
+        (r'\b(?:arupathu|arupath|arupathi)\b', '60'),
+        (r'\b(?:ezhupathu|ezhupath|ezhupathi)\b', '70'),
+        (r'\b(?:enpathu|enpath|enpathi)\b', '80'),
+        (r'\b(?:thonnuru|thonnur|thonnooru|thonnoor)\b', '90'),
+        (r'\b(?:nootti|nooti)\b', 'നൂറ്റി'),
+        (r'\b(?:nooru|noor)\b', '100'),
         (r'\b(?:onnaam|onnam|onnamathe|onnu|onamadi\s+ayyam|onnamadi\s+ayyam)\b', '1'),
         (r'\b(?:randaam|randam|randamathe|randu|rendu)\b', '2'),
         (r'\b(?:moonnaam|moonnam|moonam|moonnamathe|moonamathe|moonnu|moonu)\b', '3'),
@@ -746,24 +936,124 @@ def normalize_romanized_ml(s: str) -> str:
     return s
 
 def convert_number_words_ml(s: str) -> str:
-    for k in sorted(ORDINAL_MAP_ML.keys(), key=len, reverse=True):
-        s = s.replace(k, ORDINAL_MAP_ML[k])
+    s = _ML_COMPOUND_NUMBER_PATTERN.sub(
+        lambda match: _ML_COMPOUND_NUMBER_WORDS[match.group(1)], s
+    )
+    s = _ML_ORDINAL_NUMBER_PATTERN.sub(
+        lambda match: ORDINAL_MAP_ML[match.group(1)], s
+    )
     s = re.sub(
         r'\b(20|30|40|50|60|70|80|90)\s+([1-9])\b',
         lambda m: str(int(m.group(1)) + int(m.group(2))),
         s
     )
+    # Spoken Malayalam commonly separates the hundred prefix from its
+    # remainder ("നൂറ്റി ഇരുപത്തിമൂന്ന്" → 123). By this point the remainder
+    # may be digits, a fused 21–99 word, or tens plus a unit, so normalize it
+    # only after the existing sub-100 rules have run.
+    s = re.sub(
+        r'(?<![\w\u0d00-\u0d7f])നൂറ്റി\s+([1-9]\d?)(?![\w\u0d00-\u0d7f])',
+        lambda m: str(100 + int(m.group(1))),
+        s,
+    )
     return s
+
+
+_BOOKS_ML_PATTERN = None
+_COMPACT_BOOK_CHAPTER_PATTERN = None
+_ML_VERSE_MARKER_RE = re.compile(
+    r'(?:വാക്യ\S*|വചന\S*|വാ\.|വേഴ്സ്|\b(?:verses?|versus|vv?)\b)',
+    re.IGNORECASE,
+)
+
+
+def _get_books_ml_pattern():
+    global _BOOKS_ML_PATTERN
+    if _BOOKS_ML_PATTERN is None:
+        aliases = sorted(BOOKS_ML, key=len, reverse=True)
+        alternatives = "|".join(re.escape(alias) for alias in aliases)
+        _BOOKS_ML_PATTERN = re.compile(
+            r"(?<![\w\u0d00-\u0d7f])("
+            + alternatives
+            + r")(?![\w\u0d00-\u0d7f])"
+        )
+    return _BOOKS_ML_PATTERN
+
+
+def _separate_compact_book_chapter(text: str) -> str:
+    """Insert a space only when a known Malayalam book alias meets a digit."""
+    global _COMPACT_BOOK_CHAPTER_PATTERN
+    if _COMPACT_BOOK_CHAPTER_PATTERN is None:
+        aliases = sorted(
+            set(BOOKS_ML) | set(_ENGLISH_BOOK_ALIASES_ML),
+            key=len,
+            reverse=True,
+        )
+        alternatives = "|".join(re.escape(alias) for alias in aliases)
+        _COMPACT_BOOK_CHAPTER_PATTERN = re.compile(
+            r"(?<![\w\u0d00-\u0d7f])(" + alternatives + r")(?=\d)",
+            re.IGNORECASE,
+        )
+    return _COMPACT_BOOK_CHAPTER_PATTERN.sub(r"\1 ", text)
+
+
+def _convert_number_words_ml_preserving_books(s: str) -> str:
+    """Convert Malayalam numerals without rewriting ordinal words in book names.
+
+    Number aliases such as "ഒന്നാം രാജാക്കന്മാർ" contain the same ordinal
+    tokens used for chapter numbers. Convert those tokens only outside a
+    recognized book-name span, then restore the exact matched alias.
+    """
+    book_pattern = _get_books_ml_pattern()
+
+    protected: list[str] = []
+
+    def mask(match: re.Match) -> str:
+        index = len(protected)
+        protected.append(match.group(0))
+        return f"\ue000{index}\ue001"
+
+    masked = book_pattern.sub(mask, s)
+    converted = convert_number_words_ml(masked)
+    for index, alias in enumerate(protected):
+        converted = converted.replace(f"\ue000{index}\ue001", alias)
+    return converted
+
+
+def _verse_marker_precedes_candidate_chapter(text: str, book: str,
+                                              chapter: str, verse: str) -> bool:
+    """Detect a verse-only cue before a candidate's first number for this book."""
+    book_matches = list(_get_books_ml_pattern().finditer(text))
+    first_verse = verse.split("-", 1)[0]
+    for index, book_match in enumerate(book_matches):
+        if BOOKS_ML.get(book_match.group(1)) != book:
+            continue
+        next_start = (
+            book_matches[index + 1].start()
+            if index + 1 < len(book_matches)
+            else len(text)
+        )
+        after_book = text[book_match.end():next_start]
+        numbers = list(re.finditer(r'(?<!\d)\d{1,3}(?!\d)', after_book))
+        if len(numbers) < 2:
+            continue
+        if numbers[0].group(0) != chapter or numbers[1].group(0) != first_verse:
+            continue
+        marker = _ML_VERSE_MARKER_RE.search(after_book)
+        if marker and marker.start() < numbers[0].start():
+            return True
+    return False
 
 def normalize_numbers_only(s: str) -> str:
     """Combined Normalizer: English numbers first, then Malayalam."""
-    s = s.lower()
+    s = unicodedata.normalize("NFC", s)
+    s = normalize_romanized_ml(s.lower())
     for word, num in ORDINAL_WORDS_ENG.items():
         s = re.sub(rf"\b{word}\b", num, s)
     s = convert_word_numbers_eng(s)
     s = normalize_digits_ml(s)
     s = re.sub(r"[।\.,!?;:\-–]", " ", s)
-    s = convert_number_words_ml(s)
+    s = _convert_number_words_ml_preserving_books(s)
     return " ".join(s.split())
 
 def resolve_book_ml(book_raw: str):
@@ -829,21 +1119,26 @@ def resolve_book_ml(book_raw: str):
     return eng
 
 # ------------------- Main Code-Switched Parser -------------------
+# Match English book names with the same explicit verse policy as the English
+# parser. Verse words must survive the noise filter above for this pattern.
 REF_RE_ENG = re.compile(
-    r"(?P<book>(?:[123] )?[a-z]+(?:[a-z ]+)?)"
+    r"(?P<book>(?:[123]\s+[a-z]+(?:[a-z ]*)|[123][a-z]+(?:[a-z ]*)|[a-z]+(?:[a-z ]*)?))"
     r"\s+"
-    r"(?P<chap>\d{1,3})"
-    r"(?:[:\s]+"
-    r"(?P<verses>\d{1,3}))?",
+    r"(?P<chap>\d{1,3})(?!\d)"
+    r"(?:(?:\s*[:\-–।]\s*|\s+(?:vv?|verses?|versus)\s+)"
+    r"(?P<verses>\d{1,3})(?!\d))?",
     re.IGNORECASE
 )
 
+# Native Malayalam colon forms are handled here; spoken verse cues are paired
+# by the scoped fallback below, which checks that the cue lies between numbers.
 REF_RE_ML = re.compile(
-    r"(?P<book>(?:[1-3]\s*)?[^\d:]+?)\s+(?P<chap>\d{1,3})\s*[: ]\s*(?P<verses>\d{1,3}(?:\s*[-–]\s*\d{1,3})?)"
+    r"(?P<book>(?:[1-3]\s*)?[^\d:]+?)\s+(?P<chap>\d{1,3})(?!\d)"
+    r"\s*:\s*(?P<verses>\d{1,3}(?!\d)(?:\s*[-–]\s*\d{1,3}(?!\d))?)"
 )
 
 NOISE_ENG_RE = (r"\b(let s|let us|read|the|a|an|chapter|chap|ch"
-                r"|verse|verses|versus|vs|forward|attention|to|now|our"
+                r"|vs|forward|attention|to|now|our"
                 r"|turn|open|look|see|go|pay|pages|bible|book|books"
                 r"|words|word|says|said|saying|it|in|and|at|from"
                 r"|today|we|will|are|is|was|back|going|return|again|of)\b")
@@ -852,17 +1147,21 @@ def parse_references(text: str):
     if not text:
         return []
 
+    text = unicodedata.normalize("NFC", text)
+
     results = []
 
     t = normalize_romanized_ml(text.lower())
+    t = _separate_compact_book_chapter(t)
     for word, num in ORDINAL_WORDS_ENG.items():
         t = re.sub(rf"\b{word}\b", num, t)
     t = convert_word_numbers_eng(t)
     t = normalize_digits_ml(t)
-    t = convert_number_words_ml(t)
+    t = _convert_number_words_ml_preserving_books(t)
 
     # 1. English Parser Pipeline
-    t_eng = re.sub(r"[^a-z0-9 ]", " ", t)
+    # Keep colon notation intact for the explicit-verse regex below.
+    t_eng = re.sub(r"[^a-z0-9:–। \-]", " ", t)
     t_eng = re.sub(NOISE_ENG_RE, " ", t_eng)
     t_eng = " ".join(t_eng.split())
 
@@ -876,15 +1175,12 @@ def parse_references(text: str):
             raw_end   = min(len(text), m.end() + 60)
             if not _COSIGNAL_RE_ML.search(text[raw_start:raw_end]):
                 continue
-        # Reject implausible chapter numbers
-        try:
-            chap_int = int(m.group("chap"))
-            max_chap = _BOOK_CHAPTER_COUNTS_ML.get(eng, 999)
-            if chap_int > max_chap:
-                continue
-        except (ValueError, TypeError):
-            pass
-        results.append(f"{eng} {m.group('chap')}{(':' + m.group('verses')) if m.group('verses') else ''}")
+        if not _has_valid_chapter(eng, m.group("chap")):
+            continue
+        verses = m.group("verses")
+        if verses and not _valid_verse_number_ml(verses):
+            continue
+        results.append(f"{eng} {m.group('chap')}{(':' + verses) if verses else ''}")
 
     if results:
         return results
@@ -899,10 +1195,16 @@ def parse_references(text: str):
     for m in REF_RE_ML.finditer(t_ml):
         book_raw = m.group("book").strip()
         chap = m.group("chap")
-        verses = m.group("verses").replace("–", "-")
+        verses = re.sub(r"\s*[-–]\s*", "-", m.group("verses"))
         eng = resolve_book_ml(book_raw)
-        if eng:
-            results.append(f"{eng} {chap}:{verses}")
+        if (eng and _has_valid_chapter(eng, chap)
+                and _valid_verse_number_ml(verses)
+                and not _verse_marker_precedes_candidate_chapter(
+                    t, eng, chap, m.group("verses")
+                )):
+            # The live delivery boundary accepts one verse at a time; the
+            # transcript range is queued separately after the first verse.
+            results.append(f"{eng} {chap}:{verses.split('-', 1)[0]}")
 
     if results:
         return results
@@ -910,40 +1212,68 @@ def parse_references(text: str):
     # 3. Malayalam Parser Pipeline (Brute Force). Keep each book's numbers
     # within its own span; otherwise a verse before a repeated book name can
     # be combined with the next mention's chapter/verse.
-    book_hits = []
-    for ml_book in BOOKS_ML:
-        pattern = (r'(?<![\w\u0d00-\u0d7f])' + re.escape(ml_book) +
-                   r'(?![\w\u0d00-\u0d7f])')
-        for match in re.finditer(pattern, t):
-            book_hits.append((match.start(), match.end(), ml_book))
-    book_hits.sort(key=lambda hit: (hit[0], -(hit[1] - hit[0])))
-    distinct_hits = []
-    for hit in book_hits:
-        if not distinct_hits or hit[0] >= distinct_hits[-1][1]:
-            distinct_hits.append(hit)
+    distinct_hits = [
+        (match.start(), match.end(), match.group(1))
+        for match in _get_books_ml_pattern().finditer(t)
+    ]
 
     for index, (_, end, ml_book) in enumerate(distinct_hits):
         eng_book = BOOKS_ML[ml_book]
         next_start = distinct_hits[index + 1][0] if index + 1 < len(distinct_hits) else len(t)
         after = t[end:next_start]
+        after_raw = after
 
         for filler in NOISE_ML:
             after = after.replace(filler, " ")
         after = re.sub(NOISE_ENG_RE, " ", after)
         after = " ".join(after.split())
+        has_verse_marker = re.search(
+            r'(?:വാക്യ\S*|വചന\S*|വാ\.|വേഴ്സ്|\b(?:verses?|versus|vv?)\b)',
+            after_raw,
+            re.IGNORECASE,
+        )
+        first_number = re.search(r'\d', after_raw)
+        verse_marker_before_number = bool(
+            has_verse_marker and first_number
+            and has_verse_marker.start() < first_number.start()
+        )
 
-        m = re.search(r'(\d{1,3})\s*[:\-।]\s*(\d{1,3})', after)
-        if m:
+        m = re.search(
+            r'(?<!\d)(\d{1,3})(?!\d)\s*[:\-।]\s*(?<!\d)(\d{1,3})(?!\d)',
+            after,
+        )
+        if (m and not verse_marker_before_number
+                and _has_valid_chapter(eng_book, m.group(1))
+                and _valid_verse_number_ml(m.group(2))):
             results.append(f"{eng_book} {m.group(1)}:{m.group(2)}")
             continue
 
-        m2 = re.search(r'(\d{1,3})\D+(\d{1,3})', after)
+        # Spoken chapter/verse numbers may be separated by a verse cue. Require
+        # the cue between the two numbers so unrelated nearby numbers cannot be
+        # promoted to a verse reference.
+        m2 = re.search(
+            r'(?<!\d)(\d{1,3})(?!\d)\D{1,48}(?<!\d)(\d{1,3})(?!\d)',
+            after,
+        )
+        marker_between_numbers = False
         if m2:
+            raw_numbers = list(re.finditer(r'(?<!\d)\d{1,3}(?!\d)', after_raw))
+            if (len(raw_numbers) >= 2
+                    and raw_numbers[0].group(0) == m2.group(1)
+                    and raw_numbers[1].group(0) == m2.group(2)):
+                marker_between_numbers = any(
+                    raw_numbers[0].end() <= marker.start()
+                    and marker.end() <= raw_numbers[1].start()
+                    for marker in _ML_VERSE_MARKER_RE.finditer(after_raw)
+                )
+        if (m2 and marker_between_numbers and not verse_marker_before_number
+                and _has_valid_chapter(eng_book, m2.group(1))
+                and _valid_verse_number_ml(m2.group(2))):
             results.append(f"{eng_book} {m2.group(1)}:{m2.group(2)}")
             continue
 
-        m3 = re.search(r'(\d{1,3})', after)
-        if m3:
+        m3 = re.search(r'(?<!\d)(\d{1,3})(?!\d)', after)
+        if m3 and not has_verse_marker and _has_valid_chapter(eng_book, m3.group(1)):
             results.append(f"{eng_book} {m3.group(1)}")
             continue
 
@@ -960,12 +1290,12 @@ _VERSE_JUMP_RE = re.compile(
     re.IGNORECASE
 )
 _VERSE_JUMP_RE_ML = re.compile(
-    r'(\d{1,3})\s*വാക്യ'
-    r'|വാക്യ\S*\s+(\d{1,3})',
+    r'(?<!\d)(\d{1,3})(?!\d)\s*വാക്യ'
+    r'|വാക്യ\S*\s+(?<!\d)(\d{1,3})(?!\d)',
 )
 _VERSE_JUMP_RE_TRANS = re.compile(
-    r'(\d{1,3})\s*വേഴ്സ്'
-    r'|വേഴ്സ്\s+(\d{1,3})',
+    r'(?<!\d)(\d{1,3})(?!\d)\s*വേഴ്സ്'
+    r'|വേഴ്സ്\s+(?<!\d)(\d{1,3})(?!\d)',
 )
 
 def parse_verse_jump(text: str):
@@ -979,7 +1309,7 @@ def parse_verse_jump(text: str):
     if not text:
         return None
 
-    t = text.lower()
+    t = normalize_romanized_ml(unicodedata.normalize("NFC", text).lower())
     for word, num in ORDINAL_WORDS_ENG.items():
         t = re.sub(rf"\b{word}\b", num, t)
     t = convert_word_numbers_eng(t)
