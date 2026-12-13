@@ -40,7 +40,6 @@ Design notes:
 import logging
 import threading
 import urllib.parse
-import traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 logger = logging.getLogger(__name__)
@@ -116,8 +115,10 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         try:
             handler(params)
         except Exception as exc:
-            logger.error(f"[bridge] Unhandled error in {path}: {exc}")
-            self._send(500, f"Internal error: {exc}")
+            logger.error(
+                f"[bridge] Unhandled error in {path} ({type(exc).__name__})"
+            )
+            self._send(500, "Internal error. Check the local VerseView application log.")
 
     # ── Engine power (remote start/stop) ──────────────────────────────────────
 
@@ -139,8 +140,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             logger.info("[bridge] /start → engine start scheduled")
             self._send(200, "Starting VerseView engine… (give it a few seconds to connect)")
         except Exception as exc:
-            logger.error(f"[bridge] /start failed: {exc}")
-            self._send(500, f"Could not start engine: {exc}")
+            logger.error(f"[bridge] /start failed ({type(exc).__name__})")
+            self._send(500, "Could not start the engine. Check the local app log.")
 
     def _handle_stop(self, params):
         """Stop the VerseView engine on the host machine."""
@@ -155,8 +156,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             logger.info("[bridge] /stop → engine stop scheduled")
             self._send(200, "Stopping VerseView engine…")
         except Exception as exc:
-            logger.error(f"[bridge] /stop failed: {exc}")
-            self._send(500, f"Could not stop engine: {exc}")
+            logger.error(f"[bridge] /stop failed ({type(exc).__name__})")
+            self._send(500, "Could not stop the engine. Check the local app log.")
 
     # ── Verse override + clear (routed through the engine helpers) ─────────────
 
@@ -170,9 +171,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             import vv_streaming_master as _engine
             ok, msg = _engine.remote_present_verse(ref)
         except Exception as exc:
-            logger.error(f"[bridge] /goto failed: {exc}")
-            traceback.print_exc()
-            self._send(500, f"Selenium error: {exc}")
+            logger.error(f"[bridge] /goto failed ({type(exc).__name__})")
+            self._send(500, "Could not display that reference. Check the local app log.")
             return
 
         if ok:
@@ -191,8 +191,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             import vv_streaming_master as _engine
             ok, msg = _engine.remote_clear()
         except Exception as exc:
-            logger.error(f"[bridge] /clear failed: {exc}")
-            self._send(500, f"Clear error: {exc}")
+            logger.error(f"[bridge] /clear failed ({type(exc).__name__})")
+            self._send(500, "Could not clear the presentation. Check the local app log.")
             return
         if ok:
             logger.info("[bridge] /clear → screen cleared")
@@ -220,8 +220,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             logger.info("[bridge] /present clicked")
             self._send(200, "Re-presented current verse")
         except Exception as exc:
-            logger.error(f"[bridge] /present failed: {exc}")
-            self._send(500, f"Selenium error: {exc}")
+            logger.error(f"[bridge] /present failed ({type(exc).__name__})")
+            self._send(500, "Could not re-present the verse. Check the local app log.")
 
     def _handle_next(self, params):
         """Click the forward/next navigation button on control.html."""
@@ -248,8 +248,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             logger.info("[bridge] /next clicked")
             self._send(200, "Next verse")
         except Exception as exc:
-            logger.error(f"[bridge] /next failed: {exc}")
-            self._send(500, f"Selenium error: {exc}")
+            logger.error(f"[bridge] /next failed ({type(exc).__name__})")
+            self._send(500, "Could not move to the next verse. Check the local app log.")
 
     def _handle_prev(self, params):
         """Click the backward/prev navigation button on control.html."""
@@ -279,8 +279,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             logger.info("[bridge] /prev clicked")
             self._send(200, "Previous verse")
         except Exception as exc:
-            logger.error(f"[bridge] /prev failed: {exc}")
-            self._send(500, f"Selenium error: {exc}")
+            logger.error(f"[bridge] /prev failed ({type(exc).__name__})")
+            self._send(500, "Could not move to the previous verse. Check the local app log.")
 
     def _handle_close(self, params):
         driver = self._driver_or_503()
@@ -293,8 +293,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             logger.info("[bridge] /close clicked")
             self._send(200, "Closed presentation")
         except Exception as exc:
-            logger.error(f"[bridge] /close failed: {exc}")
-            self._send(500, f"Selenium error: {exc}")
+            logger.error(f"[bridge] /close failed ({type(exc).__name__})")
+            self._send(500, "Could not close the presentation. Check the local app log.")
 
     def _handle_status(self, params):
         """Report engine running + connection + current verse as one line.
@@ -314,7 +314,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             if book and chap:
                 context = f"{book} {chap}" + (f":{vs}" if vs else "")
         except Exception as exc:
-            logger.warning(f"[bridge] /status snapshot failed: {exc}")
+            logger.warning(f"[bridge] /status snapshot failed ({type(exc).__name__})")
 
         if running and connected:
             state = "🟢 Engine running and connected to VerseView"
@@ -336,7 +336,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             snap = _engine.remote_status()
             vv_ver = snap.get("vv_version", "unknown")
         except Exception as exc:
-            logger.warning(f"[bridge] /version snapshot failed: {exc}")
+            logger.warning(f"[bridge] /version snapshot failed ({type(exc).__name__})")
         self._send(200, vv_ver)
 
     # ── Helpers ────────────────────────────────────────────────────────────────
@@ -406,7 +406,9 @@ def start_bot_bridge(controller=None, port: int = 50011, gui_app=None):
         _server = HTTPServer(("127.0.0.1", port), _BridgeHandler)
     except OSError as exc:
         # Most likely the port is already held by a previous run in this process.
-        logger.error(f"[bridge] Could not bind port {port}: {exc}")
+        logger.error(
+            f"[bridge] Could not bind port {port} ({type(exc).__name__})"
+        )
         raise
 
     def _serve():
@@ -414,7 +416,9 @@ def start_bot_bridge(controller=None, port: int = 50011, gui_app=None):
         try:
             _server.serve_forever()
         except Exception as exc:
-            logger.error(f"[bridge] Server stopped unexpectedly: {exc}")
+            logger.error(
+                f"[bridge] Server stopped unexpectedly ({type(exc).__name__})"
+            )
 
     thread = threading.Thread(target=_serve, name="vv-bot-bridge", daemon=True)
     thread.start()

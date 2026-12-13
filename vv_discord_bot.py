@@ -134,7 +134,9 @@ async def _repost_panel(interaction: discord.Interaction, ref: str, note: str):
     try:
         await interaction.channel.send(content=_panel_text(ref, note), view=new_view)
     except Exception as exc:
-        logger.error(f"Could not post refreshed panel: {exc}")
+        logger.error(
+            f"Could not post refreshed panel ({type(exc).__name__})."
+        )
     try:
         await interaction.message.delete()
     except Exception:
@@ -305,7 +307,10 @@ async def _run_forever():
             emit('error',reason='authentication')
             return
         except Exception as exc:
-            logger.error(f"Bot session ended ({exc}) — reconnecting in {backoff}s")
+            logger.error(
+                f"Bot session ended ({type(exc).__name__}) — "
+                f"reconnecting in {backoff}s"
+            )
         else:
             logger.warning(f"Bot session closed — reconnecting in {backoff}s")
         finally:
@@ -327,5 +332,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     except Exception as exc:
-        logger.error(f"Bot crashed: {exc}")
+        logger.error(f"Bot crashed ({type(exc).__name__}).")
         sys.exit(1)

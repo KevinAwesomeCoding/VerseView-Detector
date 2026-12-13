@@ -63,7 +63,7 @@ class VersionDetector:
         try:
             title = driver.title or ""
         except Exception as exc:
-            logger.error(f"[VersionDetector] Could not read page title: {exc}")
+            logger.error(f"[VersionDetector] Could not read page title ({type(exc).__name__})")
             return VERSION_UNKNOWN
 
         match = _TITLE_PATTERN.search(title)
@@ -132,7 +132,7 @@ class VVSharedActions:
             driver.execute_script("arguments[0].value = arguments[1];", box, ref)
             return True
         except Exception as exc:
-            logger.error(f"[Shared] set_reference failed: {exc}")
+            logger.error(f"[Shared] set_reference failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -145,7 +145,7 @@ class VVSharedActions:
             logger.debug("[Shared] get_verses clicked")
             return True
         except Exception as exc:
-            logger.error(f"[Shared] get_verses failed: {exc}")
+            logger.error(f"[Shared] get_verses failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -158,7 +158,7 @@ class VVSharedActions:
             logger.debug("[Shared] present_verse clicked")
             return True
         except Exception as exc:
-            logger.error(f"[Shared] present_verse failed: {exc}")
+            logger.error(f"[Shared] present_verse failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -210,7 +210,7 @@ class VVSharedActions:
             logger.debug(f"[Shared] search_songs: \"{query}\"")
             return True
         except Exception as exc:
-            logger.error(f"[Shared] search_songs failed: {exc}")
+            logger.error(f"[Shared] search_songs failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -226,7 +226,7 @@ class VVSharedActions:
             sel = driver.find_element(By.ID, "songID")
             return driver.execute_script("return arguments[0].value;", sel) or ""
         except Exception as exc:
-            logger.error(f"[Shared] get_selected_song failed: {exc}")
+            logger.error(f"[Shared] get_selected_song failed ({type(exc).__name__})")
             return ""
 
     @staticmethod
@@ -238,7 +238,7 @@ class VVSharedActions:
             driver.execute_script("arguments[0].value = arguments[1];", sel, value)
             return True
         except Exception as exc:
-            logger.error(f"[Shared] set_selected_song failed: {exc}")
+            logger.error(f"[Shared] set_selected_song failed ({type(exc).__name__})")
             return False
 
     # ── Tab switching ─────────────────────────────────────────────────────────
@@ -288,7 +288,7 @@ class VerseView10Adapter:
             sel = driver.find_element(By.ID, "schID")
             return driver.execute_script("return arguments[0].value;", sel) or ""
         except Exception as exc:
-            logger.error(f"[V10] get_selected_schedule failed: {exc}")
+            logger.error(f"[V10] get_selected_schedule failed ({type(exc).__name__})")
             return ""
 
     @staticmethod
@@ -300,7 +300,7 @@ class VerseView10Adapter:
             driver.execute_script("arguments[0].value = arguments[1];", sel, value)
             return True
         except Exception as exc:
-            logger.error(f"[V10] set_selected_schedule failed: {exc}")
+            logger.error(f"[V10] set_selected_schedule failed ({type(exc).__name__})")
             return False
 
     # ── Song Bookmark (V10 only) ──────────────────────────────────────────────
@@ -320,7 +320,7 @@ class VerseView10Adapter:
             cb = driver.find_element(By.ID, "twoLinePresent")
             return driver.execute_script("return arguments[0].checked;", cb) or False
         except Exception as exc:
-            logger.error(f"[V10] get_two_line_present failed: {exc}")
+            logger.error(f"[V10] get_two_line_present failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -332,7 +332,7 @@ class VerseView10Adapter:
             driver.execute_script("arguments[0].checked = arguments[1];", cb, checked)
             return True
         except Exception as exc:
-            logger.error(f"[V10] set_two_line_present failed: {exc}")
+            logger.error(f"[V10] set_two_line_present failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -343,7 +343,7 @@ class VerseView10Adapter:
             cb = driver.find_element(By.ID, "twoLinePresent2")
             return driver.execute_script("return arguments[0].checked;", cb) or False
         except Exception as exc:
-            logger.error(f"[V10] get_two_line_present2 failed: {exc}")
+            logger.error(f"[V10] get_two_line_present2 failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -355,7 +355,7 @@ class VerseView10Adapter:
             driver.execute_script("arguments[0].checked = arguments[1];", cb, checked)
             return True
         except Exception as exc:
-            logger.error(f"[V10] set_two_line_present2 failed: {exc}")
+            logger.error(f"[V10] set_two_line_present2 failed ({type(exc).__name__})")
             return False
 
 
@@ -385,7 +385,7 @@ class VerseView11Adapter:
             sel = driver.find_element(By.ID, "schEventSelID")
             return driver.execute_script("return arguments[0].value;", sel) or ""
         except Exception as exc:
-            logger.error(f"[V11] get_selected_event failed: {exc}")
+            logger.error(f"[V11] get_selected_event failed ({type(exc).__name__})")
             return ""
 
     @staticmethod
@@ -403,7 +403,7 @@ class VerseView11Adapter:
             logger.debug(f"[V11] set_selected_event: {value}")
             return True
         except Exception as exc:
-            logger.error(f"[V11] set_selected_event failed: {exc}")
+            logger.error(f"[V11] set_selected_event failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -414,7 +414,7 @@ class VerseView11Adapter:
             container = driver.find_element(By.ID, "schItemsID")
             return driver.execute_script("return arguments[0].innerHTML;", container) or ""
         except Exception as exc:
-            logger.error(f"[V11] get_event_items_html failed: {exc}")
+            logger.error(f"[V11] get_event_items_html failed ({type(exc).__name__})")
             return ""
 
     # ── Custom Tab (V11 only) ─────────────────────────────────────────────────
@@ -433,7 +433,7 @@ class VerseView11Adapter:
             driver.execute_script("arguments[0].value = arguments[1];", inp, title)
             return True
         except Exception as exc:
-            logger.error(f"[V11] set_custom_title failed: {exc}")
+            logger.error(f"[V11] set_custom_title failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -445,7 +445,7 @@ class VerseView11Adapter:
             driver.execute_script("arguments[0].value = arguments[1];", inp, text)
             return True
         except Exception as exc:
-            logger.error(f"[V11] set_custom_text failed: {exc}")
+            logger.error(f"[V11] set_custom_text failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -461,7 +461,7 @@ class VerseView11Adapter:
             sel = driver.find_element(By.ID, "customEventSelID")
             return driver.execute_script("return arguments[0].value;", sel) or ""
         except Exception as exc:
-            logger.error(f"[V11] get_selected_custom_event failed: {exc}")
+            logger.error(f"[V11] get_selected_custom_event failed ({type(exc).__name__})")
             return ""
 
     @staticmethod
@@ -473,7 +473,7 @@ class VerseView11Adapter:
             driver.execute_script("arguments[0].value = arguments[1];", sel, value)
             return True
         except Exception as exc:
-            logger.error(f"[V11] set_selected_custom_event failed: {exc}")
+            logger.error(f"[V11] set_selected_custom_event failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -496,7 +496,7 @@ class VerseView11Adapter:
             sel = driver.find_element(By.ID, "eventSelID")
             return driver.execute_script("return arguments[0].value;", sel) or ""
         except Exception as exc:
-            logger.error(f"[V11] get_selected_song_event failed: {exc}")
+            logger.error(f"[V11] get_selected_song_event failed ({type(exc).__name__})")
             return ""
 
     @staticmethod
@@ -508,7 +508,7 @@ class VerseView11Adapter:
             driver.execute_script("arguments[0].value = arguments[1];", sel, value)
             return True
         except Exception as exc:
-            logger.error(f"[V11] set_selected_song_event failed: {exc}")
+            logger.error(f"[V11] set_selected_song_event failed ({type(exc).__name__})")
             return False
 
     @staticmethod
@@ -531,7 +531,7 @@ class VerseView11Adapter:
                 "return document.documentElement.getAttribute('data-theme') || '';"
             ) or ""
         except Exception as exc:
-            logger.error(f"[V11] get_current_theme failed: {exc}")
+            logger.error(f"[V11] get_current_theme failed ({type(exc).__name__})")
             return ""
 
 
@@ -800,5 +800,5 @@ def _click_by_id(driver, element_id: str, label: str) -> bool:
         logger.debug(f"[{label}] clicked #{element_id}")
         return True
     except Exception as exc:
-        logger.error(f"[{label}] click #{element_id} failed: {exc}")
+        logger.error(f"[{label}] click #{element_id} failed ({type(exc).__name__})")
         return False
