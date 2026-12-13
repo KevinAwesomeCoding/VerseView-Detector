@@ -4156,6 +4156,8 @@ onwards_timer      = None
 onwards_target_ref = None
 onwards_trigger    = None
 onwards_target_text = None
+_onwards_generation = 0
+_onwards_state_lock = threading.RLock()
 
 
 # Counter for consecutive NO matches — abort ONWARDS if clearly in wrong chapter
@@ -4167,14 +4169,22 @@ _ONWARDS_MISMATCH_LIMIT = 12  # abort after this many straight NO results
 
 
 def _stop_onwards():
-    global onwards_active, onwards_timer, onwards_target_ref, onwards_trigger, _onwards_consecutive_no
-    onwards_active          = False
-    _onwards_consecutive_no = 0
-    if onwards_timer:
-        onwards_timer.cancel()
-    onwards_timer      = None
-    onwards_target_ref = None
-    onwards_trigger    = None
+    global onwards_active, onwards_timer, onwards_target_ref, onwards_trigger
+    global onwards_target_text, _onwards_consecutive_no, _onwards_generation
+    global _onwards_semantic_in_flight, _onwards_last_excerpt, _onwards_last_check_time
+    with _onwards_state_lock:
+        _onwards_generation += 1
+        onwards_active          = False
+        _onwards_consecutive_no = 0
+        if onwards_timer:
+            onwards_timer.cancel()
+        onwards_timer       = None
+        onwards_target_ref  = None
+        onwards_trigger     = None
+        onwards_target_text = None
+        _onwards_semantic_in_flight = False
+        _onwards_last_excerpt = ""
+        _onwards_last_check_time = 0.0
     logger.info("⏹️ ONWARDS mode stopped")
 
 def _cancel_vtc(reason="Pending verse cancelled", outcome="CANCELLED"):
@@ -4301,38 +4311,49 @@ def check_vtc(text, controller) -> bool:
 
 def _reset_onwards_timer():
     global onwards_timer
-    if onwards_timer:
-        onwards_timer.cancel()
-    onwards_timer        = threading.Timer(60.0, _stop_onwards)
-    onwards_timer.daemon = True
-    onwards_timer.start()
+    with _onwards_state_lock:
+        if onwards_timer:
+            onwards_timer.cancel()
+        onwards_timer        = threading.Timer(60.0, _stop_onwards)
+        onwards_timer.daemon = True
+        onwards_timer.start()
 
 
 def _fetch_next_onwards():
     global onwards_target_ref, onwards_trigger, onwards_target_text
-    if not onwards_active:
-        return
-    next_v = onwards_verse + 1
-    ref    = f"{onwards_book} {onwards_chapter}:{next_v}"
+    with _onwards_state_lock:
+        if not onwards_active or _shutdown_flag.is_set():
+            return
+        generation = _onwards_generation
+        book, chapter, verse = onwards_book, onwards_chapter, onwards_verse
+    next_v = verse + 1
+    ref = f"{book} {chapter}:{next_v}"
     text   = fetch_verse_text(ref)
+    with _onwards_state_lock:
+        if (generation != _onwards_generation or not onwards_active
+                or _shutdown_flag.is_set()):
+            return
+        if text:
+            onwards_target_text = text
+            words = re.findall(r'[a-z]+', text.lower())[:6]
+            onwards_trigger = " ".join(words)
+            onwards_target_ref = ref
+        else:
+            _stop_onwards()
     if text:
-        onwards_target_text = text
-        words           = re.findall(r'[a-z]+', text.lower())[:6]
-        onwards_trigger    = " ".join(words)
-        onwards_target_ref = ref
         logger.info(f"⏭️ ONWARDS READY: {ref}")
     else:
         logger.warning(f"⚠️ ONWARDS couldn't fetch {ref} — stopping.")
-        _stop_onwards()
 
 
 def _start_onwards(book, chapter, verse):
     global onwards_active, onwards_book, onwards_chapter, onwards_verse
     _stop_onwards()
-    onwards_active  = True
-    onwards_book    = book
-    onwards_chapter = chapter
-    onwards_verse   = int(verse)
+    with _onwards_state_lock:
+        onwards_active  = True
+        onwards_book    = book
+        onwards_chapter = chapter
+        onwards_verse   = int(verse)
     _reset_onwards_timer()
     logger.info(f"▶️ ONWARDS mode started from {book} {chapter}:{verse}")
     threading.Thread(target=_fetch_next_onwards, daemon=True).start()
@@ -4344,27 +4365,28 @@ _onwards_last_excerpt       = ""
 
 def _check_onwards_advance(text, controller) -> bool:
     global onwards_verse, _onwards_semantic_in_flight, _onwards_last_excerpt, _onwards_last_check_time
-    if not onwards_active or not onwards_target_ref or not onwards_target_text:
-        return False
-        
     now = time.time()
-    if now - _onwards_last_check_time < 3.0:
-        return False # Minimum 3s between semantic checks for ONWARDS
-        
-    excerpt = _excerpt_since_last_advance(40)
-    
-    if excerpt and cerebras_client:
-        if _onwards_semantic_in_flight:
+    with _onwards_state_lock:
+        if not onwards_active or not onwards_target_ref or not onwards_target_text:
             return False
-        if excerpt == _onwards_last_excerpt:
-            return False
-            
+        if now - _onwards_last_check_time < 3.0:
+            return False  # Minimum 3s between semantic checks for ONWARDS
         current_ref = onwards_target_ref
         current_text = onwards_target_text
         onwards_epoch = _delivery_epoch
-        _onwards_semantic_in_flight = True
-        _onwards_last_excerpt = excerpt
-        _onwards_last_check_time = now
+        onwards_generation = _onwards_generation
+
+    excerpt = _excerpt_since_last_advance(40)
+
+    if excerpt and cerebras_client:
+        with _onwards_state_lock:
+            if (onwards_generation != _onwards_generation or not onwards_active
+                    or onwards_target_ref != current_ref or onwards_target_text != current_text
+                    or _onwards_semantic_in_flight or excerpt == _onwards_last_excerpt):
+                return False
+            _onwards_last_check_time = now
+            _onwards_semantic_in_flight = True
+            _onwards_last_excerpt = excerpt
         
         def task():
             global onwards_verse, _onwards_semantic_in_flight, _onwards_last_excerpt, _onwards_consecutive_no
@@ -4375,21 +4397,36 @@ def _check_onwards_advance(text, controller) -> bool:
                 if _shutdown_flag.is_set():
                     return
                 if matched:
-                    if onwards_epoch == _delivery_epoch and onwards_active and onwards_target_ref == current_ref:
+                    with _onwards_state_lock:
+                        is_current = (
+                            onwards_generation == _onwards_generation
+                            and onwards_active
+                            and onwards_target_ref == current_ref
+                        )
+                    if is_current and onwards_epoch == _delivery_epoch:
                         _onwards_consecutive_no = 0  # reset mismatch counter on success
                         logger.info(f"🎯 ONWARDS ADVANCE: {current_ref} (Cerebras)")
                         if not controller.send_verse(current_ref, bypass_cooldown=True, source="ONWARDS", expected_epoch=onwards_epoch):
                             return
+                        with _onwards_state_lock:
+                            if (onwards_generation != _onwards_generation or not onwards_active
+                                    or onwards_target_ref != current_ref):
+                                return
+                            onwards_verse += 1
                         _mark_advance_offset()
-                        onwards_verse += 1
                         _reset_onwards_timer()
                         threading.Thread(target=_fetch_next_onwards, daemon=True).start()
                 else:
                     # Bug 1: Track consecutive NO results to detect chapter mismatch
-                    _onwards_consecutive_no += 1
-                    if _onwards_consecutive_no >= _ONWARDS_MISMATCH_LIMIT:
+                    with _onwards_state_lock:
+                        if (onwards_generation != _onwards_generation or not onwards_active
+                                or onwards_target_ref != current_ref):
+                            return
+                        _onwards_consecutive_no += 1
+                        mismatch_count = _onwards_consecutive_no
+                    if mismatch_count >= _ONWARDS_MISMATCH_LIMIT:
                         logger.warning(
-                            f"⚠️ ONWARDS MISMATCH: {_onwards_consecutive_no} consecutive NO results "
+                            f"⚠️ ONWARDS MISMATCH: {mismatch_count} consecutive NO results "
                             f"for {current_ref} — aborting ONWARDS (likely wrong chapter context)"
                         )
                         _stop_onwards()
@@ -4398,8 +4435,10 @@ def _check_onwards_advance(text, controller) -> bool:
                                 "onwards_worker", "ERROR", "Onwards worker failed",
                                 error_type=type(exc).__name__)
             finally:
-                _onwards_semantic_in_flight = False
-                _onwards_last_excerpt = ""  # clear so next new excerpt triggers a fresh check
+                with _onwards_state_lock:
+                    if onwards_generation == _onwards_generation:
+                        _onwards_semantic_in_flight = False
+                        _onwards_last_excerpt = ""  # clear so the next excerpt triggers a fresh check
                 
         _onwards_t = threading.Thread(target=task, daemon=True)
         _active_bg_threads.append(_onwards_t)
@@ -4407,21 +4446,45 @@ def _check_onwards_advance(text, controller) -> bool:
         return False
 
     # Fallback: legacy keyword trigger when no Cerebras client
-    if not cerebras_client and onwards_trigger:
-        transcript_words = set(re.findall(r'[a-z]+', text.lower()))
-        check_words      = onwards_trigger.split()[:4]
-        if not check_words:
-            return False
-        matches   = sum(1 for w in check_words if w in transcript_words)
-        threshold = min(2, len(check_words))
-        if matches >= threshold:
-            logger.info(f"🎯 ONWARDS ADVANCE: {onwards_target_ref} (heard '{onwards_trigger[:30]}')")
-            if not controller.send_verse(onwards_target_ref, bypass_cooldown=True, source="ONWARDS"):
+    if not cerebras_client:
+        with _onwards_state_lock:
+            if (onwards_generation != _onwards_generation or not onwards_active
+                    or onwards_target_ref != current_ref or _onwards_semantic_in_flight):
                 return False
-            onwards_verse += 1
-            _reset_onwards_timer()
-            threading.Thread(target=_fetch_next_onwards, daemon=True).start()
-            return True
+            trigger = onwards_trigger
+            if not trigger:
+                return False
+            _onwards_semantic_in_flight = True
+            _onwards_last_check_time = now
+        transcript_words = set(re.findall(r'[a-z]+', text.lower()))
+        check_words = trigger.split()[:4]
+        try:
+            if not check_words:
+                return False
+            matches = sum(1 for w in check_words if w in transcript_words)
+            threshold = min(2, len(check_words))
+            if matches >= threshold:
+                with _onwards_state_lock:
+                    if (onwards_generation != _onwards_generation or not onwards_active
+                            or onwards_target_ref != current_ref):
+                        return False
+                logger.info(f"🎯 ONWARDS ADVANCE: {current_ref} (heard '{trigger[:30]}')")
+                if not controller.send_verse(current_ref, bypass_cooldown=True, source="ONWARDS",
+                                             expected_epoch=onwards_epoch):
+                    return False
+                with _onwards_state_lock:
+                    if (onwards_generation != _onwards_generation or not onwards_active
+                            or onwards_target_ref != current_ref):
+                        return False
+                    onwards_verse += 1
+                _reset_onwards_timer()
+                threading.Thread(target=_fetch_next_onwards, daemon=True).start()
+                return True
+        finally:
+            with _onwards_state_lock:
+                if onwards_generation == _onwards_generation:
+                    _onwards_semantic_in_flight = False
+                    _onwards_last_excerpt = ""
     return False
 
 
