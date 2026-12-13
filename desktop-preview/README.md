@@ -5,22 +5,25 @@ in the development app, or run `npm run web` from this directory for a separate
 local host. Optional LAN sharing supports another device on the same network.
 See [VerseView Remote](WEB_REMOTE.md) for pairing, profiles and browser limits.
 
-A separate Electron dashboard for macOS and Windows, with local engine events,
-**start/stop, candidate approval, speech settings and cloud-provider configuration**, and a separate sample demo. The
-Python companion owns microphone/STT, settings, and guarded delivery. Version
-0.11.6 bundles the native backend, recovery, warmup, watcher suggestions, editable outline notes, owned Discord bot controls and private credential sync, reviewed free cloud routing and consumer cloud Settings; external-detector observation still works.
-The installed detector remains unchanged. Physical acceptance and installation readiness remain open.
+A separate Electron dashboard for macOS and Windows provides local engine events,
+**start/stop, candidate approval, speech settings and cloud-provider
+configuration**, with a separate sample demo. Its Python companion owns
+microphone/STT, settings, and guarded delivery. The package includes the native
+backend, recovery, warmup, watcher suggestions, editable outline notes, owned
+Discord bot controls, private credential sync, reviewed free-cloud routing, and
+consumer cloud Settings. External-detector observation remains available. The
+companion is distributed separately from the installed detector.
 
 ## Standalone companion
 
-The Mac development artifact now includes a frozen Python companion. Press
-**Launch bundled backend** to create a private preview profile and start the
-host. On first use, existing detector settings and managed GCP credential files
-are copied into that profile, preserving unknown fields and the original files.
-Later launches retain the preview's own changes. Saved credentials never enter the
-observer feed or prefilled forms; replacement fields are write-only. **Launching does not start recognition**, even when copied settings
-have auto-start enabled. Normal launch enumerates input devices; verification
-uses synthetic devices instead.
+In a packaged build that includes the Python companion, press **Launch bundled
+backend** to create a private preview profile and start the host. On first use,
+existing detector settings and managed GCP credential files are copied into
+that profile, preserving unknown fields and the original files. Later launches
+retain the preview's own changes. Saved credentials never enter the observer
+feed or prefilled forms; replacement fields are write-only. **Launching does not
+start recognition**, even when copied settings have auto-start enabled. Normal
+launch enumerates input devices; verification uses synthetic devices instead.
 
 Press Start engine only when ready to use the configured microphone/provider and
 VerseVIEW target. Scoped real speech results and their limits are in PHYSICAL_VERIFICATION.md and SEMANTIC_QUEUE_VERIFICATION.md. Backend
