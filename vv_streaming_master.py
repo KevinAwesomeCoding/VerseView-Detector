@@ -45,10 +45,13 @@ except ImportError:
     WatcherStatus = None
     WatcherConfig = None
 
-from parse_reference_eng import parse_references as parse_eng, normalize_numbers_only as norm_eng, resolve_book as resolve_book_eng, set_spoken_numeral_mode
-from parse_reference_hindi import parse_references as parse_hindi, normalize_numbers_only as norm_hindi
+from parse_reference_eng import (MAX_BIBLE_VERSE_NUMBER, parse_references as parse_eng,
+                                 normalize_numbers_only as norm_eng, resolve_book as resolve_book_eng,
+                                 set_spoken_numeral_mode)
+from parse_reference_hindi import (BOOKS_HI as _BOOKS_HI, parse_references as parse_hindi,
+                                   normalize_numbers_only as norm_hindi)
 from parse_reference_ml import (parse_references as parse_ml, normalize_numbers_only as norm_ml,
-                                BOOKS_ML, normalize_chillu)
+                                BOOKS_ML, normalize_chillu, normalize_romanized_ml)
 from bible_fetcher import fetch_verse as multi_fetch, fetch_chapter as _fetch_chapter_raw
 
 from stt_providers.deepgram_provider import DeepgramProvider
@@ -57,6 +60,74 @@ from stt_providers.sarvam_provider import SarvamProvider
 from stt_providers.gladia_provider import GladiaProvider
 from stt_providers.google_cloud_provider import GoogleCloudProvider
 from stt_providers.local_whisper_provider import LocalWhisperProvider
+from stt_providers.utils import sleep_or_stop
+
+
+_ROMANIZED_HINDI_BOOK_RE = re.compile(
+    r"\b(?:" + "|".join(
+        re.escape(alias) for alias in sorted(
+            (alias for alias in _BOOKS_HI if alias.isascii()), key=len, reverse=True
+        )
+    ) + r")\b",
+    re.IGNORECASE,
+)
+_ROMANIZED_HINDI_CUE_RE = re.compile(
+    r"\b(?:adhyay|adhyaay|adhyaya|adhyaaya|vachan|vachana|pad)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_multi_language(text):
+    """Route multilingual transcripts to the parser matching their script."""
+    if not text:
+        return []
+    malayalam = re.search(r"[\u0d00-\u0d7f]", text)
+    hindi = re.search(r"[\u0900-\u097f]", text)
+    if malayalam and (not hindi or malayalam.start() <= hindi.start()):
+        return parse_ml(text)
+    if hindi:
+        return parse_hindi(text)
+    if normalize_romanized_ml(text.lower()) != text.lower():
+        return parse_ml(text)
+    if (_ROMANIZED_HINDI_BOOK_RE.search(text)
+            and _ROMANIZED_HINDI_CUE_RE.search(text)):
+        return parse_hindi(text)
+    return parse_eng(text)
+
+
+def normalize_multi_language_numbers(text):
+    """Use the matching number normalizer in multilingual mode."""
+    if not text:
+        return ""
+    malayalam = re.search(r"[\u0d00-\u0d7f]", text)
+    hindi = re.search(r"[\u0900-\u097f]", text)
+    if malayalam and (not hindi or malayalam.start() <= hindi.start()):
+        return norm_ml(text)
+    if hindi:
+        return norm_hindi(text)
+    if normalize_romanized_ml(text.lower()) != text.lower():
+        return norm_ml(text)
+    if (_ROMANIZED_HINDI_BOOK_RE.search(text)
+            and _ROMANIZED_HINDI_CUE_RE.search(text)):
+        return norm_hindi(text)
+    return norm_eng(text)
+
+
+def _safe_url_origin(url: str) -> str:
+    """Return scheme and host only for diagnostics; omit URL credentials/path."""
+    try:
+        parsed = _urlsplit(url)
+        if not parsed.scheme or not parsed.hostname:
+            return "<configured URL>"
+        host = parsed.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        if parsed.port is not None:
+            host = f"{host}:{parsed.port}"
+        return f"{parsed.scheme}://{host}"
+    except (TypeError, ValueError):
+        return "<configured URL>"
+
 
 def fetch_chapter_verses(book: str, chapter: str) -> list:
     """GUI-callable: returns [{num, text}] for the current translation."""
@@ -2026,6 +2097,7 @@ _last_presented_time = 0.0
 # ── DUAL STT GLOBALS ──────────────────────────────────────────────────────────
 DUAL_STT_ENABLED              = False
 SECONDARY_LANGUAGE            = None   # "en" | "hi" | "ml"
+SECONDARY_AAI_LANGUAGE         = "en"   # "en" | "hi" | "multi"
 SECONDARY_PARSER              = None   # parse_eng / parse_hindi / parse_ml
 SECONDARY_DEEPGRAM_LANGUAGE   = "en"
 SECONDARY_DEEPGRAM_MODEL      = "nova-3"
@@ -2186,7 +2258,7 @@ _rep_drop_until      : dict  = {}   # tag → timestamp; chunks silenced until t
 
 _blocked_context_hashes = {}
 _BLOCKED_DEDUP_SECS = 30.0
-_MAX_VERSE_NUMBER = 200
+_MAX_VERSE_NUMBER = MAX_BIBLE_VERSE_NUMBER
 
 # ── Discord send dedup (Bug 4: dual-STT duplicate posts) ─────────────────────
 # Both AAI and SEC streams share the same VerseController and dedup window, but
@@ -2923,6 +2995,7 @@ def configure(
     global _sermon_anchor_book, _sermon_anchor_chapter, _sermon_anchor_verse
     global _xref_anchor_book, _xref_anchor_chapter, _xref_anchor_verse, _xref_anchor_time
     global DUAL_STT_ENABLED, SECONDARY_LANGUAGE, SECONDARY_PARSER
+    global SECONDARY_AAI_LANGUAGE
     global SECONDARY_DEEPGRAM_LANGUAGE, SECONDARY_DEEPGRAM_MODEL, SECONDARY_USE_SARVAM
     global _force_stopped
     _force_stopped = False
@@ -2994,10 +3067,8 @@ def configure(
              'cloudflare': cloudflare_api_token, 'cloudflare_account_id': cloudflare_account_id},
             UsageLedger(os.path.join(os.path.dirname(_log_file_path()), 'free-cloud-usage.sqlite3')))
         logger.info('Free-only cloud profile enabled; local routes and legacy cloud fallbacks are bypassed.')
-    # Normalize "assemblyai_pro" / "assemblyai_multilingual" → "assemblyai" so
-    # main() STT_ENGINE == "assemblyai" branches always match.  The model variant
-    # is conveyed via AAI_LANGUAGE: "multi" → universal-streaming-multilingual,
-    # else → u3-rt-pro (set below in the language routing block).
+    # Normalize the saved AssemblyAI presets to the provider route expected by
+    # main(); the multilingual preset enables per-turn language reporting.
     _raw_engine = stt_engine.lower().strip() if stt_engine else "deepgram"
     STT_ENGINE  = "assemblyai" if _raw_engine.startswith("assemblyai") else _raw_engine
     _primary_aai_multilingual = (_raw_engine == "assemblyai_multilingual")
@@ -3282,9 +3353,15 @@ def configure(
         PRIMARY_LANGUAGE       = "en"
         DEEPGRAM_LANGUAGE      = "en"
         DEEPGRAM_MODEL         = "nova-3"
-        PRIMARY_PARSER         = parse_eng
-        normalize_numbers_only = norm_eng
-        # Use "multi" model when the user chose the Multilingual dropdown option
+        if _raw_engine.startswith("assemblyai"):
+            # STT-3.7 Realtime code-switches across supported languages by
+            # default; preserve non-English scripts even when English is the
+            # selected base language.
+            PRIMARY_PARSER         = parse_multi_language
+            normalize_numbers_only = normalize_multi_language_numbers
+        else:
+            PRIMARY_PARSER         = parse_eng
+            normalize_numbers_only = norm_eng
         AAI_LANGUAGE           = "multi" if _primary_aai_multilingual else "en"
     elif language == "hi":
         USE_SARVAM             = False
@@ -3297,6 +3374,8 @@ def configure(
     elif language == "ml":
         USE_SARVAM             = (stt_engine == "sarvam")
         PRIMARY_LANGUAGE       = "ml"
+        DEEPGRAM_LANGUAGE      = "ml"  # Nova-3's monolingual Malayalam route.
+        DEEPGRAM_MODEL         = "nova-3"
         SARVAM_LANGUAGE        = "ml-IN"
         # Must use parse_ml here — parse_eng strips all non-ASCII chars and
         # therefore destroys every Malayalam character before matching. parse_ml
@@ -3310,8 +3389,8 @@ def configure(
         PRIMARY_LANGUAGE       = "multi"
         DEEPGRAM_LANGUAGE      = "multi"
         DEEPGRAM_MODEL         = "nova-3"
-        PRIMARY_PARSER         = parse_eng
-        normalize_numbers_only = norm_eng
+        PRIMARY_PARSER         = parse_multi_language
+        normalize_numbers_only = normalize_multi_language_numbers
         AAI_LANGUAGE           = "multi"
 
     # ── Dual STT — secondary stream configuration ──
@@ -3330,7 +3409,7 @@ def configure(
             SECONDARY_DEEPGRAM_MODEL    = "nova-3"
             SECONDARY_PARSER            = parse_hindi
         elif secondary_language == "ml":
-            SECONDARY_DEEPGRAM_LANGUAGE = "en"   # unused when Sarvam/AAI handles ml
+            SECONDARY_DEEPGRAM_LANGUAGE = "ml"
             SECONDARY_DEEPGRAM_MODEL    = "nova-3"
             SECONDARY_PARSER            = parse_ml
         else:
@@ -3343,12 +3422,18 @@ def configure(
         # main()'s SECONDARY_STT_ENGINE == "assemblyai" check always matches.
         _raw_sec = secondary_stt_engine.lower().strip() if secondary_stt_engine else "deepgram"
         SECONDARY_STT_ENGINE = "assemblyai" if _raw_sec.startswith("assemblyai") else _raw_sec
+        SECONDARY_AAI_LANGUAGE = (
+            "multi" if _raw_sec == "assemblyai_multilingual" else secondary_language
+        ) or "en"
+        if _raw_sec.startswith("assemblyai"):
+            SECONDARY_PARSER = parse_multi_language
         SECONDARY_USE_SARVAM = (secondary_language == "ml" and _raw_sec == "sarvam")
 
         logger.info(f"🌐 Dual STT          : ON  (secondary={secondary_language}, engine={secondary_stt_engine})")
     else:
         SECONDARY_USE_SARVAM = False
         SECONDARY_STT_ENGINE = "deepgram"
+        SECONDARY_AAI_LANGUAGE = "en"
         SECONDARY_PARSER     = None
 
     # ── Contextual Verse Watcher — build fresh for this session ───────────────
