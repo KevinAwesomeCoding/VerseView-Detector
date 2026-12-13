@@ -4844,15 +4844,10 @@ def extract_verse_with_llm(text):
 
     # ── Anchor-match suppression ────────────────────────────────────────────
     # If the active sermon anchor is already set to this book+chapter, and the
-    # text contains no explicit reference signal (no colon, no "chapter N verse N"),
-    # skip LLM extraction entirely. The preacher is expounding a known passage,
-    # not announcing a new one.  This prevents paraphrase-content false positives
-    # where the LLM reverse-engineers a reference from verse text the preacher is
-    # already explaining.
-    _has_explicit_ref_signal = bool(
-        re.search(r'[A-Za-z]\w*\s+\d{1,3}:\d{1,3}', text)  # colon notation
-        or re.search(r'(?:chapter|chap|ch)\s+\d{1,3}\s+(?:verse|v)\s+\d{1,3}', text, re.IGNORECASE)  # spoken form
-    )
+    # text contains no validated explicit reference, skip LLM extraction. This
+    # prevents paraphrase-content false positives while allowing the same
+    # English, Hindi, and Malayalam reference forms as the parser fast path.
+    _has_explicit_ref_signal = _is_explicit_full_ref(text)
     if current_book and current_chapter and not _has_explicit_ref_signal:
         # No explicit reference signal — the text is likely exposition/paraphrase
         logger.debug(
