@@ -36,7 +36,7 @@ try:
 except ImportError:
     _start_bot_bridge = None
 
-# ── Contextual Verse Watcher (Part 1 module) ─────────────────────────────────
+# ── Contextual Verse Watcher module ─────────────────────────────────────────
 # Guarded so the engine still runs if the module is absent; when missing the
 # whole feature stays dormant and the Suggestions panel simply stays empty.
 try:
@@ -267,7 +267,10 @@ class _CerebrasCompletions:
                 if attempt == 4:
                     raise e
                 backoff = min(2 ** attempt, 8)
-                logger.debug(f"Cerebras transient error (attempt {attempt+1}): {e} — retrying in {backoff}s")
+                logger.debug(
+                    f"Cerebras transient error ({type(e).__name__}, "
+                    f"attempt {attempt+1}) — retrying in {backoff}s"
+                )
                 time.sleep(backoff)
         raise RuntimeError("Cerebras API failed after retries")
 
@@ -1040,7 +1043,7 @@ class _DiscordLiveLog:
             if r.status_code in (200, 204):
                 self._msg_id = r.json().get("id")
         except Exception as ex:
-            logger.debug(f"Discord log create: {ex}")
+            logger.debug(f"Discord log create failed ({type(ex).__name__}).")
 
     def _edit(self):
         url = self._url()
@@ -1052,7 +1055,7 @@ class _DiscordLiveLog:
                 json={"content": self._build()}, timeout=10, verify=certifi.where(),
             )
         except Exception as ex:
-            logger.debug(f"Discord log edit: {ex}")
+            logger.debug(f"Discord log edit failed ({type(ex).__name__}).")
 
     def append(self, line: str):
         with self._lock:
@@ -1079,7 +1082,7 @@ class _DiscordLiveLog:
             requests.delete(f"{url}/messages/{self._msg_id}", timeout=10, verify=certifi.where())
             self._msg_id = None
         except Exception as ex:
-            logger.debug(f"Discord log delete: {ex}")
+            logger.debug(f"Discord log delete failed ({type(ex).__name__}).")
 
     def _upload_log_file(self):
         url = self._url()
@@ -1103,7 +1106,7 @@ class _DiscordLiveLog:
                 verify=certifi.where(),
             )
         except Exception as ex:
-            logger.debug(f"Discord log upload: {ex}")
+            logger.debug(f"Discord log upload failed ({type(ex).__name__}).")
 
     def set_close_message(self, msg: str):
         """Feature 7: override the upload caption (e.g. app closed without Stop)."""
@@ -1212,7 +1215,7 @@ def send_sermon_notes_to_discord(notes: str):
                 import time as _t
                 _t.sleep(0.5)
         except Exception as ex:
-            logger.debug(f"Discord notes: {ex}")
+            logger.debug(f"Discord notes delivery failed ({type(ex).__name__}).")
 
 
 _discord_live_log = _DiscordLiveLog()
@@ -2130,7 +2133,7 @@ SECONDARY_USE_SARVAM          = False
 SECONDARY_STT_ENGINE          = "deepgram"   # "deepgram" | "sarvam" | "assemblyai"
 full_sermon_transcript_secondary = ""  # clean secondary-only buffer
 
-# ── CONTEXTUAL VERSE WATCHER GLOBALS (Part 2 wiring) ──────────────────────────
+# ── CONTEXTUAL VERSE WATCHER GLOBALS ──────────────────────────────────────────
 # The watcher instance is (re)built fresh inside configure() for each session.
 # WATCHER_SUGGESTION_CALLBACK is the GUI hook: the engine forwards every
 # actionable suggestion (auto + passive) to it so the Suggestions panel can
@@ -2236,9 +2239,13 @@ def _handle_watcher_suggestion(sug) -> None:
             try:
                 cb(sug)
             except Exception as e:
-                logger.debug(f"🔭 watcher GUI callback error: {e}")
+                logger.debug(
+                    f"🔭 watcher GUI callback error ({type(e).__name__})"
+                )
     except Exception as e:
-        logger.debug(f"🔭 _handle_watcher_suggestion error: {e}")
+        logger.debug(
+            f"🔭 _handle_watcher_suggestion error ({type(e).__name__})"
+        )
 
 
 def get_watcher_status() -> dict:
@@ -2264,7 +2271,7 @@ def get_watcher_status() -> dict:
         st["active"] = True
         return st
     except Exception as e:
-        logger.debug(f"🔭 get_watcher_status error: {e}")
+        logger.debug(f"🔭 get_watcher_status error ({type(e).__name__})")
         return {"active": False, "enabled": False, "has_clients": False,
                 "cycles": 0, "last_cycle_ts": 0.0, "suggested": 0,
                 "discarded": 0, "last_status": "", "provider": ""}
@@ -2496,7 +2503,10 @@ async def live_points_loop(interval=90):
                         )
                         return response.choices[0].message.content.strip()
                     except Exception as e:
-                        logger.warning(f"Live points generation via Cerebras failed: {e}. Falling back to Groq...")
+                        logger.warning(
+                            "Live points generation via Cerebras failed "
+                            f"({type(e).__name__}); falling back to Groq..."
+                        )
 
                 # Fallback to Groq — log explicitly for production tracking
                 if session_stop.is_set(): return None
@@ -2519,7 +2529,10 @@ async def live_points_loop(interval=90):
                         )
                         return response.choices[0].message.content.strip()
                     except Exception as e:
-                        logger.error(f"Live points generation via Groq fallback failed: {e}")
+                        logger.error(
+                            "Live points generation via Groq fallback failed "
+                            f"({type(e).__name__})"
+                        )
 
                 return None
 
@@ -2531,7 +2544,7 @@ async def live_points_loop(interval=90):
             else:
                 report_status('failed')
         except Exception as e:
-            logger.error(f"Live points loop execution error: {e}")
+            logger.error(f"Live points loop execution error ({type(e).__name__})")
             report_status('failed')
 
 
@@ -2652,7 +2665,7 @@ def generate_sermon_summary(snapshot=None, *, notify=True, strict=False):
                     )
                     return r.choices[0].message.content.strip()
                 except Exception as e:
-                    logger.warning(f"Mistral summary failed: {e}")
+                    logger.warning(f"Mistral summary failed ({type(e).__name__})")
 
             # 2. Try Cerebras
             if cerebras_client:
@@ -2664,7 +2677,7 @@ def generate_sermon_summary(snapshot=None, *, notify=True, strict=False):
                     )
                     return r.choices[0].message.content.strip()
                 except Exception as e:
-                    logger.warning(f"Cerebras summary failed: {e}")
+                    logger.warning(f"Cerebras summary failed ({type(e).__name__})")
 
             # 3. Try Groq
             if groq_client:
@@ -2677,7 +2690,7 @@ def generate_sermon_summary(snapshot=None, *, notify=True, strict=False):
                     )
                     return r.choices[0].message.content.strip()
                 except Exception as e:
-                    logger.error(f"Groq summary failed: {e}")
+                    logger.error(f"Groq summary failed ({type(e).__name__})")
             
             return None
 
@@ -2695,7 +2708,7 @@ def generate_sermon_summary(snapshot=None, *, notify=True, strict=False):
     except CloudError as e:
         return unavailable(f'⚠️ Summary stopped: {e}')
     except Exception as e:
-        logger.error(f"❌ Failed to generate summary: {e}")
+        logger.error(f"❌ Failed to generate summary ({type(e).__name__})")
         return unavailable(f"Error generating summary: {e}")
 
 
@@ -3140,7 +3153,9 @@ def configure(
                 else:
                     logger.warning(f"⚠️ Cerebras startup ping returned status {resp.status_code}: {resp.text[:200]}")
             except Exception as e:
-                logger.error(f"❌ Cerebras startup validation error: {e}")
+                logger.error(
+                    f"❌ Cerebras startup validation error ({type(e).__name__})"
+                )
         threading.Thread(target=_validate_cerebras, daemon=True).start()
 
     # ── Mistral: sermon summary primary ──
@@ -3338,7 +3353,10 @@ def configure(
     CHUNK             = chunk
     REMOTE_URL        = remote_url
     if not REMOTE_URL.startswith(("http://", "https://")):
-        logger.warning(f"⚠️ Invalid VerseView URL '{REMOTE_URL}' — resetting to default.")
+        logger.warning(
+            f"⚠️ Invalid VerseView URL at {_safe_url_origin(REMOTE_URL)} — "
+            "resetting to default."
+        )
         REMOTE_URL = "http://localhost:50010/control.html"
     DEDUP_WINDOW      = dedup_window
     COOLDOWN          = cooldown
@@ -3476,7 +3494,7 @@ def configure(
     # state can bleed across starts. main() starts its run() task; the transcript
     # handlers feed() it.
     #
-    # ZERO-OVERHEAD WHEN DISABLED (Part 3 item 4): if the toggle is OFF we DON'T
+    # ZERO-OVERHEAD WHEN DISABLED: if the toggle is OFF we DON'T
     # build the watcher at all — _verse_watcher stays None, so no buffer is
     # touched by feed()/note_fastpath_reference() (both guard on `is not None`),
     # no run() task is created in main(), and no LLM ever fires. The GUI panel
@@ -3520,7 +3538,10 @@ def configure(
             )
         except Exception as e:
             _verse_watcher = None
-            logger.warning(f"⚠️ Contextual Verse Watcher init failed — feature disabled: {e}")
+            logger.warning(
+                "⚠️ Contextual Verse Watcher init failed — feature disabled "
+                f"({type(e).__name__})"
+            )
     else:
         logger.info("🔭 Contextual Verse Watcher : OFF (disabled in settings)")
 
@@ -4135,8 +4156,10 @@ def remote_present_verse(ref: str):
 
         return True, f"Presented {ref}"
     except Exception as exc:
-        logger.error(f"[remote] present failed for {ref}: {exc}")
-        return False, f"Selenium error: {exc}"
+        logger.error(
+            f"[remote] present failed for {ref} ({type(exc).__name__})."
+        )
+        return False, f"Selenium error ({type(exc).__name__}); inspect the detector log."
 
 
 def remote_clear():
@@ -4147,8 +4170,8 @@ def remote_clear():
         trigger_panic()   # cancels Smart-Amen timer + clicks iconClose
         return True, "Screen cleared"
     except Exception as exc:
-        logger.error(f"[remote] clear failed: {exc}")
-        return False, f"Clear failed: {exc}"
+        logger.error(f"[remote] clear failed ({type(exc).__name__}).")
+        return False, f"Clear failed ({type(exc).__name__}); inspect the detector log."
 
 
 def remote_status() -> dict:
@@ -4751,7 +4774,7 @@ def send_to_discord(verse: str):
             if r.status_code == 204:
                 logger.info("📩 Sent to Discord")
         except Exception as e:
-            logger.error(f"Discord failed: {e}")
+            logger.error(f"Discord verse notification failed ({type(e).__name__}).")
 
     lower = verse.lower().replace(" ", "")
     if "67" in lower or "6:7" in lower or re.search(r'6\s*7', lower):
@@ -4812,7 +4835,7 @@ def translate_to_english(text: str) -> str:
             if translated and not _is_bad_translation(text, translated):
                 return translated
     except Exception as e:
-        logger.debug(f"Sarvam translate exception: {e}")
+        logger.debug(f"Sarvam translate exception ({type(e).__name__})")
 
     try:
         if groq_client:
@@ -4829,7 +4852,7 @@ def translate_to_english(text: str) -> str:
                 if translated and not translated.lower().startswith("translate this") and not _is_bad_translation(text, translated):
                     return translated
     except Exception as e:
-        logger.debug(f"Groq translate exception: {e}")
+        logger.debug(f"Groq translate exception ({type(e).__name__})")
 
     return text
 
@@ -4920,10 +4943,10 @@ def extract_verse_with_llm(text):
         return None
     except LocalLLMSkipped as e:
         # Local LLM down + policy "skip" — no detection this cycle, no crash.
-        logger.warning(f"⏭️ Verse LLM skipped: {e}")
+        logger.warning(f"⏭️ Verse LLM skipped ({type(e).__name__})")
         return None
     except Exception as e:
-        logger.error(f"❌ LLM error: {e}")
+        logger.error(f"❌ LLM error ({type(e).__name__})")
         return None
 
 
@@ -5016,10 +5039,12 @@ def _llm_semantic_match(verse_text: str, transcript_excerpt: str, label: str = "
     except LocalLLMSkipped as e:
         # No auto-advance this cycle. Returning False is exactly what the callers
         # already do on any LLM error, so nothing downstream changes.
-        logger.warning(f"⏭️ Semantic match skipped: {e}")
+        logger.warning(f"⏭️ Semantic match skipped ({type(e).__name__})")
         return False
     except Exception as e:
-        logger.error(f"❌ Semantic match error ({_client_tag}): {e}")
+        logger.error(
+            f"❌ Semantic match error ({_client_tag}, {type(e).__name__})"
+        )
         return False
 
 
