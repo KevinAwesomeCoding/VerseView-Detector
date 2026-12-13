@@ -3,13 +3,13 @@ import logging
 import threading
 
 from .base import STTProvider
-from .utils import open_microphone, teardown_microphone
+from .utils import open_microphone, sleep_or_stop, teardown_microphone
 
 logger = logging.getLogger("VerseViewSTT")
 
 
 class AssemblyAIProvider(STTProvider):
-    """Real-time AssemblyAI Universal-3 streaming provider.
+    """Real-time AssemblyAI STT-3.7 streaming provider.
 
     Uses the AssemblyAI streaming SDK (v3).  Audio is read from a PyAudio mic
     in a blocking thread (via run_in_executor) and bridged to the async consumer
@@ -38,6 +38,13 @@ class AssemblyAIProvider(STTProvider):
             logger.error("❌ AssemblyAI API key missing — cannot start stream.")
             return
 
+        if language.lower().split("-")[0] == "ml":
+            logger.error(
+                "❌ AssemblyAI-STT-3.7 Realtime does not list Malayalam support. "
+                "Choose a Malayalam-capable speech provider."
+            )
+            return
+
         # Lazy SDK import — not every build target installs assemblyai.
         try:
             from assemblyai.streaming.v3 import (
@@ -55,26 +62,22 @@ class AssemblyAIProvider(STTProvider):
             )
             return
 
+        # STT-3.7 Realtime is AssemblyAI's current model for live transcription.
+        # It detects and code-switches across its supported languages by default;
+        # enable per-turn language reporting for the saved multilingual preset.
+        _aai_model = "assemblyai-stt-3-7-realtime"
+        _lang_detect = language == "multi"
+
+        _model_label = {
+            "assemblyai-stt-3-7-realtime": "STT-3.7 Realtime (32 languages)",
+        }.get(_aai_model, _aai_model)
+
         # Open microphone — bail early if the device is unavailable.
         try:
             audio, stream = open_microphone(mic_index, rate, chunk)
         except RuntimeError as exc:
             logger.error(str(exc))
             return
-
-        # Speech model selection — universal-multilingual handles hi/ml/multi;
-        # u3-rt-pro is the English-only Pro model.
-        if language in ("hi", "ml", "multi"):
-            _aai_model   = "universal-streaming-multilingual"
-            _lang_detect = (language == "multi")
-        else:
-            _aai_model   = "u3-rt-pro"
-            _lang_detect = False
-
-        _model_label = {
-            "u3-rt-pro":                       "Universal-3 Pro (English)",
-            "universal-streaming-multilingual": "Universal-3 Multilingual",
-        }.get(_aai_model, _aai_model)
 
         loop              = asyncio.get_event_loop()
         _stop_mirror      = threading.Event()
@@ -84,6 +87,7 @@ class AssemblyAIProvider(STTProvider):
             # ── Reconnect loop ──────────────────────────────────────────────────
             while not stop_event.is_set():
                 _stop_mirror.clear()
+                session_errors = []
 
                 # ── Audio generator (executor thread) ───────────────────────────
                 def _audio_generator():
@@ -102,10 +106,24 @@ class AssemblyAIProvider(STTProvider):
                     sentence = (event.transcript or "").strip()
                     if not sentence:
                         return
-                    loop.call_soon_threadsafe(_transcript_queue.put_nowait, sentence)
+                    metadata = {"tag": tag}
+                    if _lang_detect:
+                        language_code = getattr(event, "language_code", None)
+                        language_confidence = getattr(event, "language_confidence", None)
+                        if isinstance(language_code, str) and language_code:
+                            metadata["language_code"] = language_code
+                        if isinstance(language_confidence, (int, float)):
+                            metadata["language_confidence"] = language_confidence
+                    loop.call_soon_threadsafe(
+                        _transcript_queue.put_nowait, (sentence, metadata)
+                    )
 
                 def _on_error(client: StreamingClient, error: Exception):
-                    logger.error(f"⚠️ {tag} AssemblyAI streaming error: {error}")
+                    session_errors.append(error)
+                    logger.error(
+                        f"⚠️ {tag} AssemblyAI streaming error "
+                        f"({type(error).__name__}, code={getattr(error, 'code', None)})"
+                    )
                     _stop_mirror.set()   # unblock generator; outer loop reconnects
 
                 def _on_begin(client: StreamingClient, info: BeginEvent):
@@ -117,7 +135,7 @@ class AssemblyAIProvider(STTProvider):
                     speech_model=_aai_model,
                     format_turns=True,
                     language_detection=_lang_detect or None,
-                    min_turn_silence=300,   # 300 ms silence commits the turn
+                    min_turn_silence=320,   # STT-3.7's minimum endpointing interval
                 )
                 client_opts = StreamingClientOptions(
                     api_key=api_key,
@@ -128,7 +146,11 @@ class AssemblyAIProvider(STTProvider):
                 client.on(StreamingEvents.Error, _on_error)
                 client.on(StreamingEvents.Begin, _on_begin)
 
-                logger.info(f"🎤 {tag} Connecting — {_model_label} / lang={language}...")
+                _language_mode = (
+                    "automatic code-switching + language ID"
+                    if _lang_detect else "automatic code-switching"
+                )
+                logger.info(f"🎤 {tag} Connecting — {_model_label} / {_language_mode}...")
 
                 # ── Blocking SDK runner (executor) ───────────────────────────────
                 def _run_client():
@@ -136,8 +158,12 @@ class AssemblyAIProvider(STTProvider):
                         client.connect(params)
                         client.stream(_audio_generator())
                     except Exception as exc:
+                        session_errors.append(exc)
                         if not stop_event.is_set():
-                            logger.error(f"{tag} AssemblyAI client error: {exc}")
+                            logger.error(
+                                f"{tag} AssemblyAI client error "
+                                f"({type(exc).__name__}, code={getattr(exc, 'code', None)})"
+                            )
                     finally:
                         _stop_mirror.set()
 
@@ -163,7 +189,7 @@ class AssemblyAIProvider(STTProvider):
                 try:
                     while not stop_event.is_set():
                         try:
-                            sentence = await asyncio.wait_for(
+                            sentence, metadata = await asyncio.wait_for(
                                 _transcript_queue.get(), timeout=0.5
                             )
                         except asyncio.TimeoutError:
@@ -174,7 +200,7 @@ class AssemblyAIProvider(STTProvider):
                         if not sentence:
                             continue
 
-                        on_transcript(sentence, True, {"tag": tag})
+                        on_transcript(sentence, True, metadata)
 
                 finally:
                     # ── Ordered teardown ─────────────────────────────────────────
@@ -206,8 +232,41 @@ class AssemblyAIProvider(STTProvider):
                 if stop_event.is_set():
                     break
 
+                if session_errors:
+                    error = session_errors[0]
+                    code = getattr(error, "code", None)
+                    status = getattr(error, "status_code", None)
+                    if status is None:
+                        status = getattr(getattr(error, "response", None), "status_code", None)
+                    message = str(error).lower()
+                    concurrency_limited = (
+                        "too many concurrent sessions" in message
+                        or "concurrency limit" in message
+                    )
+                    if concurrency_limited:
+                        logger.warning(
+                            f"⚠️ {tag} AssemblyAI session limit reached; "
+                            "retrying in 60s."
+                        )
+                        await sleep_or_stop(stop_event, 60)
+                        continue
+                    if code == 4001 or status in (401, 403) or any(
+                        marker in message for marker in ("401", "403", "unauthorized")
+                    ):
+                        logger.error(
+                            f"❌ {tag} AssemblyAI rejected the API key or denied "
+                            "streaming access. Check Advanced Settings."
+                        )
+                        break
+                    if code == 4002 or status == 402:
+                        logger.error(
+                            f"❌ {tag} AssemblyAI account has insufficient streaming "
+                            "balance; reconnecting will not help."
+                        )
+                        break
+
                 logger.info(f"🔄 {tag} Session ended. Reconnecting in 2s...")
-                await asyncio.sleep(2)
+                await sleep_or_stop(stop_event, 2)
 
         except asyncio.CancelledError:
             pass

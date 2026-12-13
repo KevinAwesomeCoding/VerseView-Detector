@@ -19,10 +19,36 @@ Shared utilities for the STT provider package.
 """
 
 import asyncio
+import inspect
 import logging
 import sys
 
 logger = logging.getLogger("VerseViewSTT")
+
+
+def connect_websocket(websockets_module, url: str, headers: dict, **options):
+    """Create an authenticated connection across supported websockets APIs.
+
+    websockets 14 renamed the client handshake-header argument from
+    ``extra_headers`` to ``additional_headers``. The dependency is intentionally
+    unpinned, so choose the parameter exposed by the installed client instead
+    of making either provider depend on one major version.
+    """
+    connect = websockets_module.connect
+    try:
+        parameters = inspect.signature(connect).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+
+    if "additional_headers" in parameters:
+        header_option = "additional_headers"
+    elif "extra_headers" in parameters:
+        header_option = "extra_headers"
+    else:
+        # Current top-level websockets.connect uses the new asyncio API.
+        header_option = "additional_headers"
+
+    return connect(url, **{header_option: headers}, **options)
 
 
 def validate_config(config: dict, required: list) -> None:
@@ -117,3 +143,18 @@ async def run_placeholder_loop(stop_event: asyncio.Event, interval: float = 0.25
             await asyncio.sleep(interval)
     except asyncio.CancelledError:
         pass
+
+
+async def sleep_or_stop(stop_event: asyncio.Event, delay: float) -> bool:
+    """Wait up to *delay* seconds, returning early when stop_event is set.
+
+    Returns True when shutdown was requested and False when the delay elapsed.
+    This keeps provider reconnect and retry backoffs responsive to operator stop.
+    """
+    if stop_event.is_set():
+        return True
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=max(0.0, delay))
+    except asyncio.TimeoutError:
+        return stop_event.is_set()
+    return True
