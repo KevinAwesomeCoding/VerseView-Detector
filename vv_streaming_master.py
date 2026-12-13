@@ -6266,7 +6266,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
             r'\b(?:chapters?|verses?)\s+\d+\s+(?:to|through|thru)\s+\d+\b',
             num_norm, re.IGNORECASE,
         )
-        if _range_desc and not re.search(r'\b(?:verse|verses)\s+\d+\s*[:\-]', num_norm):
+        if _range_desc and not re.search(r'\b(?:verses?|versus|vv?)\s+\d+\s*[:\-]', num_norm):
             # Bug 1: latch to prevent repeated RANGE_DETECTED on same passage
             global _range_latch_active, _range_latch_ref
             current_ref = f"{current_book} {current_chapter}" if current_book and current_chapter else None
@@ -6296,7 +6296,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
         is_multi_verse_list = False
         if current_book and current_chapter:
             all_digits = re.findall(r'\b(\d{1,3})\b', num_norm)
-            has_verse_kw = re.search(r'\b(?:verse|verses)\b', text, re.IGNORECASE)
+            has_verse_kw = re.search(r'\b(?:verses?|versus|vv?)\b', text, re.IGNORECASE)
             has_chap_kw  = re.search(r'\b(?:chapter|chap|ch)\b', text, re.IGNORECASE)
             if len(all_digits) >= 3 and has_verse_kw and not has_chap_kw:
                 is_multi_verse_list = True
@@ -6358,7 +6358,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
             # Bug 5: Require an explicit anchor — a book name, chapter/verse keyword, or colon.
             # A bare digit from casual speech ("one more thing", "three reasons") is not sufficient.
             has_ref_anchor = bool(
-                re.search(r'\b(?:chapter|chap|ch|verse|verses)\b', text, re.IGNORECASE)
+                re.search(r'\b(?:chapter|chap|ch|verses?|versus|vv?)\b', text, re.IGNORECASE)
                 or ':' in text
                 or any(kw in text.lower() for kw in BOOK_KEYWORDS)
                 or _has_malayalam_book_anchor(text, verse.rsplit(" ", 1)[0])
@@ -6435,7 +6435,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                 #   Layer 2 resolves the verse number against the active chapter instead.
                 #   Explicit "Daniel chapter 8 verse 3" is protected by the has_chapter_kw guard.
                 if current_book and current_chapter:
-                    _has_verse_kw  = re.search(r'\b(?:verse|verses)\b|വാക്യ|വചന', text, re.IGNORECASE)
+                    _has_verse_kw  = re.search(r'\b(?:verses?|versus|vv?)\b|വാക്യ|വചന', text, re.IGNORECASE)
                     _has_chap_kw   = re.search(r'\b(?:chapter|chap|ch)\b', text, re.IGNORECASE)
                     _ref_book      = " ".join(verse.split()[:-1]).strip()
                     # strip verse part for both chapter-only and full refs
@@ -6580,7 +6580,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
             
             # Bug 3: Prioritise explicit "verse N" keyword so the verse digit is never confused
             # with an earlier number in the blob (e.g. "number two" → "2" earlier in the text).
-            m_vkw = re.search(r'\b(?:verse|verses)\s+(\d{1,3})\b', text_lower)
+            m_vkw = re.search(r'\b(?:verses?|versus|vv?)\s+(\d{1,3})\b', text_lower)
             
             # Issue 5: If multiple numbers, only allow with explicit verse keyword
             if has_multiple_numbers and not m_vkw:
@@ -6820,7 +6820,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                 # If we only have chapter context (no current_verse), be very strict.
                 # "seven to twelve" when we just said "Daniel 1" is almost certainly chapters.
                 # Only accept as verse range if "verse" or "v" is in the text near the range.
-                is_explicit_v = bool(re.search(r'\b(?:verse|verses|v|vs)\b', num_norm.lower()))
+                is_explicit_v = bool(re.search(r'\b(?:verse|verses|vv?|vs)\b', num_norm.lower()))
                 
                 if not any(text_after.startswith(b) for b in blockers):
                     # If no verse is active, require "verse" keyword to avoid chapter-range confusion
@@ -6915,8 +6915,8 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                 if phrase in text_lower_guard:
                     # Only skip if there's NO explicit reference signal in the text
                     has_explicit = bool(
-                        re.search(r'[A-Za-z]\w*\s+\d{1,3}:\d{1,3}', text)
-                        or re.search(r'(?:chapter|chap|ch)\s+\d{1,3}\s+(?:verse|v)\s+\d{1,3}', text, re.IGNORECASE)
+                        re.search(r'\b[A-Za-z]\w*\s+\d{1,3}:\d{1,3}\b', text)
+                        or re.search(r'\b(?:chapter|chap|ch)\s+\d{1,3}\s+(?:verse|v)\s+\d{1,3}\b', text, re.IGNORECASE)
                     )
                     if not has_explicit:
                         logger.debug(
@@ -7072,30 +7072,58 @@ def _is_explicit_full_ref(text: str) -> bool:
     """Return True when *text* contains a fully explicit book + chapter + verse
     reference that should bypass the contextual floor.
 
-    Accepts all of:
-      • Colon notation          — "Daniel 11:5", "Acts 9:15"
-      • Spoken chapter+verse    — "Daniel chapter 11 verse 5"
-      • Numbered-book variants  — "1 Corinthians 13:4", "2 Kings chapter 2 verse 11"
+    Accepts colon notation and spoken chapter/verse wording with explicit cues
+    in English, Hindi, native Malayalam, and supported romanized Malayalam.
 
-    Does NOT match bare "verse 5" or bare chapter-only refs like "Daniel 11"
-    because those are inferred / contextual and the floor should still apply.
+    Bare "verse 5" and chapter-only references remain contextual because a
+    parsed chapter:verse result and an explicit verse signal are both required.
     """
-    # Fast path: colon notation with a word before it (book name present)
-    if re.search(r'[A-Za-z]\w*\s+\d{1,3}:\d{1,3}', text):
+    if not text:
+        return False
+
+    # Use the matching parser to ensure a recognized book and valid chapter are
+    # present. Select by script or the Malayalam parser's transliteration map so
+    # native and romanized references follow the same rule.
+    if re.search(r'[\u0d00-\u0d7f]', text):
+        parser, number_normalizer = parse_ml, norm_ml
+    elif re.search(r'[\u0900-\u097f]', text):
+        parser, number_normalizer = parse_hindi, norm_hindi
+    elif normalize_romanized_ml(text.lower()) != text.lower():
+        parser = parse_ml
+        number_normalizer = lambda value: norm_ml(normalize_romanized_ml(value))
+    elif (_ROMANIZED_HINDI_BOOK_RE.search(text)
+            and _ROMANIZED_HINDI_CUE_RE.search(text)):
+        parser, number_normalizer = parse_hindi, norm_hindi
+    else:
+        parser, number_normalizer = parse_eng, norm_eng
+
+    if not any(":" in ref for ref in parser(text)):
+        return False
+
+    # Colon, dash, and danda references are explicit in the original wording.
+    if re.search(r'\d{1,3}\s*[:\-–।]\s*\d{1,3}', text):
         return True
-    # Spoken form: book ... chapter N ... verse N
+
+    # Spoken numbers are normalized without removing the chapter/verse words.
+    normalized = number_normalizer(text)
     if re.search(
-        r'[A-Za-z]\w*\s+(?:chapter|chap|ch)\s+\d{1,3}\s+(?:verse|v)\s+\d{1,3}',
-        text, re.IGNORECASE
+        r'\b(?:chapter|chap|ch)\s+\d{1,3}\b'
+        r'[\s\S]{0,32}\b(?:verse|verses|versus|vv?)\s+\d{1,3}\b',
+        normalized,
+        re.IGNORECASE,
     ):
         return True
-    # Numbered-book colon form: "1 Kings 2:3"
-    if re.search(r'[1-3]\s+[A-Za-z]\w*\s+\d{1,3}:\d{1,3}', text):
+    if re.search(r'\b(?:verse|verses|versus|vv?)\s+\d{1,3}\b', normalized, re.IGNORECASE):
         return True
-    # Numbered-book spoken form: "1 Kings chapter 2 verse 3"
     if re.search(
-        r'[1-3]\s+[A-Za-z]\w*\s+(?:chapter|chap|ch)\s+\d{1,3}\s+(?:verse|v)\s+\d{1,3}',
-        text, re.IGNORECASE
+        r'\b\d{1,3}\b[\s\S]{0,32}(?:वचन|पद)[\s\S]{0,16}\b\d{1,3}\b',
+        normalized,
+    ):
+        return True
+    if re.search(
+        r'\b\d{1,3}\b[\s\S]{0,32}(?:വാക്യ\S*|വചന\S*|വാ\.?|വേഴ്സ്)'
+        r'[\s\S]{0,16}\b\d{1,3}\b',
+        normalized,
     ):
         return True
     return False
@@ -7189,12 +7217,14 @@ def _detect_explicit_reference(sentence: str, controller, parser=None) -> bool:
                     check_and_queue_range(clean, ref_second, controller)
                 return True
 
-        # Issue 2 fix: "Book chapter N V" — parser returns chapter-only ref but a bare
-        # verse number follows immediately (e.g. "Acts chapter one eight" → Acts 1:8).
-        # Look for a second standalone digit right after the chapter number in num_norm.
+        # Context-only chapter references may set the active chapter, but must not
+        # become verse deliveries from a nearby number. Keep the no-book shortcut
+        # only for an explicit verse cue in the current chapter.
         _clean_norm = normalize_numbers_only(clean)
         _chap_v_m = re.search(
-            r'\b(?:chapter|chap|ch)\s+(\d{1,3})\s+(\d{1,3})\b',
+            r'\b(?:chapter|chap|ch|अध्याय|അധ്യായം)\s+(\d{1,3})\b'
+            r'[\s\S]{0,32}\b(?:verses?|versus|vv?|वचन|पद|'
+            r'വാക്യ\S*|വചന\S*|വാ\.?|വേഴ്സ്)\s+(\d{1,3})\b',
             _clean_norm, re.IGNORECASE,
         )
         if _chap_v_m:
