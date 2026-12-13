@@ -4,7 +4,7 @@ import os
 import time
 
 from .base import STTProvider
-from .utils import open_microphone, teardown_microphone
+from .utils import open_microphone, sleep_or_stop, teardown_microphone
 
 logger = logging.getLogger("VerseViewSTT")
 
@@ -203,7 +203,10 @@ class GoogleCloudProvider(STTProvider):
                     scopes=["https://www.googleapis.com/auth/cloud-platform"],
                 )
             except Exception as exc:
-                logger.error(f"❌ Failed to load GCP credentials: {exc}")
+                logger.error(
+                    "❌ Failed to load GCP credentials "
+                    f"({type(exc).__name__})."
+                )
                 return
             logger.info(f"🔐 {tag} GCP auth: service-account key file")
         else:
@@ -232,13 +235,14 @@ class GoogleCloudProvider(STTProvider):
                 client = speech.SpeechAsyncClient()
         except Exception as exc:
             logger.error(
-                f"❌ Could not initialise Google Cloud Speech client: {exc}\n"
+                f"❌ Could not initialise Google Cloud Speech client "
+                f"({type(exc).__name__}).\n"
                 f"   Provide a service-account key in Advanced Settings, OR set up "
                 f"Application Default Credentials:\n"
                 f"     gcloud auth application-default login "
                 f"[--impersonate-service-account=<sa-email>]"
             )
-            teardown_microphone(audio, stream)
+            teardown_microphone(audio, stream, chunk, rate)
             return
 
         # Recognition config is identical for every session in this run.
@@ -448,6 +452,9 @@ class GoogleCloudProvider(STTProvider):
                     # Always cancel the stop/session futures to prevent task leaks.
                     stop_future.cancel()
                     session_future.cancel()
+                    await asyncio.gather(
+                        stop_future, session_future, return_exceptions=True
+                    )
 
                 # ── Ordered teardown ────────────────────────────────────────────
                 # Set stop_session first so the audio generator exits its while-loop
@@ -467,7 +474,7 @@ class GoogleCloudProvider(STTProvider):
                     ):
                         logger.error(
                             f"❌ GCP credentials rejected. "
-                            f"Check your service account key.  Detail: {exc}"
+                            f"Check your service account key ({type(exc).__name__})."
                         )
                         break   # auth failure — reconnecting will not help
                     if "INVALID_ARGUMENT" in err_str:
@@ -476,22 +483,25 @@ class GoogleCloudProvider(STTProvider):
                             f"(INVALID_ARGUMENT). This usually means an unsupported "
                             f"language_code / alternative-language / model "
                             f"combination (e.g. model '{model}' not supporting "
-                            f"multi-language). Detail: {exc}"
+                            f"multi-language)."
                         )
                         break   # config error — reconnecting will not help
                     if "RESOURCE_EXHAUSTED" in err_str:
                         logger.warning(
                             f"⚠️ {tag} GCP quota exhausted — retrying in 30s..."
                         )
-                        await asyncio.sleep(30)
+                        await sleep_or_stop(stop_event, 30)
                         continue
-                    logger.error(f"GCP session error {tag}: {exc}")
+                    logger.error(
+                        f"GCP session error {tag} ({type(exc).__name__}); "
+                        "reconnecting"
+                    )
 
                 if stop_event.is_set():
                     break
 
                 logger.info(f"🔄 {tag} Reconnecting to Google Cloud STT in 1s...")
-                await asyncio.sleep(1)
+                await sleep_or_stop(stop_event, 1)
 
         except asyncio.CancelledError:
             pass
