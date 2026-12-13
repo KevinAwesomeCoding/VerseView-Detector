@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-contextual_watcher.py  —  Contextual Verse Watcher  (PART 1 of 3)
+contextual_watcher.py — Contextual Verse Watcher
 ================================================================================
 
 A continuous, *parallel* scripture watcher that runs ALONGSIDE the existing
@@ -16,17 +16,16 @@ a rolling window of recent speech with an LLM:
 
 It is deliberately self-contained:
   • It imports NOTHING from vv_streaming_master (no circular import).
-  • The LLM clients, the per-stream languages and the delivery callback are all
-    injected from the outside in Part 2. Any object exposing the same
+  • The LLM clients, per-stream languages, configuration and suggestion callback
+    are injected by the engine. Any object exposing the same
     `.chat.completions.create(model=, messages=, temperature=, max_tokens=)`
     surface as the existing _GroqClient / _CerebrasClient works unchanged.
-  • No GUI code. No settings persistence. Every tunable is a hardcoded default
-    marked  # TODO(Part 3)  so Part 3 can lift it into settings.py without
-    touching the logic.
+  • It contains no GUI code and reads no settings files. The engine constructs a
+    bounded WatcherConfig from the active settings and injects it per session.
 
-Part 2 wires this in; Part 3 makes the defaults configurable. See the bottom of
-this file for the exhaustive list of Part-3 settings and the public interface
-Part 2 will call.
+The engine runs `run(stop_event)` alongside the live transcription pipeline,
+feeds transcript finals through `feed()`, and handles suggestions through the
+injected callback.
 """
 
 from __future__ import annotations
@@ -45,15 +44,14 @@ logger = logging.getLogger(__name__)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  TUNABLE DEFAULTS  (Part 3: now the field defaults of WatcherConfig below)
+#  TUNABLE DEFAULTS
 #
-#  These module constants are the single source of default truth. The GUI in
-#  Part 3 overrides a subset of them per-session by passing a WatcherConfig built
-#  from settings.py; the rest keep these defaults. This module still NEVER reads
-#  settings.py itself — the engine builds the WatcherConfig and injects it.
+#  These module constants are the single source of default truth. The engine
+#  overrides configured fields per session by passing a WatcherConfig built from
+#  settings.py; the rest keep these defaults. This module never reads settings.py.
 # ══════════════════════════════════════════════════════════════════════════════
 
-# ── Master switch (Part 3 GUI: default OFF — experimental, opt-in only) ────────
+# ── Master switch (default OFF — experimental, opt-in only) ────────────────────
 WATCHER_ENABLED_DEFAULT = False
 
 # ── Rolling context buffer bounds (trim whichever limit is hit first) ─────────
@@ -87,7 +85,7 @@ FASTPATH_CONFLICT_SEC = 30.0  # a *different* fast-path ref this recent = a conf
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  WATCHER CONFIG  —  the full tunable surface, injected by the engine (Part 3)
+#  WATCHER CONFIG — the full tunable surface, injected by the engine
 # ══════════════════════════════════════════════════════════════════════════════
 
 @dataclass
@@ -168,7 +166,7 @@ class WatcherConfig:
 class WatcherStatus(str, Enum):
     """Confidence-gating decision for a single watcher cycle.
 
-    The GUI wiring in Part 2 keys off this enum:
+    The desktop review flow uses this enum:
       • AUTO_SUGGEST    — high confidence, no conflicting fast-path result;
                           safe to surface prominently / pre-stage.
       • PASSIVE_SUGGEST — medium confidence (or high but conflicting / ref-less);
@@ -183,9 +181,10 @@ class WatcherStatus(str, Enum):
 
 @dataclass
 class WatcherSuggestion:
-    """One evaluated watcher cycle, handed to the on_suggestion callback (Part 2).
+    """One evaluated watcher cycle, handed to the on_suggestion callback.
 
-    Everything the GUI needs is here — no need to reach back into the watcher.
+    Everything the suggestion callback needs is here — no need to reach back
+    into the watcher.
     """
     stream:              str            # "primary" | "secondary"
     language:            str            # "en" | "hi" | "ml" | "multi"
@@ -292,7 +291,7 @@ class _StreamState:
     # this default_factory is only a fallback for a bare _StreamState().
     recent: Deque = field(default_factory=lambda: deque(maxlen=DEDUP_HISTORY_LEN))
 
-    # Latest fast-path reference seen for this stream (fed by Part 2), for
+    # Latest fast-path reference seen for this stream (fed by the engine), for
     # conflict detection during confidence gating.
     fastpath_ref:  Optional[str] = None
     fastpath_ts:   float         = 0.0
@@ -305,7 +304,7 @@ class _StreamState:
 class ContextualVerseWatcher:
     """Continuous, parallel, per-stream contextual scripture watcher.
 
-    Lifecycle (Part 2 will drive this):
+    Lifecycle:
         w = ContextualVerseWatcher(
                 primary_client=groq_client,
                 fallback_client=cerebras_client,
@@ -329,8 +328,8 @@ class ContextualVerseWatcher:
       • run() lives on the engine's asyncio loop. It ticks every
         config.tick_interval_sec, decides which streams are "due", and offloads
         the blocking LLM call to a thread executor (like live_points_loop).
-      • on_suggestion fires on the engine loop's executor-callback context; Part
-        2 is responsible for marshalling to the GUI thread.
+      • on_suggestion fires on the engine loop's executor-callback context; the
+        callback is responsible for marshalling updates to the GUI thread.
     """
 
     def __init__(
@@ -351,7 +350,7 @@ class ContextualVerseWatcher:
         self._primary_client  = primary_client
         self._fallback_client = fallback_client
         # Explicit model kwargs (if given) win over the config's; otherwise the
-        # config supplies them. Keeps Part-2 call sites working unchanged.
+        # config supplies them.
         self._primary_model   = primary_model  or self._cfg.primary_model
         self._fallback_model  = fallback_model or self._cfg.fallback_model
         self._on_suggestion   = on_suggestion
@@ -362,6 +361,7 @@ class ContextualVerseWatcher:
         self._lock            = threading.Lock()
         self._global_last_dispatch = float('-inf')
         self._last_dispatched_role = None
+        self._cycle_tasks: set[asyncio.Task] = set()
 
         # ── Activity heartbeat (for a visible "is it running?" status in the GUI) ─
         # Every reasoning cycle records here so the panel can show a live pulse
@@ -400,7 +400,7 @@ class ContextualVerseWatcher:
             recent=deque(maxlen=self._cfg.dedup_history_len),
         )
 
-    # ── Public: configuration hooks (Part 2/3) ────────────────────────────────
+    # ── Public: configuration hooks ──────────────────────────────────────────
 
     def set_languages(self, primary_language: str,
                        secondary_language: Optional[str] = None) -> None:
@@ -443,12 +443,18 @@ class ContextualVerseWatcher:
                     max_age_sec=self._cfg.ctx_max_age_sec,
                     clock=self._now,
                 )
+                # Any active cycle belongs to the previous generation. Its
+                # result will be discarded, so it must not keep the new
+                # configuration permanently marked as in flight.
+                st.in_flight = False
                 st.recent = deque(maxlen=self._cfg.dedup_history_len)
 
     def reset(self) -> None:
         """Full reset for a new session: empty every buffer, clear dedup history
-        and batching baselines. Language/client wiring is preserved."""
+        and batching baselines, and invalidate any in-flight snapshot. Language/
+        client wiring is preserved."""
         with self._lock:
+            self._generation += 1
             for st in self._streams.values():
                 st.buffer = _RollingContextBuffer(
                     max_lines=self._cfg.ctx_max_lines,
@@ -469,9 +475,8 @@ class ContextualVerseWatcher:
         """Append a final transcript line to the appropriate stream's rolling
         buffer. Returns immediately; never calls the LLM.
 
-        Part 2 calls this from the FINAL branch of create_transcript_handler /
-        create_sarvam_transcript_handler, passing the same is_secondary flag the
-        handler already carries."""
+        The engine calls this from the final branch of its transcript handlers,
+        passing the same is_secondary flag the handler already carries."""
         role = "secondary" if is_secondary else "primary"
         with self._lock:
             st = self._streams.get(role)
@@ -484,8 +489,8 @@ class ContextualVerseWatcher:
     def note_fastpath_reference(self, ref: str, is_secondary: bool = False) -> None:
         """Record the most recent reference the EXISTING fast path produced for a
         stream. Used only by confidence gating to detect conflicts — the watcher
-        never mutates or drives the fast path. Part 2 calls this wherever the
-        regex/contextual path presents a verse."""
+        never mutates or drives the fast path. The engine calls this wherever
+        the regex/contextual path presents a verse."""
         if not ref:
             return
         role = "secondary" if is_secondary else "primary"
@@ -546,10 +551,20 @@ class ContextualVerseWatcher:
                     for role, snap in self._collect_due_streams():
                         # Fire-and-forget per stream; primary & secondary are
                         # independent and may reason concurrently.
-                        asyncio.ensure_future(self._run_cycle(role, snap, loop))
+                        task = asyncio.create_task(self._run_cycle(role, snap, loop, stop_event))
+                        self._cycle_tasks.add(task)
+                        task.add_done_callback(self._cycle_tasks.discard)
                 except Exception as e:  # defensive: a tick must never kill the loop
                     self._log.debug(f"🔭 watcher tick error: {e}")
         finally:
+            # Cycles belong to this driver. Cancel and drain them before its
+            # owner tears down the engine; an executor request may finish in its
+            # worker thread, but its canceled coroutine cannot emit afterward.
+            pending = tuple(self._cycle_tasks)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             self._log.info("🔭 Contextual Verse Watcher stopped")
 
     # ── Internal: batching decision ───────────────────────────────────────────
@@ -613,20 +628,35 @@ class ContextualVerseWatcher:
 
     # ── Internal: one full LLM cycle ──────────────────────────────────────────
 
-    async def _run_cycle(self, role: str, snap: "_Snapshot", loop) -> None:
+    async def _run_cycle(self, role: str, snap: "_Snapshot", loop, stop_event=None) -> None:
         raw_text = None
+        worker_future = None
         try:
+            worker_future = loop.run_in_executor(None, self._call_llm, snap)
             raw_text = await asyncio.wait_for(
-                loop.run_in_executor(None, self._call_llm, snap),
+                asyncio.shield(worker_future),
                 timeout=self._cfg.llm_timeout_sec,
             )
         except asyncio.TimeoutError:
             self._log.debug(f"🔭 watcher LLM timed out ({role}) — cycle skipped")
         except Exception as e:
-            self._log.debug(f"🔭 watcher LLM error ({role}): {e} — cycle skipped")
+            self._log.debug(
+                f"🔭 watcher LLM error ({role}, {type(e).__name__}) — cycle skipped"
+            )
         finally:
-            if snap.generation == self._generation: self._clear_in_flight(role)
+            if worker_future is not None and not worker_future.done():
+                # wait_for() cannot stop a running executor thread. Keep this
+                # stream reserved until the underlying call completes, including
+                # when the driver cancels this coroutine during shutdown.
+                worker_future.add_done_callback(
+                    lambda _future: self._clear_in_flight(role)
+                    if snap.generation == self._generation else None
+                )
+            elif snap.generation == self._generation:
+                self._clear_in_flight(role)
 
+        if stop_event is not None and stop_event.is_set():
+            return
         if snap.generation != self._generation: return
         if not raw_text:
             # No usable reply (no client wired / timeout / provider error /
@@ -657,6 +687,8 @@ class ContextualVerseWatcher:
                 (f"read {_ref} (low confidence)" if _ref else "read, no reference found"),
                 discarded=True,
             )
+            return
+        if stop_event is not None and stop_event.is_set():
             return
         result.delivery_epoch = snap.delivery_epoch
         self._record_cycle(f"suggested {result.suggested_reference}", suggested=True)
@@ -718,7 +750,9 @@ class ContextualVerseWatcher:
             except Exception as e:
                 # Includes Cerebras' own circuit-breaker RuntimeError — just move
                 # on; a skipped cycle is harmless.
-                self._log.debug(f"🔭 watcher {tag} client failed: {e}")
+                self._log.debug(
+                    f"🔭 watcher {tag} client failed ({type(e).__name__})"
+                )
                 continue
         return None
 
