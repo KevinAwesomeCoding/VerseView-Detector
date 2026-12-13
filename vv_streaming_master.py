@@ -5658,30 +5658,8 @@ def _dedup_blocked(text: str, reason: str) -> bool:
     return True
 
 
-def _reject_verse_out_of_range(ref: str) -> bool:
-    """Return True if the verse number in ref exceeds the known maximum for that
-    specific book+chapter, or _MAX_VERSE_NUMBER (200) as a universal backstop.
-    Logs a rejection line so it is visible in the log without presenting.
-
-    Bug 2 fix: The simple '>200' check was not enough — it let through phantom
-    verses like Isaiah 53:29 (Isaiah 53 has only 12 verses).  A per-chapter table
-    covering every Bible chapter is included so out-of-range verse numbers are
-    caught before they hit the display.
-    """
-    if ":" not in ref:
-        return False
-    try:
-        verse_num = int(ref.rsplit(":", 1)[-1].split()[0])
-        if verse_num > _MAX_VERSE_NUMBER:
-            logger.info(f"🚫 REJECTED: verse number out of range ({ref})")
-            return True
-    except (ValueError, IndexError):
-        return False
-
-    # Per-chapter verse count table (Bug 2 fix).
-    # Format: book_name_lower → [verses_in_ch1, verses_in_ch2, …]
-    # Only books that have been involved in false-positive incidents need to be
-    # listed; unlisted books fall back to the '>200' guard above.
+@functools.lru_cache(maxsize=4)
+def _chapter_verse_counts_for_translation(translation: str) -> dict[str, list[int]]:
     _CHAPTER_VERSE_COUNTS: dict[str, list[int]] = {
         # OT
         "genesis":       [31,25,24,26,32,22,24,22,29,32,32,20,18,24,21,16,27,33,38,18,34,24,20,67,34,35,46,22,35,43,55,32,20,31,29,43,36,30,23,23,57,38,34,34,28,34,31,22,33,26],
