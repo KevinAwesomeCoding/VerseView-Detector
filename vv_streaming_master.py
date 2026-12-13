@@ -5160,7 +5160,9 @@ class VerseController:
             from selenium.webdriver.support import expected_conditions as EC
             from webdriver_manager.chrome import ChromeDriverManager
 
-            logger.info(f"Connecting to VerseView at {REMOTE_URL}...")
+            logger.info(
+                f"Connecting to VerseView at {_safe_url_origin(REMOTE_URL)}..."
+            )
             options = webdriver.ChromeOptions()
             options.add_argument("--headless=new")
             options.add_argument("--disable-gpu")
@@ -5194,6 +5196,9 @@ class VerseController:
                 service=Service(_driver_path),
                 options=options,
             )
+            # A stalled remote-control page must not hold the engine's async
+            # startup loop in Selenium's much longer default navigation wait.
+            self.driver.set_page_load_timeout(20)
             self.connection_failure = 'remote'
             self.driver.get(REMOTE_URL)
             wait     = WebDriverWait(self.driver, 15)
@@ -5207,7 +5212,10 @@ class VerseController:
                 self.remote = VVRemoteControl(self.driver)
                 self.vv_version = self.remote.detect_version()
             except Exception as _vd_exc:
-                logger.warning(f"Version detection failed ({_vd_exc}) — proceeding with fallback IDs")
+                logger.warning(
+                    "Version detection failed "
+                    f"({type(_vd_exc).__name__}) — proceeding with fallback IDs"
+                )
                 self.vv_version = "unknown"
 
             # ── Locate Bible reference input ──
@@ -5257,7 +5265,10 @@ class VerseController:
             logger.info(f"Connected to VerseView (headless mode) — version: {self.vv_version}")
             return True
         except Exception as e:
-            logger.error(f"VerseView connection failed: {e}")
+            logger.error(
+                f"VerseView connection failed at {_safe_url_origin(REMOTE_URL)} "
+                f"({type(e).__name__})."
+            )
             if self.driver:
                 try: self.driver.quit()  # type: ignore
                 except Exception: pass
@@ -5277,7 +5288,10 @@ class VerseController:
                 close_btn.click()
                 logger.info("🚫 Presentation cleared off the screen!")
             except Exception as e:
-                logger.debug(f"Could not click close button (maybe already closed): {e}")
+                logger.debug(
+                    "Could not click close button (maybe already closed): "
+                    f"{type(e).__name__}"
+                )
 
     def cancel_idle_clear(self):
         with self._send_lock:
