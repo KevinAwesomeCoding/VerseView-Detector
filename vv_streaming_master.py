@@ -3063,6 +3063,7 @@ def configure(
     global _llm_in_flight
     _llm_in_flight = False
     # BUG 2: Reset shutdown flag and thread registry so new session starts clean
+    _stop_onwards()
     _shutdown_flag.clear()
     _active_bg_threads.clear()
     # Hard confirmation gate: clear any pending-verse hints from a previous session
