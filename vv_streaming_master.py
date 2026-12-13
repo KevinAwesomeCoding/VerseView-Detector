@@ -5722,7 +5722,7 @@ def _apply_book_context_if_mentioned(text: str) -> bool:
     # Check both before and after the match
     context_window = text[max(0, m.start()-20):m.end()+50]
     has_reference = bool(
-        re.search(r'\b(?:chapter|chap|ch|verse|verses)\b', context_window, re.IGNORECASE) or
+        re.search(r'\b(?:chapter|chap|ch|verses?|versus|vv?)\b', context_window, re.IGNORECASE) or
         re.search(r'\d+', context_window) or
         ':' in context_window
     )
@@ -6069,7 +6069,7 @@ _AMBIGUOUS_BOOK_TOKENS = frozenset({
 # (chapter keyword, colon-verse notation, explicit reading command, or digit-after-name)
 _BOOK_EVIDENCE_RE = re.compile(
     r'(?:'
-    r'\b(?:chapter|chap|ch|verse|verses)\b'               # chapter/verse keyword
+    r'\b(?:chapter|chap|ch|verses?|versus|vv?)\b'          # chapter/verse keyword
     r'|:\s*\d'                                             # colon-verse notation
     r'|\b(?:gospel|epistle|book|letter)\s+of\b'           # "gospel of John"
     r'|\b(?:open|turn|read(?:ing)?)\s+(?:your\s+)?bibles?' # reading command
