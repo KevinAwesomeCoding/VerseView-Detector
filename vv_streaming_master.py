@@ -363,6 +363,22 @@ _SENSITIVE_HEADER_HINTS = ("authorization", "token", "secret", "key",
                            "cookie", "password", "credential")
 
 
+def _redact_local_llm_secrets(text, headers=None) -> str:
+    """Remove configured credential values before endpoint text is surfaced."""
+    result = str(text or "")
+    for name, value in (headers or {}).items():
+        if not any(hint in str(name).lower() for hint in _SENSITIVE_HEADER_HINTS):
+            continue
+        secret = str(value or "").strip()
+        if secret:
+            result = result.replace(secret, "[redacted]")
+            # The bearer token field may be echoed without its scheme.
+            for scheme in ("Bearer ", "Basic ", "Token "):
+                if secret.lower().startswith(scheme.lower()):
+                    result = result.replace(secret[len(scheme):], "[redacted]")
+    return result
+
+
 def normalize_ollama_endpoint(value, default_port: int = 11434) -> str:
     """Turn whatever the user typed into a usable "scheme://host[:port][/path]".
 
@@ -588,9 +604,9 @@ class LocalLLMSkipped(RuntimeError):
     the distinct type just lets us log a clear, non-alarming message."""
 
 
-def _classify_local_llm_exception(exc: Exception) -> tuple:
+def _classify_local_llm_exception(exc: Exception, headers=None) -> tuple:
     """Map a requests exception onto (kind, human message)."""
-    text = str(exc)
+    text = _redact_local_llm_secrets(exc, headers)
     low  = text.lower()
     # Order matters: ConnectTimeout subclasses BOTH ConnectionError and Timeout.
     if isinstance(exc, requests.exceptions.Timeout):
@@ -682,7 +698,7 @@ class _LocalLLMCompletions:
                     r = self._post("/api/chat", body)
             except Exception as e:
                 elapsed = time.time() - t0
-                kind, msg = _classify_local_llm_exception(e)
+                kind, msg = _classify_local_llm_exception(e, self._headers)
                 _tag = "TIMED OUT" if kind == "timeout" else "failed"
                 logger.warning(
                     f"🖥️ Local Ollama request {_tag}: role={role_tag} model={self._model} "
@@ -693,7 +709,9 @@ class _LocalLLMCompletions:
 
             body_txt = ""
             if r.status_code >= 300:
-                body_txt = (r.text or "")[:200].replace("\n", " ")
+                body_txt = _redact_local_llm_secrets(
+                    (r.text or "")[:200].replace("\n", " "), self._headers
+                )
                 logger.warning(
                     f"🖥️ Local Ollama request failed: role={role_tag} "
                     f"status={r.status_code} endpoint={self._kind} "
@@ -1832,7 +1850,9 @@ def test_local_llm_connection(endpoint: str = "", model: str = "",
             # a perfectly healthy model look broken.
             temperature=0.0, max_tokens=256,
         )
-        reply = (resp.choices[0].message.content or "").strip()
+        reply = _redact_local_llm_secrets(
+            (resp.choices[0].message.content or "").strip(), headers
+        )
     except LocalLLMError as e:
         elapsed = time.time() - t0
         if e.kind == "timeout":
@@ -1864,7 +1884,8 @@ def test_local_llm_connection(endpoint: str = "", model: str = "",
         }.get(e.kind, f"{base}: {e.detail}")
         return (False, pretty)
     except Exception as e:
-        return (False, f"Unexpected error contacting {base}:\n{type(e).__name__}: {e}")
+        # Transport exceptions can include endpoint response/request details.
+        return (False, f"Unexpected error contacting {base}: {type(e).__name__}")
 
     took = time.time() - t0
     logger.info(f"Local LLM model test: model={model!r} succeeded in {took:.2f}s "
@@ -1955,14 +1976,15 @@ def warm_local_llm_model(endpoint: str = "", model: str = "", timeout: float = 4
         )
     except LocalLLMError as e:
         elapsed = time.time() - t0
+        detail = _redact_local_llm_secrets(e.detail, headers)
         logger.warning(f"🔥 Local LLM warmup failed: role={role or 'generic'} model={model!r} "
-                       f"endpoint={kind} elapsed={elapsed:.2f}s status={e.kind} — {e.detail}")
-        return (False, f"{base}: {e.detail}")
+                       f"endpoint={kind} elapsed={elapsed:.2f}s status={e.kind} — {detail}")
+        return (False, f"{base}: {detail}")
     except Exception as e:
         elapsed = time.time() - t0
         logger.warning(f"🔥 Local LLM warmup failed: role={role or 'generic'} model={model!r} "
-                       f"endpoint={kind} elapsed={elapsed:.2f}s — {type(e).__name__}: {e}")
-        return (False, f"Unexpected error: {type(e).__name__}: {e}")
+                       f"endpoint={kind} elapsed={elapsed:.2f}s — {type(e).__name__}")
+        return (False, f"Unexpected error: {type(e).__name__}")
 
     elapsed = time.time() - t0
     logger.info(f"🔥 Local LLM warmup succeeded: role={role or 'generic'} model={model!r} "
@@ -2021,9 +2043,10 @@ def warm_all_local_llm_roles(clients=None, cancelled=None, on_result=None) -> li
         except Exception as e:
             elapsed = time.time() - t0
             kind = getattr(e, "kind", "error")
+            detail = _redact_local_llm_secrets(e, client.headers)
             logger.warning(f"🔥 Local LLM warmup failed: role={role} model={client.model!r} "
-                           f"elapsed={elapsed:.2f}s status={kind} — {e}")
-            results.append((role, False, f"{client.model}: {e}", elapsed))
+                           f"elapsed={elapsed:.2f}s status={kind} — {detail}")
+            results.append((role, False, f"{client.model}: {detail}", elapsed))
         if on_result:
             on_result(results[-1])
     return results
