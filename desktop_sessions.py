@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import threading
 import uuid
@@ -16,11 +17,24 @@ PAGE_SIZE = 20
 AUTOSAVE_ID = hashlib.sha256(b'verseview-current-autosave').hexdigest()[:32]
 
 
+def _redirected_directory(path):
+    if path.is_symlink(): return True
+    is_junction = getattr(path, 'is_junction', None)
+    if is_junction:
+        return bool(is_junction())
+    if os.name == 'nt':
+        try: attributes = getattr(path.lstat(), 'st_file_attributes', 0)
+        except OSError: return False
+        return bool(attributes & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400))
+    return False
+
+
 def atomic_write(path, value):
     encoded = json.dumps(value, ensure_ascii=False).encode('utf-8')
     if len(encoded) > MAX_BYTES: raise RecoveryError('Session exceeds the save limit; previous saves retained.')
+    if _redirected_directory(path.parent) or path.is_symlink(): raise RecoveryError('Session location is unavailable.')
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.parent.is_symlink() or path.is_symlink(): raise RecoveryError('Session location is unavailable.')
+    if _redirected_directory(path.parent) or path.is_symlink(): raise RecoveryError('Session location is unavailable.')
     temporary = None
     try:
         descriptor, temporary = tempfile.mkstemp(prefix='.session-', dir=path.parent)
@@ -33,7 +47,8 @@ def atomic_write(path, value):
 
 
 def read_private(path):
-    if path.is_symlink() or not path.is_file(): raise RecoveryError('Saved session is unavailable.')
+    if _redirected_directory(path.parent) or path.is_symlink() or not path.is_file():
+        raise RecoveryError('Saved session is unavailable.')
     fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
     with os.fdopen(fd, 'rb') as handle: data = handle.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES: raise RecoveryError('Saved session exceeds the read limit.')
@@ -74,7 +89,7 @@ class SessionLibrary:
         # Bounded discovery; no user data is deleted for retention.
         rows = []
         for directory, suffix, kind in ((self.directory, '.json', 'session'), (self.root / 'Sessions', '.txt', 'transcript')):
-            if directory.is_symlink(): continue
+            if _redirected_directory(directory): continue
             if not directory.exists(): continue
             with os.scandir(directory) as entries:
                 for index, entry in enumerate(entries):

@@ -6,11 +6,24 @@ import json
 import os
 import re
 from pathlib import Path
+import stat
 import tempfile
 import threading
 
 MAX_BYTES = 8 * 1024 * 1024
 MAX_TEXT = 500_000
+
+
+def _redirected_directory(path):
+    if path.is_symlink(): return True
+    is_junction = getattr(path, 'is_junction', None)
+    if is_junction:
+        return bool(is_junction())
+    if os.name == 'nt':
+        try: attributes = getattr(path.lstat(), 'st_file_attributes', 0)
+        except OSError: return False
+        return bool(attributes & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400))
+    return False
 
 
 class RecoveryError(ValueError):
@@ -78,6 +91,9 @@ class SessionRecovery:
         self.refresh()
 
     def _stat(self):
+        # Do not follow a replaced Recovery directory outside the private
+        # profile, even when the checkpoint itself is not a symlink.
+        if _redirected_directory(self.path.parent): return (0, MAX_BYTES + 1, 0, 0)
         try:
             stat = self.path.lstat()
             return (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_mode)
@@ -103,7 +119,8 @@ class SessionRecovery:
             # files. Symlinks are never followed, including during discard.
             self.revision = hashlib.sha256(repr(signature).encode()).hexdigest()[:32]
             try:
-                if self.path.is_symlink() or not self.path.is_file() or signature[1] > MAX_BYTES:
+                if (_redirected_directory(self.path.parent) or self.path.is_symlink()
+                        or not self.path.is_file() or signature[1] > MAX_BYTES):
                     raise RecoveryError('Invalid recovery file')
                 descriptor = os.open(self.path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
                 with os.fdopen(descriptor, 'rb') as handle: raw = handle.read(MAX_BYTES + 1)
@@ -148,7 +165,10 @@ class SessionRecovery:
                 self.pending = False
                 self.fresh_start = False
             else:
-                try: self.path.unlink(missing_ok=True)
+                try:
+                    if _redirected_directory(self.path.parent):
+                        raise OSError('Recovery directory is unavailable')
+                    self.path.unlink(missing_ok=True)
                 except OSError: raise RecoveryError('Could not discard the recovery file. It was retained.') from None
                 self.staged, self.record, self.revision = None, None, None
                 self._signature = None
@@ -159,7 +179,10 @@ class SessionRecovery:
         """Explicit Clear Memory only, after the caller saves a library backup."""
         with self.lock:
             if self.active: raise RecoveryError('Stop listening before clearing recovery context.')
-            try: self.path.unlink(missing_ok=True)
+            try:
+                if _redirected_directory(self.path.parent):
+                    raise OSError('Recovery directory is unavailable')
+                self.path.unlink(missing_ok=True)
             except OSError: raise RecoveryError('Recovery checkpoint could not be reset; working memory was retained.') from None
             self._signature = None
             self.record = self.staged = self.revision = None
@@ -204,7 +227,11 @@ class SessionRecovery:
             value = {'schema': 1, 'saved_at': dt.datetime.now(dt.timezone.utc).isoformat(), 'reason': reason, 'data': data}
             encoded = json.dumps(value, ensure_ascii=False).encode('utf-8')
             if len(encoded) > MAX_BYTES: raise RecoveryError('Recovery content exceeds its size limit.')
+            if _redirected_directory(self.path.parent) or self.path.is_symlink():
+                raise RecoveryError('Recovery location is unavailable; the previous file was retained.')
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if _redirected_directory(self.path.parent) or self.path.is_symlink():
+                raise RecoveryError('Recovery location is unavailable; the previous file was retained.')
             temporary = None
             try:
                 descriptor, temporary = tempfile.mkstemp(prefix='.session-', dir=self.path.parent)
