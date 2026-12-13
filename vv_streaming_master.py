@@ -8101,7 +8101,26 @@ async def _connect_verseview(controller):
             _observer_emit("state", state="stopped")
             return False
         _observer_emit('remote_connection', status='connecting', attempt=attempt)
-        success = controller.connect()
+        # Chrome startup and page navigation are blocking Selenium calls. Keep
+        # stop-event callbacks and the rest of the engine loop responsive while
+        # this bounded connection attempt runs.
+        connect_attempt = asyncio.create_task(asyncio.to_thread(controller.connect))
+        try:
+            success = await asyncio.shield(connect_attempt)
+        except asyncio.CancelledError:
+            try:
+                success = await connect_attempt
+            except Exception:
+                success = False
+            if success:
+                try:
+                    await asyncio.to_thread(controller.cleanup)
+                except Exception as cleanup_exc:
+                    logger.debug(
+                        "Controller cleanup after cancelled connection failed "
+                        f"({type(cleanup_exc).__name__})."
+                    )
+            raise
         if stop_event.is_set():  # type: ignore
             _observer_emit('remote_connection', status='cancelled', attempt=attempt)
             _observer_emit("state", state="stopped")
@@ -8114,7 +8133,7 @@ async def _connect_verseview(controller):
             logger.warning("Retrying in 5s...")
             _observer_emit('remote_connection', status='retrying', attempt=attempt,
                            reason=getattr(controller, 'connection_failure', ''), retry_seconds=5)
-            await asyncio.sleep(5)
+            await sleep_or_stop(stop_event, 5)
 
     if not connected:
         logger.error("Could not connect to VerseView after 5 attempts.")
@@ -8162,7 +8181,32 @@ async def main():
     # This prevents "session not created" errors when Chrome auto-updates.
     reconcile_chromedriver_cache()
 
-    if not await _connect_verseview(_controller):
+    try:
+        connection_ok = await _connect_verseview(_controller)
+    except asyncio.CancelledError:
+        if panic_listener:
+            try:
+                panic_listener.stop()
+            except Exception:
+                pass
+        _controller = None
+        raise
+
+    if not connection_ok:
+        if panic_listener:
+            try:
+                panic_listener.stop()
+            except Exception:
+                pass
+        if _controller:
+            try:
+                _controller.cleanup()
+            except Exception as exc:
+                logger.debug(
+                    "Controller cleanup after failed startup failed "
+                    f"({type(exc).__name__})."
+                )
+        _controller = None
         return
 
     # ── Start Discord-bot bridge (port 50011) ─────────────────────────────────
@@ -8197,16 +8241,19 @@ async def main():
         else:
             _engine_label = f"Google Cloud STT ({_gcfg['language_code']})"
     elif STT_ENGINE == "local_whisper":
-        _engine_label = "Local Whisper (placeholder)"
+        _engine_label = "Local Whisper"
     else:
         _engine_label = "Deepgram"
     logger.info(f"   Engine: {_engine_label}")
     logger.info("=" * 60)
 
 
+    background_tasks = []
     try:
         points_task   = asyncio.create_task(live_points_loop())
+        background_tasks.append(points_task)
         watchdog_task = asyncio.create_task(_silence_watchdog())
+        background_tasks.append(watchdog_task)
 
         # ── Contextual Verse Watcher driver ───────────────────────────────────
         # Runs alongside live_points_loop; ticks on its own cadence and offloads
@@ -8215,14 +8262,17 @@ async def main():
         watcher_task = None
         if _verse_watcher is not None:
             watcher_task = asyncio.create_task(_verse_watcher.run(stop_event))
+            background_tasks.append(watcher_task)
 
         # ── Primary stream task ───────────────────────────────────────────────
         primary_task = launch_stt_task(_controller, is_secondary=False)
+        background_tasks.append(primary_task)
 
         # ── Optional secondary stream task ────────────────────────────────────
         secondary_task = None
         if DUAL_STT_ENABLED and SECONDARY_LANGUAGE:
             secondary_task = launch_stt_task(_controller, is_secondary=True)
+            background_tasks.append(secondary_task)
             logger.info(
                 f"🌐 Secondary STT stream started (lang={SECONDARY_LANGUAGE}, engine={SECONDARY_STT_ENGINE})"
             )
@@ -8230,17 +8280,17 @@ async def main():
         # Wait for stop signal, then cancel all stream tasks
         _observer_emit("state", state="running")
         await stop_event.wait()
-        primary_task.cancel()
-        if secondary_task:
-            secondary_task.cancel()
-
-        tasks_to_gather = [primary_task]
-        if secondary_task:
-            tasks_to_gather.append(secondary_task)
-        await asyncio.gather(*tasks_to_gather, return_exceptions=True)
     finally:
         # BUG 2: Set shutdown flag FIRST so background threads can see it and exit
         _shutdown_flag.set()
+        _stop_onwards()
+        for task in background_tasks:
+            if not task.done():
+                task.cancel()
+        if background_tasks:
+            # Finish provider/watcher loops before synchronous resource teardown.
+            await asyncio.gather(*background_tasks, return_exceptions=True)
+
         _cancel_vtc("Engine stopped")
         with verse_queue_lock:
             _clear_verse_queue("Engine stopped")
@@ -8258,19 +8308,6 @@ async def main():
         except Exception:
             pass
 
-        try:
-            points_task.cancel()
-        except Exception:
-            pass
-        try:
-            watchdog_task.cancel()
-        except Exception:
-            pass
-        try:
-            if watcher_task is not None:
-                watcher_task.cancel()
-        except Exception:
-            pass
         if panic_listener:
             try:
                 panic_listener.stop()
