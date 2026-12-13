@@ -38,8 +38,11 @@ DEFAULTS = {
     "sarvam_api_key_backup":      "",
     "assemblyai_api_key":         "",
     "gladia_api_key":             "",
+    "gladia_api_url":              "https://eu.api.gladia.io",
     "gcp_credentials_path":       "",
-    "local_whisper_endpoint":     "http://127.0.0.1:8080",
+    # Blank selects the managed server. Nonblank values remain available for
+    # custom endpoints used by existing deployments.
+    "local_whisper_endpoint":     "",
     "discord_webhook_url":        "",
     "discord_log_webhook_url":    "",
     "discord_notes_webhook_url":  "",
@@ -283,12 +286,28 @@ def _write_managed_credential(text: str) -> str:
     """Write validated service-account JSON text to the managed store with
     best-effort restrictive permissions. Returns the managed path."""
     dest = get_managed_gcp_credentials_path()
-    with open(dest, "w", encoding="utf-8") as f:
-        f.write(text)
+    temporary = None
     try:
-        os.chmod(dest, 0o600)   # best-effort: owner-only on POSIX
-    except Exception:
-        pass
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=os.path.dirname(dest),
+            prefix=".gcp-credential-", delete=False,
+        ) as handle:
+            temporary = handle.name
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(temporary, 0o600)  # best-effort: owner-only on POSIX
+        except Exception:
+            pass
+        os.replace(temporary, dest)
+        temporary = None
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
     return dest
 
 
@@ -349,7 +368,10 @@ def materialize_gcp_credentials_payload(payload_b64: str) -> str | None:
     try:
         dest = _write_managed_credential(text)
     except Exception as exc:
-        logger.warning(f"⚠️ Could not write GCP credential from payload: {exc}")
+        logger.warning(
+            "⚠️ Could not write GCP credential from payload "
+            f"({type(exc).__name__})."
+        )
         return None
     logger.info("🔐 GCP service-account credential materialised from portable payload.")
     return dest
@@ -367,7 +389,12 @@ def _materialize_gcp_url(url: str) -> str | None:
         r.raise_for_status()
         text = r.text
     except Exception as exc:
-        logger.warning(f"⚠️ Could not download GCP credential from URL: {exc}")
+        # requests exceptions may include the complete URL, including a signed
+        # query string; retain the failure class without logging the secret.
+        logger.warning(
+            "⚠️ Could not download GCP credential URL "
+            f"({type(exc).__name__})."
+        )
         return None
     if not validate_service_account_text(text):
         logger.warning("⚠️ GCP credential URL did not return a valid service account — ignored.")
@@ -375,7 +402,10 @@ def _materialize_gcp_url(url: str) -> str | None:
     try:
         dest = _write_managed_credential(text)
     except Exception as exc:
-        logger.warning(f"⚠️ Could not write GCP credential from URL: {exc}")
+        logger.warning(
+            "⚠️ Could not write GCP credential from URL "
+            f"({type(exc).__name__})."
+        )
         return None
     logger.info("🔐 GCP service-account credential materialised from URL.")
     return dest
@@ -398,7 +428,8 @@ def materialize_gcp_from_transport(source: dict) -> str | None:
             return _write_managed_credential(json.dumps(source, indent=2))
         except Exception as exc:
             logger.warning(
-                f"⚠️ Could not write GCP credential from remote service account: {exc}"
+                "⚠️ Could not write GCP credential from remote service account "
+                f"({type(exc).__name__})."
             )
             return None
     # (2) base64 payload (primary mechanism).
