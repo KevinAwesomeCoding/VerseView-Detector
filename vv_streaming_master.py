@@ -7749,16 +7749,6 @@ def create_sarvam_transcript_handler(controller, is_secondary: bool, tag: str, p
 
 def launch_stt_task(controller, is_secondary: bool = False):
     engine_name = _stream_engine(is_secondary)
-
-    try:
-        provider = build_stt_provider(engine_name, controller, is_secondary=is_secondary)
-    except ValueError as exc:
-        logger.error(f"❌ Cannot start {'secondary' if is_secondary else 'primary'} STT: {exc}")
-        _observer_emit("stream", stream="secondary" if is_secondary else "primary", state="error")
-        async def _noop():
-            pass
-        return asyncio.create_task(_noop())
-
     parser = _stream_parser(is_secondary)
     tag    = _stt_tag(engine_name, is_secondary)
 
@@ -7779,6 +7769,49 @@ def launch_stt_task(controller, is_secondary: bool = False):
         # attributed to the correct pane via STT_STREAM_ROLE.
         STT_STREAM_ROLE.set(role)
         _observer_emit("stream", stream=role, state="starting")
+        try:
+            if engine_name == "local_whisper":
+                # Managed server installation and first model warmup can take
+                # minutes. Keep the engine loop responsive, and shield the
+                # worker from cancellation so shutdown waits for it before the
+                # engine's final stop_whisper_server() cleanup.
+                provider_setup = asyncio.create_task(asyncio.to_thread(
+                    build_stt_provider,
+                    engine_name,
+                    controller,
+                    is_secondary=is_secondary,
+                    stop_event=stop_event,
+                ))
+                try:
+                    provider = await asyncio.shield(provider_setup)
+                except asyncio.CancelledError:
+                    try:
+                        await provider_setup
+                    except Exception as setup_exc:
+                        if not stop_event.is_set():
+                            logger.error(
+                                "Local Whisper setup ended during cancellation "
+                                f"({type(setup_exc).__name__})"
+                            )
+                    raise
+            else:
+                provider = build_stt_provider(
+                    engine_name, controller, is_secondary=is_secondary
+                )
+        except ValueError as exc:
+            logger.error(
+                f"❌ Cannot start {'secondary' if is_secondary else 'primary'} STT: {exc}"
+            )
+            _observer_emit("stream", stream=role, state="error")
+            return
+        except Exception as exc:
+            logger.error(
+                f"❌ Cannot initialise {role} STT provider "
+                f"({type(exc).__name__}); check the provider installation and settings."
+            )
+            _observer_emit("stream", stream=role, state="error")
+            return
+
         try:
             await provider.stream_audio(MIC_INDEX, stop_event, handler)
         except asyncio.CancelledError:
@@ -7921,7 +7954,12 @@ def _mark_sarvam_backup_active():
     logger.info("🔁 Sarvam is now using the backup key for the rest of this session.")
 
 
-def build_stt_provider(engine_name: str, controller, is_secondary: bool = False):
+def build_stt_provider(
+    engine_name: str,
+    controller,
+    is_secondary: bool = False,
+    stop_event=None,
+):
     engine_name = (engine_name or "deepgram").lower().strip()
     tag = _stt_tag(engine_name, is_secondary)
 
@@ -7996,11 +8034,34 @@ def build_stt_provider(engine_name: str, controller, is_secondary: bool = False)
         })
 
     if engine_name == "local_whisper":
-        from whisper_server_manager import ensure_whisper_server
-        lang = SECONDARY_DEEPGRAM_LANGUAGE if is_secondary else DEEPGRAM_LANGUAGE
-        endpoint = ensure_whisper_server(language=lang)
+        lang = (SECONDARY_LANGUAGE if is_secondary else PRIMARY_LANGUAGE) or "en"
+        endpoint = str(LOCAL_WHISPER_ENDPOINT or "").strip()
+        request_model = "whisper-1"
+        if not endpoint:
+            from whisper_server_manager import (
+                _get_model_for_language,
+                ensure_whisper_server,
+            )
+            server_lang = lang
+            other_lang = (PRIMARY_LANGUAGE if is_secondary else SECONDARY_LANGUAGE) or "en"
+            if (
+                DUAL_STT_ENABLED
+                and _stream_engine(not is_secondary) == "local_whisper"
+                and other_lang.split("-")[0].lower() != lang.split("-")[0].lower()
+            ):
+                # The managed service has one process/model shared by both
+                # streams. Use its multilingual checkpoint when the streams
+                # need different languages; each provider still sends its own
+                # language hint to the transcription endpoint.
+                server_lang = "multi"
+            request_model = _get_model_for_language(server_lang)
+            endpoint = ensure_whisper_server(
+                language=server_lang, stop_event=stop_event
+            )
         return LocalWhisperProvider({
             "endpoint": endpoint,
+            "model":    request_model,
+            "language": lang,
             "rate":     RATE,
             "chunk":    CHUNK,
             "tag":      tag,
