@@ -4722,9 +4722,9 @@ def check_and_queue_range(text, base_ref, controller):
         end_v                     = int(range_m.group("end"))
         parts                     = base_ref.split()
         book                      = " ".join(parts[:-1])
-        chap_str, startv_str      = parts[-1].split(":")
-        start_v                   = int(startv_str)
-        if end_v > start_v and end_v <= start_v + 30:
+        chap_str, _               = parts[-1].split(":")
+        if (end_v > start_v and end_v <= MAX_BIBLE_VERSE_NUMBER
+                and end_v <= start_v + 30):
             queue_verse_range(book, chap_str, start_v, end_v, controller)
     except Exception:
         return
