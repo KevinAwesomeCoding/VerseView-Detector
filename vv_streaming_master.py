@@ -4595,8 +4595,33 @@ def check_verse_queue(transcript, controller) -> bool:
 def check_and_queue_range(text, base_ref, controller):
     if ":" not in base_ref:
         return
-    num_norm = normalize_numbers_only(text)
-    range_m  = RANGE_RE.search(num_norm)
+    try:
+        start_v = int(base_ref.rsplit(":", 1)[1])
+    except (TypeError, ValueError, IndexError):
+        return
+
+    # Keep a numeric dash range beginning at this reference recognizable
+    # through number normalization, without treating unrelated dates or
+    # quantities elsewhere in the transcript as verse ranges.
+    def preserve_matching_dash_range(match):
+        try:
+            if int(match.group(1)) == start_v:
+                return f"{match.group(1)} to {match.group(2)}"
+        except ValueError:
+            pass
+        return match.group(0)
+
+    range_text = re.sub(
+        r"(?<!\d)(\d+)\s*[-–—]\s*(\d+)(?!\d)",
+        preserve_matching_dash_range,
+        text,
+    )
+    num_norm = normalize_numbers_only(range_text)
+    range_m = next(
+        (match for match in RANGE_RE.finditer(num_norm)
+         if int(match.group("start")) == start_v),
+        None,
+    )
     if not range_m:
         return
     try:
