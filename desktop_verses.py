@@ -7,15 +7,27 @@ import logging
 import re
 import threading
 import uuid
-from parse_reference_eng import BOOK_CHAPTER_COUNTS, BOOKS_ENG
+from parse_reference_eng import BOOK_CHAPTER_COUNTS, BOOKS_ENG, MAX_BIBLE_VERSE_NUMBER
 from bible_metadata import verse_count
 
 PAGE_SIZE = 8
 MAX_TEXT = 6000
+_COMPACT_BOOK_PREFIX_RE = None
 
 
 class VerseError(ValueError):
     pass
+
+
+def _separate_compact_book_chapter(value):
+    global _COMPACT_BOOK_PREFIX_RE
+    if _COMPACT_BOOK_PREFIX_RE is None:
+        aliases = sorted(BOOKS_ENG, key=len, reverse=True)
+        alternatives = '|'.join(re.escape(alias) for alias in aliases)
+        _COMPACT_BOOK_PREFIX_RE = re.compile(
+            r'^(' + alternatives + r')(?=\d)', re.IGNORECASE
+        )
+    return _COMPACT_BOOK_PREFIX_RE.sub(r'\1 ', value)
 
 
 def book_name(value):
@@ -36,6 +48,7 @@ def reference(engine, value, require_verse=False):
     if not isinstance(value, str) or len(value) > 128 or '\x00' in value:
         raise VerseError('Enter a reference such as John 3:16.')
     value = re.sub(r'\b(?:chapter|verse)\s+', '', value.strip(), flags=re.I)
+    value = _separate_compact_book_chapter(value)
     match = re.fullmatch(r'(.+?)\s+(\d{1,3})(?:\s*[: ,]\s*(\d{1,3}))?', value)
     if not match: raise VerseError('Enter one book and chapter, with an optional verse. Ranges are not supported here.')
     book, chapter = book_name(match[1]), int(match[2])
@@ -46,7 +59,9 @@ def reference(engine, value, require_verse=False):
     bounded = canonical.replace('Psalm ', 'Psalms ', 1)
     count = verse_count(book, chapter) if str(getattr(engine, 'BIBLE_TRANSLATION', '')).lower() == 'kjv' else None
     if verse is not None and count is not None and verse > count: raise VerseError('Verse is outside KJV chapter bounds.')
-    if verse is not None and (not 1 <= verse <= 200 or engine._reject_verse_out_of_range(bounded)):
+    if (verse is not None
+            and (not 1 <= verse <= MAX_BIBLE_VERSE_NUMBER
+                 or engine._reject_verse_out_of_range(bounded))):
         raise VerseError('Verse is outside the known chapter bounds.')
     return canonical, book, str(chapter), str(verse) if verse is not None else ''
 
