@@ -2193,6 +2193,8 @@ def _handle_watcher_suggestion(sug) -> None:
       dropped internally), so no filtering is needed here.
     """
     try:
+        if _shutdown_flag.is_set():
+            return
         ref = getattr(sug, "suggested_reference", None)
         suggestion_epoch = getattr(sug, "delivery_epoch", None)
         if suggestion_epoch is not None and suggestion_epoch != _delivery_epoch: return
@@ -2217,11 +2219,14 @@ def _handle_watcher_suggestion(sug) -> None:
 
                 def _present(_ref=ref, _c=_conf, _ctrl=ctrl, _st=_stream):
                     try:
-                        if dispatch_epoch != _delivery_epoch: return
+                        if _shutdown_flag.is_set() or dispatch_epoch != _delivery_epoch: return
                         deliver_verse(_ref, _ctrl, bypass_cooldown=False,
                                       confidence=_c, source="WATCHER", stream=_st, expected_epoch=dispatch_epoch)
                     except Exception as e:
-                        logger.error(f"🔭 watcher auto-present failed: {e}")
+                        logger.error(
+                            "🔭 watcher auto-present failed "
+                            f"({type(e).__name__})."
+                        )
 
                 threading.Thread(target=_present, daemon=True).start()
 
