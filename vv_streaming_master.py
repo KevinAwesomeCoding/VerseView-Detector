@@ -8,6 +8,7 @@ os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
 import contextvars
+import functools
 
 IS_WINDOWS = sys.platform.startswith("win")
 
