@@ -87,34 +87,117 @@ def _is_server_running() -> bool:
         return False
 
 
-def _install_faster_whisper():
-    """Install faster-whisper-server via pip if not already installed."""
+def _install_whisper_server(stop_event=None) -> bool:
+    """Install the server package, returning False if the operator cancels."""
     logger.info("📦 Installing faster-whisper-server (first time setup)...")
+    cmd = [
+        _get_python_executable(), "-m", "pip", "install", "-q",
+        "faster-whisper-server",
+    ]
+    process = None
     try:
-        subprocess.check_call(
-            [_get_python_executable(), "-m", "pip", "install", "-q",
-             "faster-whisper", "uvicorn", "fastapi", "python-multipart"],
+        process_kwargs = {}
+        if sys.platform.startswith("win"):
+            process_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        process = subprocess.Popen(
+            cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            **process_kwargs,
         )
+        while process.poll() is None:
+            if stop_event is not None and stop_event.is_set():
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=3)
+                return False
+            time.sleep(0.25)
+        if process.returncode != 0:
+            raise subprocess.CalledProcessError(process.returncode, cmd)
         logger.info("✅ faster-whisper-server installed.")
+        return True
     except subprocess.CalledProcessError as e:
         logger.error(f"❌ Failed to install faster-whisper-server: {e}")
         raise
+    except FileNotFoundError:
+        logger.error(
+            "❌ Managed Local Whisper needs Python 3.10 or newer on PATH. "
+            "Install Python or configure a custom compatible Whisper endpoint."
+        )
+        raise
+    except Exception:
+        if process is not None and process.poll() is None:
+            try:
+                process.terminate()
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+        raise
 
 
-def _predownload_model(model: str):
+def _predownload_model(model: str, stop_event=None) -> bool:
     """Pre-download the Whisper model so the server starts instantly."""
     logger.info(f"📥 Pre-downloading Whisper model '{model}' (this may take a minute)...")
+    process = None
     try:
-        from faster_whisper import WhisperModel
-        WhisperModel(model, device="cpu", compute_type="int8")
+        process_kwargs = {}
+        if sys.platform.startswith("win"):
+            process_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        process = subprocess.Popen(
+            [
+                _get_python_executable(), "-c",
+                "import sys; from faster_whisper import WhisperModel; "
+                "WhisperModel(sys.argv[1], device='cpu', compute_type='int8')",
+                model,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **process_kwargs,
+        )
+        while process.poll() is None:
+            if stop_event is not None and stop_event.is_set():
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=3)
+                return False
+            time.sleep(0.25)
+        if process.returncode != 0:
+            logger.warning(
+                f"⚠️ Model pre-download process exited with code {process.returncode}; "
+                "server will download on first request"
+            )
+            return False
         logger.info(f"✅ Model '{model}' ready.")
+        return True
     except Exception as e:
         logger.warning(f"⚠️ Model pre-download failed: {e} — server will download on first request")
+        if process is not None and process.poll() is None:
+            try:
+                process.terminate()
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                    process.wait(timeout=3)
+                except Exception:
+                    pass
+            except Exception:
+                try:
+                    process.kill()
+                    process.wait(timeout=3)
+                except Exception:
+                    pass
+        return False
 
 
-def _start_server(model: str) -> bool:
+def _start_server(model: str, stop_event=None) -> bool:
     """
     Start the faster-whisper-server as a background subprocess.
     
@@ -126,7 +209,11 @@ def _start_server(model: str) -> bool:
     """
     global _server_process, _current_model
     
-    _predownload_model(model)
+    if stop_event is not None and stop_event.is_set():
+        return False
+    _predownload_model(model, stop_event)
+    if stop_event is not None and stop_event.is_set():
+        return False
     
     logger.info(f"🚀 Starting local Whisper server (model={model}) on port {WHISPER_PORT}...")
     
@@ -139,12 +226,18 @@ def _start_server(model: str) -> bool:
     kwargs = {}
     if sys.platform.startswith("win"):
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    # The server defaults to 0.0.0.0. VerseView uses only its loopback API,
+    # and the server does not require an API key by default, so keep this
+    # managed child process off the local network.
+    server_env = os.environ.copy()
+    server_env["UVICORN_HOST"] = "127.0.0.1"
     
     try:
         _server_process = subprocess.Popen(
             cmd,
             stdout=None,
             stderr=None,
+            env=server_env,
             **kwargs,
         )
     except Exception as e:
@@ -153,6 +246,14 @@ def _start_server(model: str) -> bool:
     
     # Wait up to 60 seconds for the server to come online (model download on first run)
     for attempt in range(60):
+        if stop_event is not None and stop_event.is_set():
+            stop_whisper_server()
+            return False
+        if _server_process.poll() is not None:
+            logger.error("❌ Local Whisper server process exited during startup.")
+            _server_process = None
+            _current_model = None
+            return False
         time.sleep(1.0)
         if _is_server_running():
             _current_model = model
@@ -160,10 +261,11 @@ def _start_server(model: str) -> bool:
             return True
     
     logger.error("❌ Local Whisper server did not start in time.")
+    stop_whisper_server()
     return False
 
 
-def ensure_whisper_server(language: str = "en") -> str:
+def ensure_whisper_server(language: str = "en", stop_event=None) -> str:
     """
     Ensure the faster-whisper-server is running with the appropriate model for the given language.
     
@@ -175,6 +277,7 @@ def ensure_whisper_server(language: str = "en") -> str:
     
     Args:
         language: Session language code (e.g., "en", "ml", "hi", "multi")
+        stop_event: Optional event used to cancel model preparation or startup.
     
     Returns:
         The transcribe endpoint URL if successful.
@@ -183,14 +286,21 @@ def ensure_whisper_server(language: str = "en") -> str:
         RuntimeError: If the server fails to start or becomes unavailable.
     
     Usage:
-        Call this inside build_stt_provider() when engine_name == "local_whisper":
-        
-        endpoint = ensure_whisper_server(language=DEEPGRAM_LANGUAGE)
-        return LocalWhisperProvider({"endpoint": endpoint, ...})
+        build_stt_provider() calls this only when no custom Local Whisper
+        endpoint is configured, passing the stream's canonical language:
+
+        endpoint = ensure_whisper_server(language=PRIMARY_LANGUAGE)
+        return LocalWhisperProvider({
+            "endpoint": endpoint,
+            "language": PRIMARY_LANGUAGE,
+            ...,
+        })
     """
     global _server_process, _current_model
     
     with _server_lock:
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("Local Whisper startup cancelled.")
         target_model = _get_model_for_language(language)
         
         # Server is already running with the correct model — reuse it
@@ -205,15 +315,20 @@ def ensure_whisper_server(language: str = "en") -> str:
         
         # Try to install if not already present
         try:
-            import faster_whisper  # noqa: F401
+            import faster_whisper_server  # noqa: F401
         except ImportError:
-            _install_faster_whisper()
+            _install_whisper_server(stop_event=stop_event)
+
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("Local Whisper startup cancelled.")
         
         # Start the server with the correct model
-        if not _start_server(target_model):
+        if not _start_server(target_model, stop_event=stop_event):
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError("Local Whisper startup cancelled.")
             raise RuntimeError(
                 f"Local Whisper server failed to start with model '{target_model}'. "
-                "Check logs and ensure port 8080 is available."
+                f"Check logs and ensure port {WHISPER_PORT} is available."
             )
         
         return WHISPER_TRANSCRIBE_URL
@@ -235,6 +350,10 @@ def stop_whisper_server():
         except subprocess.TimeoutExpired:
             logger.warning("⚠️ Whisper server did not stop gracefully; forcing kill...")
             _server_process.kill()
+            try:
+                _server_process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                logger.error("❌ Whisper server process did not exit after kill.")
         except Exception as e:
             logger.warning(f"⚠️ Error stopping Whisper server: {e}")
         finally:
