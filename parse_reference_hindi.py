@@ -83,7 +83,8 @@ NOISE_ENG = (r"\b(let s|let us|read|the|a|an|chapter|chap|ch"
              r"|vs|forward|attention|to|now|our"
              r"|turn|open|look|see|go|pay|pages|bible|book|books"
              r"|words|word|says|said|saying|it|in|and|at|from"
-             r"|today|we|will|are|is|was|back|going|return|again|of)\b")
+             r"|today|we|will|are|is|was|back|going|return|again|of"
+             r"|last|years?|ago|when|my)\b")
 
 # Verse number only when preceded by ":" or "verse"/"verses"/"versus"
 REF_RE_ENG = re.compile(
