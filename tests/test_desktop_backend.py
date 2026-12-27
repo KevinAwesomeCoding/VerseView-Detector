@@ -139,7 +139,7 @@ class BackendTests(unittest.TestCase):
 
     def test_schedule_incompatible_primary_provider_stays_stopped(self):
         values, _ = self.store.load()
-        values.update(smart_schedule=True, language='English', stt_engine='deepgram')
+        values.update(smart_schedule=True, language='English', stt_engine='assemblyai_pro')
         self.path.write_text(json.dumps(values))
         publisher = ObserverPublisher(True, self.temporary.name)
         runtime = SimpleNamespace(verification=True, state=Mock(return_value='stopped'), start=Mock(),

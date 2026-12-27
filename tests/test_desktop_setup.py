@@ -52,7 +52,7 @@ class SetupTests(unittest.TestCase):
         self.assertIn('microphone',preview(values,devices=[{'id':0}])['problem'])
         values['mic_index']=0;values['deepgram_api_key']=''
         self.assertIn('credentials',preview(values,devices=[{'id':0}])['problem'])
-        values.update(smart_schedule=True)
+        values.update(smart_schedule=True,stt_engine='assemblyai_pro')
         self.assertIn('unsupported',preview(values,dt.datetime(2026,10,17),[{'id':0}])['problem'])
 
     def test_transliteration_provenance_survives_journal_capture_and_export(self):

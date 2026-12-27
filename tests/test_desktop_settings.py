@@ -150,7 +150,7 @@ class SettingsTests(unittest.TestCase):
     def test_rejects_arbitrary_or_invalid_fields_and_provider_language_pairs(self):
         for changes in ({'deepgram_api_key': 'oops'}, {'manual_confirm': 'false'}, {'confidence': True},
                         {'confidence': .49}, {'confidence': float('nan')}, {'confidence': 1.01}, {'mic_index': True},
-                        {'mic_index': 99}, {'language': 'Malayalam', 'stt_engine': 'deepgram'},
+                        {'mic_index': 99}, {'language': 'Malayalam', 'stt_engine': 'assemblyai_pro'},
                         {'dual_stt_enabled': True, 'secondary_language': 'ml', 'secondary_stt_engine': 'assemblyai_pro'},
                         {'remote_url': 'file:///tmp/test'}, {'remote_url': 'http://host/?key=secret'},
                         {'bible_translation': 'unknown'}, {'language': []}):
