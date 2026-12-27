@@ -1140,7 +1140,7 @@ REF_RE_ML = re.compile(
 NOISE_ENG_RE = (r"\b(let s|let us|read|the|a|an|chapter|chap|ch"
                 r"|vs|forward|attention|to|now|our"
                 r"|turn|open|look|see|go|pay|pages|bible|book|books"
-                r"|words|word|says|said|saying|it|in|and|at|from"
+                r"|gospel|words|word|says|said|saying|it|in|and|at|from"
                 r"|today|we|will|are|is|was|back|going|return|again|of)\b")
 
 def parse_references(text: str):
@@ -1161,7 +1161,11 @@ def parse_references(text: str):
 
     # 1. English Parser Pipeline
     # Keep colon notation intact for the explicit-verse regex below.
-    t_eng = re.sub(r"[^a-z0-9:–। \-]", " ", t)
+    t_eng = re.sub(
+        r'\b(?:verses?|versus|vv?\.?)\s+(?<!\d)(\d{1,3})(?!\d)',
+        r':\1', t, flags=re.IGNORECASE,
+    )
+    t_eng = re.sub(r"[^a-z0-9:–। \-]", " ", t_eng)
     t_eng = re.sub(NOISE_ENG_RE, " ", t_eng)
     t_eng = " ".join(t_eng.split())
 
@@ -1178,6 +1182,12 @@ def parse_references(text: str):
         if not _has_valid_chapter(eng, m.group("chap")):
             continue
         verses = m.group("verses")
+        if not verses:
+            # This Malayalam delivery convention treats two adjacent numbers
+            # after an exact book anchor as chapter and verse ("John 1 3").
+            following = re.match(r'\s+(\d{1,3})(?!\d)', t_eng[m.end():])
+            if following:
+                verses = following.group(1)
         if verses and not _valid_verse_number_ml(verses):
             continue
         results.append(f"{eng} {m.group('chap')}{(':' + verses) if verses else ''}")
@@ -1186,7 +1196,10 @@ def parse_references(text: str):
         return results
 
     # 2. Malayalam Parser Pipeline (Regex)
-    t_ml = t
+    t_ml = re.sub(
+        r'(?<!\d)(\d{1,3})(?!\d)\s+(?:വാക്യ\S*|വചന\S*|വാ\.)',
+        r':\1', t,
+    )
     for filler in NOISE_ML:
         t_ml = t_ml.replace(filler, " ")
     t_ml = re.sub(NOISE_ENG_RE, " ", t_ml)
@@ -1262,11 +1275,20 @@ def parse_references(text: str):
                     and raw_numbers[0].group(0) == m2.group(1)
                     and raw_numbers[1].group(0) == m2.group(2)):
                 marker_between_numbers = any(
-                    raw_numbers[0].end() <= marker.start()
-                    and marker.end() <= raw_numbers[1].start()
+                    raw_numbers[0].end() <= marker.start() < raw_numbers[1].end()
+                    or (len(raw_numbers) == 2 and marker.start() >= raw_numbers[1].end())
                     for marker in _ML_VERSE_MARKER_RE.finditer(after_raw)
                 )
-        if (m2 and marker_between_numbers and not verse_marker_before_number
+        # A transcript can omit the spoken cue while still clearly giving two
+        # adjacent numbers after a matched Malayalam book ("John one three").
+        # Keep this narrow: after normal noise removal, exactly two numbers
+        # must remain, and the raw transcript must not place a verse cue before
+        # the chapter number.
+        compact_pair = bool(
+            len(re.findall(r'(?<!\d)\d{1,3}(?!\d)', after)) == 2
+            and re.fullmatch(r'\D*\d{1,3}\s+\d{1,3}\D*', after)
+        )
+        if (m2 and (marker_between_numbers or compact_pair) and not verse_marker_before_number
                 and _has_valid_chapter(eng_book, m2.group(1))
                 and _valid_verse_number_ml(m2.group(2))):
             results.append(f"{eng_book} {m2.group(1)}:{m2.group(2)}")
