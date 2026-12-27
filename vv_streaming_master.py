@@ -2047,7 +2047,7 @@ def warm_all_local_llm_roles(clients=None, cancelled=None, on_result=None) -> li
         except Exception as e:
             elapsed = time.time() - t0
             kind = getattr(e, "kind", "error")
-            detail = _redact_local_llm_secrets(e, client.headers)
+            detail = _redact_local_llm_secrets(e, getattr(client, "headers", None) or {})
             logger.warning(f"🔥 Local LLM warmup failed: role={role} model={client.model!r} "
                            f"elapsed={elapsed:.2f}s status={kind} — {detail}")
             results.append((role, False, f"{client.model}: {detail}", elapsed))
