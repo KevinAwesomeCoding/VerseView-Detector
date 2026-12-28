@@ -259,12 +259,25 @@ class VerseTools:
             def work():
                 try:
                     if generation != self.generation or self.runtime.stop_requested.is_set(): return
+                    if hasattr(self.engine, '_delivery_event'):
+                        self.engine._delivery_event(candidate_id, canonical, 'DESKTOP-MANUAL', 'unknown',
+                                                    'operator', 'SUBMITTED',
+                                                    'Operator initiated manual Send')
                     accepted = self.engine.deliver_verse(canonical, controller, bypass_cooldown=False, confidence=1.0,
-                        source='DESKTOP-MANUAL', stream='unknown', candidate_id=candidate_id, expected_epoch=epoch)
+                        source='DESKTOP-MANUAL', stream='unknown', candidate_id=candidate_id,
+                        expected_epoch=epoch, scripture_read_manual_override=True)
+                    outcome_reason = ('Command accepted; visible VerseVIEW output is unverified.' if accepted else
+                                      'Not accepted by the delivery checks.')
+                    if not accepted:
+                        events = self.engine.get_delivery_events() if hasattr(self.engine, 'get_delivery_events') else []
+                        if isinstance(events, list):
+                            matching = [event for event in events if event.get('candidate_id') == candidate_id]
+                            if matching:
+                                outcome_reason = matching[-1].get('reason') or outcome_reason
                     with self.lock:
                         if self.last_send and self.last_send['candidate_id'] == candidate_id:
                             self.last_send.update(outcome='COMMAND_ACCEPTED' if accepted else 'NOT_ACCEPTED',
-                                reason='Command accepted; visible VerseVIEW output is unverified.' if accepted else 'Not accepted by the delivery checks. Inspect the reference outcome.')
+                                reason=outcome_reason)
                 except Exception:
                     with self.lock:
                         if self.last_send and self.last_send['candidate_id'] == candidate_id:

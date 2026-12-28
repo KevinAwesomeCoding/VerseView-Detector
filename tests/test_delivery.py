@@ -247,7 +247,10 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(self.send())
         self.assertEqual(self.ctrl.driver.execute_script.call_count, 2)
         events = self.events()
-        self.assertEqual([e['outcome'] for e in events], ['DETECTED', 'DELIVERY_REQUESTED', 'COMMAND_ACCEPTED'])
+        self.assertEqual([e['outcome'] for e in events],
+                         ['DETECTED', 'CHECKING', 'DELIVERY_REQUESTED', 'COMMAND_ACCEPTED'])
+        attempt = next(event for event in events if event['stage'] == 'delivery_attempt')
+        self.assertEqual(attempt['confidence_semantics'], 'internal_detection_score_not_probability')
         self.assertEqual(len({e['candidate_id'] for e in events}), 1)
         self.assertFalse(self.events('PRESENTATION_CONFIRMED'))
 
@@ -760,6 +763,113 @@ class DeliveryTests(unittest.TestCase):
         snapshot[0]['reason'] = 'tampered'
         self.assertEqual(engine.get_delivery_events()[0]['reason'], 'Test')
 
+    def test_structured_delivery_decisions_reach_session_log_without_transcript_text(self):
+        previous_text = engine.session_log_stream.getvalue()
+        previous_disabled = engine.logger.disabled
+        try:
+            engine.session_log_stream.seek(0)
+            engine.session_log_stream.truncate(0)
+            engine.logger.disabled = False
+            engine._delivery_event(
+                'log-test-1', 'John 3:16', 'FAST-PATH', 'primary',
+                'candidate', 'DETECTED', 'Reference candidate produced for delivery',
+                matched_evidence='validated_full_reference', normalized_reference='John 3:16',
+            )
+            logged = engine.session_log_stream.getvalue()
+            self.assertIn('VERSE_DELIVERY ', logged)
+            self.assertIn('"candidate_id": "log-test-1"', logged)
+            self.assertIn('"normalized_reference": "John 3:16"', logged)
+            parser_candidate_id = engine._delivery_candidate('john 03:016', 'PARSER', 'primary')
+            parser_candidate = next(row for row in engine.get_delivery_events()
+                                    if row['candidate_id'] == parser_candidate_id)
+            self.assertEqual(parser_candidate['normalized_reference'], 'John 3:16')
+            self.assertEqual(parser_candidate['matched_evidence'], 'parser_returned_candidate')
+            self.assertIn('"normalized_reference": "John 3:16"', engine.session_log_stream.getvalue())
+            transcript_token = engine.ACTIVE_TRANSCRIPT_ID.set('transcript-log-test')
+            try:
+                engine._session_decision('scripture_read_lock', 'ENTERED',
+                                         'Reading-intent phrase detected', source='SCRIPTURE-READ')
+            finally:
+                engine.ACTIVE_TRANSCRIPT_ID.reset(transcript_token)
+            session_log = engine.session_log_stream.getvalue()
+            self.assertIn('SESSION_DECISION ', session_log)
+            self.assertIn('"transcript_id": "transcript-log-test"', session_log)
+            class LiveLog:
+                def __init__(self): self.lines = []
+                def append(self, line): self.lines.append(line)
+            live = LiveLog()
+            handler = engine._DiscordLogHandler(live)
+            record = logging.LogRecord('test', logging.INFO, __file__, 1,
+                                       'SESSION_DECISION structured evidence', (), None)
+            record.vv_decision_event = True
+            with patch.object(engine, 'DISCORD_LOG_WEBHOOK_URL', 'configured'):
+                handler.emit(record)
+            self.assertEqual(live.lines, [])
+            transcript_record = logging.LogRecord(
+                'test', logging.INFO, __file__, 1,
+                '📝 recognized private speech', (), None,
+            )
+            transcript_record.vv_transcript = True
+            with patch.object(engine, 'DISCORD_LOG_WEBHOOK_URL', 'configured'):
+                handler.emit(transcript_record)
+            self.assertEqual(live.lines, [])
+            freeform_record = logging.LogRecord(
+                'test', logging.ERROR, __file__, 1,
+                'provider output api_key=private-value', (), None,
+            )
+            with patch.object(engine, 'DISCORD_LOG_WEBHOOK_URL', 'configured'):
+                handler.emit(freeform_record)
+            self.assertEqual(live.lines, [])
+            self.assertNotIn('raw transcript', logged)
+        finally:
+            engine.session_log_stream.seek(0)
+            engine.session_log_stream.truncate(0)
+            engine.session_log_stream.write(previous_text)
+            engine.session_log_stream.seek(0, 2)
+            engine.logger.disabled = previous_disabled
+
+    def test_discord_session_file_contains_structured_decisions_only(self):
+        previous_text = engine.session_log_stream.getvalue()
+        previous_disabled = engine.logger.disabled
+        try:
+            engine.session_log_stream.seek(0)
+            engine.session_log_stream.truncate(0)
+            engine.logger.disabled = False
+            engine.logger.info('📝 private transcript that must not be uploaded',
+                               extra={'vv_transcript': True})
+            engine._delivery_event(
+                'upload-test-1', 'John 3:16', 'FAST-PATH', 'primary',
+                'candidate', 'DETECTED', 'Validated reference',
+                matched_evidence='validated_full_reference',
+                normalized_reference='John 3:16',
+            )
+            engine._session_decision(
+                'scripture_read_lock', 'ENTERED', 'Reading-intent phrase detected',
+                source='SCRIPTURE-READ', ref='John 3',
+            )
+            engine.logger.info('settings api_key=private-value')
+
+            live_log = object.__new__(engine._DiscordLiveLog)
+            live_log._close_message = ''
+            with patch.object(engine, 'DISCORD_LOG_WEBHOOK_URL', 'configured'), \
+                    patch.object(engine.requests, 'post') as post:
+                live_log._upload_log_file()
+
+            self.assertEqual(post.call_count, 1)
+            uploaded = post.call_args.kwargs['files']['file'][1].decode('utf-8')
+            self.assertIn('VERSE_DELIVERY ', uploaded)
+            self.assertIn('SESSION_DECISION ', uploaded)
+            self.assertIn('John 3:16', uploaded)
+            self.assertNotIn('private transcript', uploaded)
+            self.assertNotIn('api_key', uploaded)
+            self.assertNotIn('private-value', uploaded)
+        finally:
+            engine.session_log_stream.seek(0)
+            engine.session_log_stream.truncate(0)
+            engine.session_log_stream.write(previous_text)
+            engine.session_log_stream.seek(0, 2)
+            engine.logger.disabled = previous_disabled
+
     def test_normalized_references_share_dedup_state(self):
         self.assertTrue(self.send(' john 03:016 '))
         self.assertFalse(self.send('John 3:16'))
@@ -775,6 +885,111 @@ class DeliveryTests(unittest.TestCase):
         engine.WORSHIP_MODE = False
         self.assertTrue(self.send())
         self.assertEqual(engine._sr_expected_verse, 17)
+
+    def test_scripture_read_allows_explicit_same_chapter_backreference(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.SCRIPTURE_READ_MODE = True
+        engine._sr_locked_book, engine._sr_locked_chapter = '1 Kings', '17'
+        engine._sr_expected_verse = 24
+        engine.current_book, engine.current_chapter, engine.current_verse = '1 Kings', '17', '24'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = '1 Kings', '17'
+        engine._last_presented_verse_num = 24
+        engine._last_presented_verse_book_chap = '1 Kings 17'
+
+        engine.detect_verse_hybrid('Verse eight please.', self.ctrl, confidence=1.0, parser=engine.parse_eng)
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], '1 Kings 17:8')
+        self.assertEqual(engine._sr_expected_verse, 9)
+
+        engine._sr_expected_verse = 24
+        engine._delivery_events.clear()
+        self.ctrl.driver.reset_mock()
+        engine.deliver_verse('1 Kings 17:8', self.ctrl, confidence=1.0, source='CONTEXTUAL')
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+        self.assertEqual(self.events('SUPPRESSED')[-1]['guard'], 'SCRIPTURE_READ_MODE')
+        self.ctrl.driver.execute_script.assert_not_called()
+        engine.SCRIPTURE_READ_MODE = False
+
+    def test_explicit_verse_of_chapter_uses_spoken_chapter_during_scripture_read(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.SCRIPTURE_READ_MODE = True
+        engine._sr_locked_book, engine._sr_locked_chapter = '1 Kings', '17'
+        engine._sr_expected_verse = 24
+        engine.current_book, engine.current_chapter, engine.current_verse = '1 Kings', '17', '24'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = '1 Kings', '17'
+
+        engine.detect_verse_hybrid('Verse eight of chapter seventeen.', self.ctrl,
+                                   confidence=1.0, parser=engine.parse_eng)
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], '1 Kings 17:8')
+        engine.SCRIPTURE_READ_MODE = False
+
+    def test_scripture_read_allows_validated_new_passage_only_after_acceptance(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.SCRIPTURE_READ_MODE = True
+        engine._sr_locked_book, engine._sr_locked_chapter = '1 Kings', '17'
+        engine._sr_expected_verse = 24
+
+        engine.WORSHIP_MODE = True
+        engine._detect_explicit_reference('Luke chapter four verse twenty five.', self.ctrl,
+                                          parser=engine.parse_eng)
+        self.assertTrue(engine.SCRIPTURE_READ_MODE)
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+
+        engine.WORSHIP_MODE = False
+        engine._detect_explicit_reference('Luke chapter four verse twenty five.', self.ctrl,
+                                          parser=engine.parse_eng)
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], 'Luke 4:25')
+        self.assertFalse(engine.SCRIPTURE_READ_MODE)
+        engine.WORSHIP_MODE = False
+
+    def test_scripture_read_does_not_exit_on_hypothetical_preaching(self):
+        engine.SCRIPTURE_READ_MODE = True
+        engine._sr_locked_book, engine._sr_locked_chapter = '1 Kings', '17'
+        engine._sr_expected_verse = 24
+
+        engine._scripture_read_check_entry_exit(
+            'If God gave you a dream that you are going to preach in French, what should you do?'
+        )
+        self.assertTrue(engine.SCRIPTURE_READ_MODE)
+
+        engine._scripture_read_check_entry_exit('We are going to preach now.')
+        self.assertFalse(engine.SCRIPTURE_READ_MODE)
+
+    def test_intentional_manual_send_overrides_only_scripture_read_gate(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.SCRIPTURE_READ_MODE = True
+        engine._sr_locked_book, engine._sr_locked_chapter = 'John', '3'
+        engine._sr_expected_verse = 24
+
+        engine.WORSHIP_MODE = True
+        self.assertFalse(engine.deliver_verse(
+            'John 3:8', self.ctrl, source='DESKTOP-MANUAL',
+            scripture_read_manual_override=True,
+        ))
+        self.assertTrue(engine.SCRIPTURE_READ_MODE)
+
+        engine.WORSHIP_MODE = False
+        with patch.object(engine, '_in_system_quarantine', return_value=True):
+            self.assertFalse(engine.deliver_verse(
+                'John 3:8', self.ctrl, source='DESKTOP-MANUAL',
+                scripture_read_manual_override=True,
+            ))
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+
+        self.assertTrue(engine.deliver_verse(
+            'John 3:8', self.ctrl, source='DESKTOP-MANUAL',
+            scripture_read_manual_override=True,
+        ))
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], 'John 3:8')
+        self.assertTrue(engine.SCRIPTURE_READ_MODE)
+        self.assertEqual(engine._sr_expected_verse, 9)
 
     def test_scripture_and_quarantine_guards_are_reported(self):
         engine.SCRIPTURE_READ_MODE = True
@@ -1046,6 +1261,625 @@ class DeliveryTests(unittest.TestCase):
             self.assertFalse(engine.detect_verse_hybrid('എന്തുണ്ട് വിശേഷം 1 3', self.ctrl))
         self.assertEqual(self.events('SUPPRESSED')[-1]['reason'], 'No book, chapter or verse anchor')
         self.ctrl.driver.execute_script.assert_not_called()
+
+    def test_ambiguous_malayalam_appo_needs_reference_evidence(self):
+        self.assertEqual(engine.parse_ml('അപ്പൊ ഒന്ന് വായിച്ചേ'), [])
+        self.assertEqual(engine.parse_ml('അപ്പൊ 1:2'), ['Acts 1:2'])
+        self.assertEqual(engine.parse_ml('അപ്പൊസ്തലപ്രവൃത്തികൾ 1'), ['Acts 1'])
+
+    def test_read_intent_binds_verse_number_to_reading_instruction(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Acts', '1', None
+
+        self.assertFalse(engine.detect_verse_hybrid(
+            'And second thing she says, the Lord\'s word from your mouth is true.',
+            self.ctrl, confidence=1.0, parser=engine.parse_eng,
+        ))
+        self.assertFalse(self.events('CANDIDATE'))
+        self.ctrl.driver.execute_script.assert_not_called()
+
+        self.assertTrue(engine.detect_verse_hybrid(
+            'Read from verse two.', self.ctrl, confidence=1.0, parser=engine.parse_eng,
+        ))
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], 'Acts 1:2')
+
+    def test_read_intent_range_queues_only_after_accepted_start(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = 'John', '3', None
+        with patch.object(engine, 'queue_verse_range') as queue:
+            engine.WORSHIP_MODE = True
+            self.assertTrue(engine.detect_verse_hybrid(
+                "Let's read four and five.", self.ctrl, confidence=1.0, parser=engine.parse_eng,
+            ))
+            queue.assert_not_called()
+            self.assertFalse(self.events('COMMAND_ACCEPTED'))
+
+            engine.WORSHIP_MODE = False
+            self.ctrl.driver.reset_mock()
+            self.assertTrue(engine.detect_verse_hybrid(
+                "Let's read four and five.", self.ctrl, confidence=1.0, parser=engine.parse_eng,
+            ))
+            self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], 'John 3:4')
+            queue.assert_called_once_with('John', '3', 4, 5, self.ctrl)
+        engine.WORSHIP_MODE = False
+
+    def test_malayalam_contextual_ordinal_and_polite_onnu_select_verse_number(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.SCRIPTURE_READ_MODE = True
+        engine._sr_locked_book, engine._sr_locked_chapter = '1 Kings', '17'
+        engine._sr_expected_verse = 24
+        engine.current_book, engine.current_chapter, engine.current_verse = '1 Kings', '17', '24'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = '1 Kings', '17'
+        engine._last_presented_verse_num = 24
+        engine._last_presented_verse_book_chap = '1 Kings 17'
+
+        self.assertEqual(engine.parse_verse_jump('പതിനാറാം വാക്യം കൂടെ ഒന്ന് വായിച്ചേ'), 16)
+        self.assertEqual(engine.parse_verse_jump('12-ാം വാക്യത്തില് ഒന്ന് വായിച്ചേ'), 12)
+        self.assertEqual(engine.parse_verse_jump('വേഴ്സ് 12'), 12)
+        engine.detect_verse_hybrid('പതിനാറാം വാക്യം കൂടെ ഒന്ന് വായിച്ചേ', self.ctrl,
+                                   confidence=1.0, parser=engine.parse_ml)
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], '1 Kings 17:16')
+        engine.SCRIPTURE_READ_MODE = False
+
+    def test_multiple_malayalam_verse_cues_remain_ambiguous(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.current_book, engine.current_chapter, engine.current_verse = '1 Kings', '17', '24'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = '1 Kings', '17'
+
+        self.assertFalse(engine.detect_verse_hybrid(
+            '12-ാം വാക്യത്തില് 13-ാം വാക്യത്തില് എന്താ പറയുന്നത്?', self.ctrl,
+            confidence=1.0, parser=engine.parse_ml,
+        ))
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+        self.ctrl.driver.execute_script.assert_not_called()
+
+    def test_contextual_go_to_and_followup_verse_phrasing(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.SCRIPTURE_READ_MODE = True
+        engine._sr_locked_book, engine._sr_locked_chapter = 'John', '3'
+        engine._sr_expected_verse = 12
+        engine.current_book, engine.current_chapter, engine.current_verse = 'John', '3', '11'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = 'John', '3'
+
+        engine.detect_verse_hybrid('Can we go to verse 12?', self.ctrl,
+                                   confidence=1.0, parser=engine.parse_eng)
+        engine.detect_verse_hybrid('Verse 13?', self.ctrl,
+                                   confidence=1.0, parser=engine.parse_eng)
+        self.assertEqual([event['reference'] for event in self.events('COMMAND_ACCEPTED')],
+                         ['John 3:12', 'John 3:13'])
+        engine.SCRIPTURE_READ_MODE = False
+
+    def test_alternative_verse_choices_are_not_resolved_to_first_number(self):
+        engine.current_book, engine.current_chapter = 'John', '3'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = 'John', '3'
+
+        self.assertTrue(engine._detect_explicit_reference(
+            'Verse 12 or verse 13?', self.ctrl, parser=engine.parse_eng,
+        ))
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+        self.assertEqual(self.events('SUPPRESSED')[-1]['reason'],
+                         'Alternative verse choices are ambiguous')
+
+    def test_dual_stream_arbitration_prefers_english_in_both_arrival_orders(self):
+        timers = []
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.seconds, self.callback, self.cancelled = seconds, callback, False
+                timers.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        engine.DUAL_STT_ENABLED = True
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        with patch.object(engine.threading, 'Timer', Timer):
+            index = 0
+            for non_english in ('ml', 'hi'):
+                for primary_language, secondary_language in (
+                    (non_english, 'en'), ('en', non_english),
+                ):
+                    engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = primary_language, secondary_language
+                    english_role = 'primary' if primary_language == 'en' else 'secondary'
+                    non_english_role = 'secondary' if english_role == 'primary' else 'primary'
+                    for order in (('primary', 'secondary'), ('secondary', 'primary')):
+                        with self.subTest(primary=primary_language, secondary=secondary_language, order=order):
+                            engine._dual_explicit_pending = None
+                            engine._delivery_events.clear()
+                            engine._last_presented_book_chapter = None
+                            engine._last_presented_time = 0
+                            engine.verses_cited.clear()
+                            self.ctrl.history.clear()
+                            self.ctrl.driver.reset_mock()
+                            candidates = {
+                                non_english_role: {
+                                      'ref': 'Luke 4:25', 'sentence': f'{non_english} explicit reference',
+                                    'controller': self.ctrl, 'candidate_id': f'non-en-{index}',
+                                    'stream': non_english_role,
+                                },
+                                english_role: {
+                                    'ref': 'Luke 4:25', 'sentence': 'Luke chapter four verse twenty five',
+                                    'controller': self.ctrl, 'candidate_id': f'en-{index}',
+                                    'stream': english_role,
+                                },
+                            }
+                            for role in order:
+                                engine._arbitrate_explicit_candidate(candidates[role])
+                            accepted = self.events('COMMAND_ACCEPTED')
+                            self.assertEqual(len(accepted), 1)
+                            self.assertEqual(accepted[0]['reference'], 'Luke 4:25')
+                            self.assertEqual(accepted[0]['stream'], english_role)
+                            self.assertTrue(any(event['candidate_id'] == f'non-en-{index}'
+                                                and event['stage'] == 'stream_arbitration'
+                                                and event['outcome'] == 'SUPPRESSED'
+                                                and event.get('correlation_basis') == 'exact_normalized_reference'
+                                                for event in self.events()))
+                            index += 1
+
+    def test_dual_stream_falls_back_to_non_english_when_english_has_no_candidate(self):
+        callbacks = []
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.seconds, self.callback, self.cancelled = seconds, callback, False
+                callbacks.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'ml', 'en'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        with patch.object(engine.threading, 'Timer', Timer):
+            engine._arbitrate_explicit_candidate({
+                'ref': 'Luke 4:25', 'sentence': 'ലൂക്ക് നാലാം അധ്യായം 25 ആം വാക്യം',
+                'controller': self.ctrl, 'candidate_id': 'ml-fallback', 'stream': 'primary',
+            })
+            self.assertFalse(self.events('COMMAND_ACCEPTED'))
+            arbitration_timers = [timer for timer in callbacks if timer.seconds == 2.0]
+            self.assertEqual(len(arbitration_timers), 1)
+            arbitration_timers[0].callback()
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], 'Luke 4:25')
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['stream'], 'primary')
+
+    def test_late_english_duplicate_after_fallback_cannot_send_twice(self):
+        callbacks = []
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.seconds, self.callback, self.cancelled = seconds, callback, False
+                callbacks.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'ml', 'en'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        with patch.object(engine.threading, 'Timer', Timer):
+            engine._arbitrate_explicit_candidate({
+                'ref': 'Luke 4:25', 'sentence': 'Malayalam explicit reference',
+                'controller': self.ctrl, 'candidate_id': 'late-ml', 'stream': 'primary',
+            })
+            self.assertEqual(callbacks[0].seconds, 2.0)
+            arbitration_timers = [timer for timer in callbacks if timer.seconds == 2.0]
+            arbitration_timers[0].callback()
+            self.assertEqual(len(self.events('COMMAND_ACCEPTED')), 1)
+
+            # With no shared utterance ID, this late English result is a new
+            # arbitration candidate. The existing duplicate guard must still
+            # prevent a second browser command for the same verse.
+            engine._arbitrate_explicit_candidate({
+                'ref': 'Luke 4:25', 'sentence': 'Luke chapter four verse twenty five',
+                'controller': self.ctrl, 'candidate_id': 'late-en', 'stream': 'secondary',
+            })
+            arbitration_timers = [timer for timer in callbacks if timer.seconds == 2.0]
+            self.assertEqual(len(arbitration_timers), 2)
+            arbitration_timers[1].callback()
+
+        accepted = self.events('COMMAND_ACCEPTED')
+        self.assertEqual(len(accepted), 1)
+        self.assertTrue(any(row['candidate_id'] == 'late-en'
+                            and row['outcome'] == 'SUPPRESSED'
+                            for row in self.events()))
+
+    def test_late_different_english_reference_after_fallback_is_new_candidate(self):
+        callbacks = []
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.seconds, self.callback, self.cancelled = seconds, callback, False
+                callbacks.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'ml', 'en'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        with patch.object(engine.threading, 'Timer', Timer):
+            engine._arbitrate_explicit_candidate({
+                'ref': 'Luke 4:25', 'sentence': 'Malayalam explicit reference',
+                'controller': self.ctrl, 'candidate_id': 'fallback-ml-different', 'stream': 'primary',
+            })
+            first_timer = next(timer for timer in callbacks if timer.seconds == 2.0)
+            first_timer.callback()
+            self.assertEqual([row['reference'] for row in self.events('COMMAND_ACCEPTED')], ['Luke 4:25'])
+
+            engine._arbitrate_explicit_candidate({
+                'ref': 'Luke 4:26', 'sentence': 'Luke chapter four verse twenty six',
+                'controller': self.ctrl, 'candidate_id': 'late-en-different', 'stream': 'secondary',
+            })
+            arbitration_timers = [timer for timer in callbacks if timer.seconds == 2.0]
+            self.assertEqual(len(arbitration_timers), 2)
+            arbitration_timers[1].callback()
+
+        accepted = self.events('COMMAND_ACCEPTED')
+        self.assertEqual([row['reference'] for row in accepted], ['Luke 4:25', 'Luke 4:26'])
+        self.assertTrue(any(row['candidate_id'] == 'fallback-ml-different'
+                            and row['outcome'] == 'FALLBACK'
+                            for row in self.events()))
+        self.assertTrue(any(row['candidate_id'] == 'late-en-different'
+                            and row['outcome'] == 'QUEUED'
+                            for row in self.events()))
+        self.assertTrue(any(row['candidate_id'] == 'late-en-different'
+                            and row['outcome'] == 'FALLBACK'
+                            for row in self.events()))
+
+    def test_delayed_timer_cannot_extend_two_second_pairing_deadline(self):
+        callbacks = []
+        clock = [10.0]
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.seconds, self.callback, self.cancelled = seconds, callback, False
+                callbacks.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'ml', 'en'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        with patch.object(engine.threading, 'Timer', Timer), \
+                patch.object(engine.time, 'monotonic', side_effect=lambda: clock[0]):
+            engine._arbitrate_explicit_candidate({
+                'ref': 'Luke 4:25', 'sentence': 'Malayalam explicit reference',
+                'controller': self.ctrl, 'candidate_id': 'deadline-ml', 'stream': 'primary',
+            })
+            clock[0] = 12.1
+            engine._arbitrate_explicit_candidate({
+                'ref': 'Luke 4:26', 'sentence': 'Luke chapter four verse twenty six',
+                'controller': self.ctrl, 'candidate_id': 'deadline-en', 'stream': 'secondary',
+            })
+
+        accepted = self.events('COMMAND_ACCEPTED')
+        self.assertEqual([row['reference'] for row in accepted], ['Luke 4:25'])
+        self.assertTrue(any(row['candidate_id'] == 'deadline-ml'
+                            and row['outcome'] == 'FALLBACK'
+                            and 'No exact normalized' in row['reason']
+                            for row in self.events()))
+        self.assertTrue(any(row['candidate_id'] == 'deadline-en'
+                            and row['outcome'] == 'QUEUED'
+                            for row in self.events()))
+
+    def test_dual_stream_contextual_verse_cues_prefer_english_in_both_orders(self):
+        timers = []
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.callback, self.cancelled = callback, False
+                timers.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'ml', 'en'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = 'John', '3', '11'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = 'John', '3'
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        with patch.object(engine.threading, 'Timer', Timer):
+            for index, order in enumerate((('primary', 'secondary'), ('secondary', 'primary'))):
+                with self.subTest(order=order):
+                    engine._dual_explicit_pending = None
+                    engine._delivery_events.clear()
+                    engine._last_presented_book_chapter = None
+                    engine._last_presented_time = 0
+                    engine.verses_cited.clear()
+                    self.ctrl.history.clear()
+                    self.ctrl.driver.reset_mock()
+                    lines = {
+                        'primary': ('12-ാം വാക്യം ഒന്ന് വായിച്ചേ', engine.parse_ml),
+                        'secondary': ('Can we go to verse 12?', engine.parse_eng),
+                    }
+                    for role in order:
+                        token = engine.STT_STREAM_ROLE.set(role)
+                        try:
+                            self.assertTrue(engine.detect_verse_hybrid(
+                                lines[role][0], self.ctrl, confidence=1.0,
+                                parser=lines[role][1]))
+                        finally:
+                            engine.STT_STREAM_ROLE.reset(token)
+                    accepted = self.events('COMMAND_ACCEPTED')
+                    self.assertEqual(len(accepted), 1)
+                    self.assertEqual(accepted[0]['reference'], 'John 3:12')
+                    self.assertEqual(accepted[0]['stream'], 'secondary')
+
+    def test_weak_english_fragment_does_not_override_non_english_candidate(self):
+        callbacks = []
+        class Timer:
+            def __init__(self, seconds, callback): self.callback, self.cancelled = callback, False; callbacks.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'ml', 'en'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = 'John', '3', '11'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = 'John', '3'
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        with patch.object(engine.threading, 'Timer', Timer):
+            token = engine.STT_STREAM_ROLE.set('primary')
+            try:
+                engine.detect_verse_hybrid('12-ാം വാക്യം ഒന്ന് വായിച്ചേ', self.ctrl,
+                                           confidence=1.0, parser=engine.parse_ml)
+            finally:
+                engine.STT_STREAM_ROLE.reset(token)
+            token = engine.STT_STREAM_ROLE.set('secondary')
+            try:
+                self.assertFalse(engine.detect_verse_hybrid('Verse', self.ctrl,
+                                                            confidence=0.2, parser=engine.parse_eng))
+            finally:
+                engine.STT_STREAM_ROLE.reset(token)
+            self.assertFalse(self.events('COMMAND_ACCEPTED'))
+            callbacks[0].callback()
+        accepted = self.events('COMMAND_ACCEPTED')
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0]['reference'], 'John 3:12')
+        self.assertEqual(accepted[0]['stream'], 'primary')
+
+    def test_dual_stream_keeps_rapid_same_stream_candidates_for_fifo_pairing(self):
+        timers = []
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.callback, self.cancelled = callback, False
+                timers.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'ml', 'en'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter = 'John', '3'
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        with patch.object(engine.threading, 'Timer', Timer):
+            for index, order in enumerate((
+                ('ml12', 'ml13', 'en12', 'en13'),
+                ('en12', 'en13', 'ml12', 'ml13'),
+            )):
+                with self.subTest(order=order):
+                    engine._dual_explicit_pending = None
+                    engine._delivery_events.clear()
+                    engine._last_presented_book_chapter = None
+                    engine._last_presented_time = 0
+                    engine.verses_cited.clear()
+                    self.ctrl.history.clear()
+                    self.ctrl.driver.reset_mock()
+                    candidates = {
+                        'ml12': {'ref': 'John 3:12', 'sentence': 'Malayalam verse twelve',
+                                 'controller': self.ctrl, 'candidate_id': f'ml12-{index}', 'stream': 'primary',
+                                 'source': 'CONTEXTUAL-ML-JUMP', 'confidence': 1.0, 'bypass_cooldown': False},
+                        'ml13': {'ref': 'John 3:13', 'sentence': 'Malayalam verse thirteen',
+                                 'controller': self.ctrl, 'candidate_id': f'ml13-{index}', 'stream': 'primary',
+                                 'source': 'CONTEXTUAL-ML-JUMP', 'confidence': 1.0, 'bypass_cooldown': False},
+                        'en12': {'ref': 'John 3:12', 'sentence': 'Can we go to verse 12?',
+                                 'controller': self.ctrl, 'candidate_id': f'en12-{index}', 'stream': 'secondary',
+                                 'source': 'CONTEXTUAL', 'confidence': 1.0, 'bypass_cooldown': False},
+                        'en13': {'ref': 'John 3:13', 'sentence': 'Verse 13?',
+                                 'controller': self.ctrl, 'candidate_id': f'en13-{index}', 'stream': 'secondary',
+                                 'source': 'CONTEXTUAL', 'confidence': 1.0, 'bypass_cooldown': False},
+                    }
+                    for key in order:
+                        engine._arbitrate_explicit_candidate(candidates[key])
+                    accepted = self.events('COMMAND_ACCEPTED')
+                    self.assertEqual([row['reference'] for row in accepted], ['John 3:12', 'John 3:13'])
+                    self.assertEqual([row['stream'] for row in accepted], ['secondary', 'secondary'])
+
+    def test_exact_match_behind_older_pending_candidate_preserves_arrival_order(self):
+        timers = []
+        clock = [10.0]
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.seconds, self.callback, self.cancelled = seconds, callback, False
+                timers.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'ml', 'en'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        with patch.object(engine.threading, 'Timer', Timer), \
+                patch.object(engine.time, 'monotonic', side_effect=lambda: clock[0]):
+            engine._arbitrate_explicit_candidate({
+                'ref': 'John 3:11', 'sentence': 'Malayalam verse eleven',
+                'controller': self.ctrl, 'candidate_id': 'older-ml', 'stream': 'primary',
+            })
+            clock[0] = 10.1
+            engine._arbitrate_explicit_candidate({
+                'ref': 'John 03:012', 'sentence': 'Malayalam verse twelve',
+                'controller': self.ctrl, 'candidate_id': 'match-ml', 'stream': 'primary',
+            })
+            clock[0] = 10.2
+            engine._arbitrate_explicit_candidate({
+                'ref': 'John 3:12', 'sentence': 'John chapter three verse twelve',
+                'controller': self.ctrl, 'candidate_id': 'match-en', 'stream': 'secondary',
+            })
+            self.assertFalse(self.events('COMMAND_ACCEPTED'))
+            clock[0] = 12.2
+            next(timer for timer in timers if timer.seconds == 2.0).callback()
+
+        accepted = self.events('COMMAND_ACCEPTED')
+        self.assertEqual([row['reference'] for row in accepted], ['John 3:11', 'John 3:12'])
+        self.assertEqual([row['stream'] for row in accepted], ['primary', 'secondary'])
+        self.assertTrue(any(row['candidate_id'] == 'match-en'
+                            and row.get('correlation_basis') == 'exact_normalized_reference'
+                            for row in self.events()))
+
+    def test_different_sequential_and_unrelated_references_remain_independent(self):
+        timers = []
+        clock = [20.0]
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.seconds, self.callback, self.cancelled = seconds, callback, False
+                timers.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'ml', 'en'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        candidates = (
+            ('John 3:12', 'primary', 'ml-12'),
+            ('John 3:13', 'secondary', 'en-13'),
+            ('Luke 4:24', 'primary', 'ml-luke'),
+            ('Acts 1:2', 'secondary', 'en-acts'),
+        )
+        with patch.object(engine.threading, 'Timer', Timer), \
+                patch.object(engine.time, 'monotonic', side_effect=lambda: clock[0]):
+            for index, (ref, stream, candidate_id) in enumerate(candidates):
+                clock[0] = 20.0 + index * 0.1
+                engine._arbitrate_explicit_candidate({
+                    'ref': ref, 'sentence': f'explicit {ref}',
+                    'controller': self.ctrl, 'candidate_id': candidate_id, 'stream': stream,
+                })
+            clock[0] = 22.4
+            next(timer for timer in timers if timer.seconds == 2.0).callback()
+
+        accepted = self.events('COMMAND_ACCEPTED')
+        self.assertEqual([row['reference'] for row in accepted],
+                         ['John 3:12', 'John 3:13', 'Luke 4:24', 'Acts 1:2'])
+        self.assertEqual([row['stream'] for row in accepted],
+                         ['primary', 'secondary', 'primary', 'secondary'])
+        self.assertFalse(self.events('SUPPRESSED'))
+    def test_dual_stream_pending_candidate_is_cancelled_at_session_boundary(self):
+        timers = []
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.callback, self.cancelled = callback, False
+                timers.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'ml', 'en'
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        with patch.object(engine.threading, 'Timer', Timer):
+            engine._dual_explicit_pending = None
+            engine._delivery_events.clear()
+            engine._arbitrate_explicit_candidate({
+                'ref': 'John 3:12', 'sentence': '12-ാം വാക്യം', 'controller': self.ctrl,
+                'candidate_id': 'session-boundary-1', 'stream': 'primary',
+                'source': 'CONTEXTUAL-ML-JUMP', 'confidence': 1.0,
+                'bypass_cooldown': False,
+            })
+            engine._clear_dual_explicit_pending('test session boundary')
+            timers[0].callback()
+        self.assertTrue(timers[0].cancelled)
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+        self.assertEqual(self.events('CANCELLED')[-1]['reason'], 'test session boundary')
+
+    def test_observed_malayalam_luke_range_parses_only_its_supported_start(self):
+        phrase = ('ലൂക്ക് ചാപ്റ്റർ ഫോർ വേഴ്സ് 25 ടു 26. '
+                  'ലൂക്കോസിന്റെ സൂക്ഷമ നാലാം അദ്ധ്യായം 25 മുതൽ 26 ആം വാക്യം ഒന്ന് വായിച്ചേ.')
+        self.assertEqual(engine.parse_ml(phrase), ['Luke 4:25'])
+        self.assertNotIn('Luke 25:26', engine.parse_ml(phrase))
+
+    def test_explicit_fast_path_queues_range_only_after_acceptance(self):
+        phrase = 'Luke chapter four verses 25 to 26.'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+
+        with patch.object(engine, 'queue_verse_range') as queue:
+            engine.WORSHIP_MODE = True
+            engine._detect_explicit_reference(phrase, self.ctrl, parser=engine.parse_eng)
+            queue.assert_not_called()
+
+            engine.WORSHIP_MODE = False
+            engine._detect_explicit_reference(phrase, self.ctrl, parser=engine.parse_eng)
+            queue.assert_called_once_with('Luke', '4', 25, 26, self.ctrl)
+        engine.WORSHIP_MODE = False
+
+    def test_accepted_cross_reference_range_survives_sermon_book_queue_guard(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = '1 Kings', '17', '24'
+        engine._xref_anchor_book, engine._xref_anchor_chapter = 'Luke', '4'
+        engine._xref_anchor_verse, engine._xref_anchor_time = '25', 1000.0
+        with engine.verse_queue_lock:
+            engine.verse_queue.append(('Luke 4:26', 'Isolated verse text', 1000.0,
+                                       'xref-range', 'primary'))
+        with patch.object(engine, '_excerpt_since_last_advance', return_value=''):
+            self.assertFalse(engine.check_verse_queue('unrelated sermon speech', self.ctrl))
+        self.assertEqual(engine.verse_queue[0][0], 'Luke 4:26')
+
+    def test_verse_range_first_pattern_recognizes_spoken_range(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'John', '3', None
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = 'John', '3'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+
+        engine.detect_verse_hybrid('Verse seven to nine.', self.ctrl,
+                                   confidence=1.0, parser=engine.parse_eng)
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], 'John 3:7')
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['source'], 'VERSE-RANGE-FIRST')
 
     def test_gui_diagnostics_refresh_is_bounded_and_read_only(self):
         # Execute the actual GUI methods with fake widgets; no Tk window or

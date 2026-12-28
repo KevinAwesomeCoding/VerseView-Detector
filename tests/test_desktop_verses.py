@@ -101,11 +101,25 @@ class VerseToolsTests(unittest.TestCase):
     def test_explicit_send_requires_current_selection_running_state_and_preserves_guards(self):
         selected=self.preview()
         with self.assertRaises(VerseError):self.tools.send(selected['id'])
+
+    def test_manual_send_explains_remaining_delivery_guard_rejection(self):
+        selected=self.preview();self.state='running'
+        self.engine.deliver_verse.side_effect=[False,True]
+        self.engine.get_delivery_events=Mock(side_effect=lambda:[{
+            'candidate_id':self.tools.last_send['candidate_id'],
+            'outcome':'GUARDED',
+            'reason':'Reference blocked by delivery hold.',
+        }])
+        self.tools.send(selected['id']);self.tools.send_worker.join(2)
+        self.assertEqual(self.tools.last_send['outcome'],'NOT_ACCEPTED')
+        self.assertEqual(self.tools.last_send['reason'],'Reference blocked by delivery hold.')
         self.state='running';self.tools.send(selected['id']);self.tools.send_worker.join(2)
-        self.engine.deliver_verse.assert_called_once()
+        self.engine.deliver_verse.assert_has_calls([unittest.mock.call('John 3:16',self.engine._controller,bypass_cooldown=False,confidence=1.0,
+            source='DESKTOP-MANUAL',stream='unknown',candidate_id=unittest.mock.ANY,expected_epoch=0,scripture_read_manual_override=True)]*2)
         args,kw=self.engine.deliver_verse.call_args
         self.assertEqual(args[0],'John 3:16');self.assertFalse(kw['bypass_cooldown']);self.assertEqual(kw['expected_epoch'],0)
-        self.assertEqual(kw['source'],'DESKTOP-MANUAL');self.engine.set_context.assert_not_called()
+        self.assertEqual(kw['source'],'DESKTOP-MANUAL');self.assertTrue(kw['scripture_read_manual_override'])
+        self.engine.set_context.assert_not_called()
         self.preview('John 3:17')
         with self.assertRaises(VerseError):self.tools.send(selected['id'])
 

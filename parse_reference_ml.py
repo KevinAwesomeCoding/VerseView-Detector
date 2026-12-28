@@ -378,7 +378,7 @@ BOOKS_ML = {
     "മർക്കോസ്": "Mark", "മർക്കൊസ്": "Mark", "മർക്ക്": "Mark", "മർ": "Mark",
 
     # Luke
-    "ലൂക്കോസ്": "Luke", "ലൂക്കാ": "Luke",
+    "ലൂക്കോസ്": "Luke", "ലൂക്കോസിന്റെ": "Luke", "ലൂക്കാ": "Luke",
     "ലൂക്ക": "Luke", "ലൂക്കൊ": "Luke",
 
     # John
@@ -1152,12 +1152,50 @@ def parse_references(text: str):
     results = []
 
     t = normalize_romanized_ml(text.lower())
+    # Sarvam sometimes writes the English number word "four" phonetically
+    # inside Malayalam-script references (for example, "ചാപ്റ്റർ ഫോർ").
+    t = re.sub(r'(?<![\w\u0d00-\u0d7f])ഫോ(?:ർ|ര്)(?![\w\u0d00-\u0d7f])', '4', t)
     t = _separate_compact_book_chapter(t)
     for word, num in ORDINAL_WORDS_ENG.items():
         t = re.sub(rf"\b{word}\b", num, t)
     t = convert_word_numbers_eng(t)
     t = normalize_digits_ml(t)
     t = _convert_number_words_ml_preserving_books(t)
+
+    # Explicit Malayalam/transliterated chapter + verse ranges may put the
+    # verse cue before the range ("chapter four verses 25 to 26") or after it
+    # ("fourth chapter 25 മുതൽ 26-ാം verse"). Keep the book, chapter and range
+    # in one local span so unrelated earlier numbers cannot form Luke 25:26.
+    for book_match in _get_books_ml_pattern().finditer(t):
+        book_raw = book_match.group(1)
+        eng_book = BOOKS_ML.get(book_raw)
+        if not eng_book:
+            continue
+        after_book = t[book_match.end():]
+        chapter_match = re.search(
+            r'(?:chapter|chap|ചാപ്റ്റർ|അധ്യായം|അദ്ധ്യായം)\s*(\d{1,3})\b'
+            r'|(\d{1,3})\s*(?:-?ാം\s*)?(?:അധ്യായം|അദ്ധ്യായം)',
+            after_book, re.IGNORECASE,
+        )
+        if not chapter_match:
+            continue
+        chapter = chapter_match.group(1) or chapter_match.group(2)
+        after_chapter = after_book[chapter_match.end():]
+        range_match = re.search(
+            r'(?:verses?|versus|vv?|വേഴ്സ്|വാക്യ\S*|വചന\S*)\s*'
+            r'(\d{1,3})\s*(?:to|through|thru|ടു|മുതൽ|[-–])\s*(\d{1,3})'
+            r'|(\d{1,3})\s*(?:to|through|thru|ടു|മുതൽ|[-–])\s*'
+            r'(\d{1,3})\s*(?:-?ാം\s*)?(?:വാക്യ\S*|വചന\S*)',
+            after_chapter, re.IGNORECASE,
+        )
+        if range_match:
+            start = range_match.group(1) or range_match.group(3)
+            end = range_match.group(2) or range_match.group(4)
+            if (_has_valid_chapter(eng_book, chapter)
+                    and _valid_verse_number_ml(start)
+                    and _valid_verse_number_ml(end)
+                    and int(start) < int(end) <= int(start) + 30):
+                return [f"{eng_book} {chapter}:{start}"]
 
     # 1. English Parser Pipeline
     # Keep colon notation intact for the explicit-verse regex below.
@@ -1295,7 +1333,17 @@ def parse_references(text: str):
             continue
 
         m3 = re.search(r'(?<!\d)(\d{1,3})(?!\d)', after)
-        if m3 and not has_verse_marker and _has_valid_chapter(eng_book, m3.group(1)):
+        # "അപ്പൊ" is also a common Malayalam conversational word. A lone
+        # number later in the same sentence (often the polite "ഒന്ന്") is not
+        # enough evidence to turn it into an Acts chapter. Keep the short book
+        # alias usable when the speaker supplies explicit chapter wording or a
+        # full two-number reference above.
+        ambiguous_acts_chapter = (
+            ml_book == "അപ്പൊ"
+            and not re.search(r'\bchapter\b|അദ്ധ്യായ|അധ്യായ', after_raw, re.IGNORECASE)
+        )
+        if (m3 and not has_verse_marker and not ambiguous_acts_chapter
+                and _has_valid_chapter(eng_book, m3.group(1))):
             results.append(f"{eng_book} {m3.group(1)}")
             continue
 
@@ -1315,6 +1363,10 @@ _VERSE_JUMP_RE_ML = re.compile(
     r'(?<!\d)(\d{1,3})(?!\d)\s*വാക്യ'
     r'|വാക്യ\S*\s+(?<!\d)(\d{1,3})(?!\d)',
 )
+_VERSE_JUMP_RE_ML_DIGIT_ORDINAL = re.compile(
+    r'(?<!\d)(\d{1,3})\s*-?ാം\s*വാക്യ\S*'
+    r'|വാക്യ\S*\s+(?<!\d)(\d{1,3})(?!\d)',
+)
 _VERSE_JUMP_RE_TRANS = re.compile(
     r'(?<!\d)(\d{1,3})(?!\d)\s*വേഴ്സ്'
     r'|വേഴ്സ്\s+(?<!\d)(\d{1,3})(?!\d)',
@@ -1330,6 +1382,16 @@ def parse_verse_jump(text: str):
     """
     if not text:
         return None
+
+    # Spoken digit ordinals such as "12-ാം വാക്യത്തിൽ" must be read before
+    # Malayalam number-word normalization: that normalization also sees the
+    # polite "ഒന്ന്" later in a request and can otherwise return 1.
+    raw_ml = normalize_digits_ml(unicodedata.normalize("NFC", text).lower())
+    m_raw_ml = _VERSE_JUMP_RE_ML_DIGIT_ORDINAL.search(raw_ml)
+    if m_raw_ml:
+        val = m_raw_ml.group(1) or m_raw_ml.group(2)
+        if val:
+            return int(val)
 
     t = normalize_romanized_ml(unicodedata.normalize("NFC", text).lower())
     for word, num in ORDINAL_WORDS_ENG.items():
