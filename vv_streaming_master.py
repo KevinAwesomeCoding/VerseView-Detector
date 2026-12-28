@@ -45,10 +45,13 @@ except ImportError:
     WatcherStatus = None
     WatcherConfig = None
 
-from parse_reference_eng import parse_references as parse_eng, normalize_numbers_only as norm_eng, resolve_book as resolve_book_eng, set_spoken_numeral_mode
+from parse_reference_eng import (parse_references as parse_eng,
+                                 normalize_numbers_only as norm_eng, resolve_book as resolve_book_eng,
+                                 set_spoken_numeral_mode)
 from parse_reference_hindi import parse_references as parse_hindi, normalize_numbers_only as norm_hindi
 from parse_reference_ml import (parse_references as parse_ml, normalize_numbers_only as norm_ml,
-                                BOOKS_ML, normalize_chillu)
+                                BOOKS_ML, normalize_chillu, normalize_romanized_ml,
+                                parse_verse_jump)
 from bible_fetcher import fetch_verse as multi_fetch, fetch_chapter as _fetch_chapter_raw
 
 from stt_providers.deepgram_provider import DeepgramProvider
@@ -867,6 +870,23 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 logger.info(f"🔒 SSL CA bundle: {certifi.where()}")
 
+
+def _structured_discord_session_log(log_text: str) -> str:
+    """Keep only structured detector decisions in the Discord session upload.
+
+    The general session stream also contains raw transcripts and operational
+    messages. Those remain available locally, but the uploaded artifact is a
+    decision trace so it does not disclose speech text or settings.
+    """
+    decision_line = re.compile(
+        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} [A-Z]+\s+"
+        r"(?:VERSE_DELIVERY|SESSION_DECISION) \{"
+    )
+    return "\n".join(
+        line for line in str(log_text or "").splitlines()
+        if decision_line.match(line)
+    )
+
 # Safe delivery metadata only: never include transcript text or exception messages.
 _delivery_events = deque(maxlen=300)
 _delivery_events_lock = threading.Lock()
@@ -897,12 +917,43 @@ def get_delivery_events() -> list:
         return [dict(event) for event in _delivery_events]
 
 
-def _delivery_candidate(ref, source, stream, candidate_id=None):
+def _delivery_candidate(ref, source, stream, candidate_id=None, **evidence):
     if candidate_id is None:
         candidate_id = uuid.uuid4().hex[:12]
+        evidence.setdefault("matched_evidence", "parser_returned_candidate")
+        evidence.setdefault("normalized_reference", _normalize_delivery_reference(ref))
         _delivery_event(candidate_id, ref, source, stream, "candidate", "DETECTED",
-                        "Reference candidate produced for delivery")
+                        "Reference candidate produced for delivery", **evidence)
     return candidate_id
+
+
+def _model_decision_event(outcome, reason, *, stream=None, decision_id=None, **evidence):
+    """Write a structured model gate/result without transcript text or settings."""
+    return _delivery_event(
+        decision_id or uuid.uuid4().hex[:12], None, "LLM", stream or _safe_stream_role(),
+        "model", outcome, reason, **evidence,
+    )
+
+
+def _session_decision(kind, outcome, reason, *, candidate_id=None, ref=None,
+                      source=None, stream=None, **evidence):
+    """Write structured session evidence without changing delivery diagnostics."""
+    transcript_id = ACTIVE_TRANSCRIPT_ID.get() if 'ACTIVE_TRANSCRIPT_ID' in globals() else None
+    row = {
+        "decision_id": candidate_id or uuid.uuid4().hex[:12],
+        "timestamp": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+        "kind": kind,
+        "reference": ref,
+        "source": source or "SYSTEM",
+        "stream": stream or _safe_stream_role() or "unknown",
+        "outcome": outcome,
+        "reason": reason,
+        "evidence": evidence,
+    }
+    if isinstance(transcript_id, str) and transcript_id:
+        row["transcript_id"] = transcript_id
+    logger.info("SESSION_DECISION %s", json.dumps(row, ensure_ascii=False),
+                extra={"vv_decision_event": True})
 
 
 def _normalize_delivery_reference(ref):
@@ -1000,8 +1051,11 @@ class _DiscordLiveLog:
             label   = _dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             caption = self._close_message or f"📋 **VerseView Session Log** — {label}"
             
-            # Fetch log content from in-memory stream output
-            log_content = session_log_stream.getvalue().encode("utf-8")
+            # Upload only structured decision records. The general in-memory
+            # stream also contains transcript text and operational messages.
+            log_content = _structured_discord_session_log(
+                session_log_stream.getvalue()
+            ).encode("utf-8")
             if not log_content.strip():
                 return
                 
@@ -1083,18 +1137,10 @@ class _DiscordLogHandler(logging.Handler):
         return total > 0 and (ml_chars / total) > 0.35
 
     def emit(self, record):
-        if getattr(record, "vv_delivery_event", False):
-            return  # local support metadata does not belong in the Discord feed
-        if not DISCORD_LOG_WEBHOOK_URL:
-            return
-        try:
-            import datetime as _dt
-            if record.levelno >= logging.INFO:
-                line = f"{_dt.datetime.now().strftime('%H:%M:%S')} {record.getMessage()}"
-                if not self._is_garbage_line(line):
-                    self._live.append(line)
-        except Exception:
-            pass
+        # Detector details go to the structured session file at stop. Free-form
+        # live log messages can contain transcript fragments or provider output,
+        # so they are not posted to the Discord channel.
+        return
 
 
 def send_sermon_notes_to_discord(notes: str):
@@ -1382,7 +1428,10 @@ _SR_EXIT_PATTERNS = re.compile(
     r'|in\s+conclusion'
     r'|in\s+summary'
     r'|let\s+me\s+explain'
-    r'|(?:this\s+(?:morning|evening|night)\s+)?(?:we\s+are\s+)?(?:going\s+to\s+)?(?:study|preach|teach|discuss)'
+    r'|(?:this\s+(?:morning|evening|night)\s+)?'
+    r'(?:we\s+(?:are\s+going\s+to|are|will|shall)|I\s+(?:am\s+going\s+to|will|shall))\s+'
+    r'(?:study|preach|teach|discuss)'
+    r'|(?:^|[.!?]\s*)(?:study|preach|teach|discuss)\b'
     r')\b',
     re.IGNORECASE,
 )
@@ -1408,6 +1457,9 @@ def _enter_scripture_read_mode(language_hint: str = None) -> None:
         f"📖 SCRIPTURE-READ MODE ENTERED — locked to {_sr_locked_book} {_sr_locked_chapter}"
         f" (next expected v{_sr_expected_verse or '?'}) lang={language_hint or 'auto'}"
     )
+    _session_decision("scripture_read_lock", "ENTERED", "Reading-intent phrase detected",
+                      ref=f"{_sr_locked_book} {_sr_locked_chapter}", source="SCRIPTURE-READ",
+                      expected_verse=_sr_expected_verse, language_hint=language_hint or "auto")
 
 
 def _exit_scripture_read_mode(reason: str = "manual") -> None:
@@ -1416,6 +1468,7 @@ def _exit_scripture_read_mode(reason: str = "manual") -> None:
     global _sr_expected_verse, _sr_entry_time, _sr_last_language_hint
     if not SCRIPTURE_READ_MODE:
         return
+    old_book, old_chapter, old_expected = _sr_locked_book, _sr_locked_chapter, _sr_expected_verse
     SCRIPTURE_READ_MODE    = False
     _sr_locked_book        = None
     _sr_locked_chapter     = None
@@ -1423,6 +1476,9 @@ def _exit_scripture_read_mode(reason: str = "manual") -> None:
     _sr_entry_time         = 0.0
     _sr_last_language_hint = None
     logger.info(f"📖 SCRIPTURE-READ MODE EXITED ({reason})")
+    _session_decision("scripture_read_lock", "EXITED", reason,
+                      ref=f"{old_book} {old_chapter}" if old_book and old_chapter else None,
+                      source="SCRIPTURE-READ", previous_expected_verse=old_expected)
 
 
 def _scripture_read_check_entry_exit(text: str) -> None:
@@ -1485,21 +1541,23 @@ def _scripture_read_filter(text: str) -> str:
     return cleaned
 
 
-def _scripture_read_verse_allowed(ref: str) -> bool:
+def _scripture_read_verse_allowed(ref: str, *, explicit_reference: bool = False) -> bool:
     """
     Returns True if *ref* is admissible while SCRIPTURE-READ is active.
     Admissible means:
       • Same locked book and chapter   AND
       • Verse is the expected next verse, the current verse, or at most 2 ahead
         (to handle minor mis-transcriptions), OR
-      • Verse was explicitly stated in the current transcript excerpt
-        (caller responsibility — just call with any explicitly-parsed ref).
-    Cross-book or cross-chapter refs are blocked.
+      • The caller has already established explicit verse or full-reference
+        evidence in the current transcript excerpt.
     """
     if not SCRIPTURE_READ_MODE:
         return True  # no restriction outside the mode
     if not _sr_locked_book or not _sr_locked_chapter:
         return True  # guard: mode entered without anchor — be permissive
+
+    if explicit_reference:
+        return True
 
     parts = ref.split()
     if ":" not in parts[-1]:
@@ -2599,6 +2657,7 @@ def generate_sermon_summary(snapshot=None, *, notify=True, strict=False):
 
 def reset_desktop_memory():
     """Called only after owned engine work stops and a recoverable save succeeds."""
+    _clear_dual_explicit_pending("Session memory was reset before stream arbitration resolved")
     set_delivery_mode(worship=WORSHIP_MODE, hold=DELIVERY_HOLD)
     clear_sermon_buffer()
     _session_verse_high_water.clear()
@@ -3636,6 +3695,10 @@ def set_context(book: str, chapter: str, verse: str):
         f"— inferred detections quarantined for up to "
         f"{_MANUAL_CONTEXT_BYPASS_WINDOW:.0f}s (metadata only; spoken evidence required)"
     )
+    _session_decision("context", "UPDATED", "Validated operator context selection",
+                      ref=f"{current_book} {current_chapter}:{current_verse}" if current_verse
+                      else f"{current_book} {current_chapter}", source="DESKTOP-CONTEXT",
+                      book=current_book, chapter=current_chapter, verse=current_verse or "")
 
 
 # ── VERSE RANGE QUEUE ─────────────────────────────────────────────────────────
@@ -3717,7 +3780,7 @@ def set_delivery_mode(*, worship, hold=False):
     _cancel_smart_amen_timer()
 
 
-def deliver_verse(ref: str, controller, bypass_cooldown=False, confidence=1.0, source="UNKNOWN", stream=None, candidate_id=None, expected_epoch=None):
+def deliver_verse(ref: str, controller, bypass_cooldown=False, confidence=1.0, source="UNKNOWN", stream=None, candidate_id=None, expected_epoch=None, explicit_reference=False, scripture_read_manual_override=False):
     """Validate and route a candidate through scripture/quarantine and interrupt gates.
 
     Explicit, queue, LLM and watcher sources bypass quarantine as before.
@@ -3737,6 +3800,19 @@ def deliver_verse(ref: str, controller, bypass_cooldown=False, confidence=1.0, s
         stream = _safe_stream_role()
     ref = _normalize_delivery_reference(ref)
     candidate_id = _delivery_candidate(ref, source, stream, candidate_id)
+    _confidence_evidence = (
+        round(float(confidence), 4)
+        if isinstance(confidence, (int, float)) and not isinstance(confidence, bool)
+        else None
+    )
+    _delivery_event(
+        candidate_id, ref, source, stream, "delivery_attempt", "CHECKING",
+        "Candidate entered the guarded delivery path",
+        confidence=_confidence_evidence,
+        confidence_semantics="internal_detection_score_not_probability",
+        explicit_reference=bool(explicit_reference),
+        manual_scripture_read_override=bool(scripture_read_manual_override),
+    )
     if ref is None or _reject_verse_out_of_range(ref):
         _delivery_event(candidate_id, ref, source, stream, "validation", "INVALID",
                         "Malformed or out-of-range reference")
@@ -3769,13 +3845,17 @@ def deliver_verse(ref: str, controller, bypass_cooldown=False, confidence=1.0, s
     # the expected sequential position, are silently dropped so that sermon
     # numbers, timestamps, and paraphrase fragments never reach the display.
     # Explicitly-parsed FAST-PATH refs in the same passage always pass through.
-    if SCRIPTURE_READ_MODE and not _scripture_read_verse_allowed(ref):
+    if (SCRIPTURE_READ_MODE and not scripture_read_manual_override
+            and not _scripture_read_verse_allowed(ref, explicit_reference=explicit_reference)):
         logger.info(f"📖 SR-GATE BLOCKED: {ref} [{source}] — outside locked passage "
                     f"({_sr_locked_book} {_sr_locked_chapter}, expected v{_sr_expected_verse})")
         _gate_pending.pop(ref, None)
         _delivery_event(candidate_id, ref, source, stream, "scripture_read", "SUPPRESSED",
                         "Outside locked passage", guard="SCRIPTURE_READ_MODE")
         return False
+    if SCRIPTURE_READ_MODE and scripture_read_manual_override:
+        _delivery_event(candidate_id, ref, source, stream, "scripture_read", "OVERRIDDEN",
+                        "Operator initiated manual Send", guard="SCRIPTURE_READ_MODE")
 
     bypass_sources = {"FAST-PATH", "TRANSLATION-PATH", "QUEUE", "NEXT VERSE", "LLM", "WATCHER"}
     if source not in bypass_sources and not bypass_cooldown and _in_system_quarantine(ref):
@@ -3788,8 +3868,16 @@ def deliver_verse(ref: str, controller, bypass_cooldown=False, confidence=1.0, s
                                      source=source, stream=stream, candidate_id=candidate_id, expected_epoch=expected_epoch)
     if VERSE_INTERRUPT_ENABLED:
         return _start_vtc(ref, controller, source=source, stream=stream, candidate_id=candidate_id)
-    return controller.send_verse(ref, bypass_cooldown=bypass_cooldown, confidence=confidence,
-                                 source=source, stream=stream, candidate_id=candidate_id, expected_epoch=expected_epoch)
+    accepted = controller.send_verse(ref, bypass_cooldown=bypass_cooldown, confidence=confidence,
+                                     source=source, stream=stream, candidate_id=candidate_id, expected_epoch=expected_epoch)
+    if accepted and (explicit_reference or scripture_read_manual_override) and SCRIPTURE_READ_MODE:
+        parts = ref.split()
+        ref_book = " ".join(parts[:-1]) if ":" in parts[-1] else " ".join(parts[:-1])
+        ref_chapter = parts[-1].split(":", 1)[0]
+        if (ref_book.lower() != _sr_locked_book.lower()
+                or ref_chapter != _sr_locked_chapter):
+            _exit_scripture_read_mode(reason="accepted explicit passage transition")
+    return accepted
 
 
 def get_verse_history() -> list:
@@ -4426,8 +4514,18 @@ def check_verse_queue(transcript, controller) -> bool:
                 queued_book = " ".join(queued_parts[:-1])
                 queued_chapter, queued_verse_num = queued_parts[-1].split(":")
                 
-                # Condition (c): Different book — abandon immediately
-                if queued_book.lower() != current_book.lower():
+                queued_xref_anchor = bool(
+                    _xref_anchor_book and _xref_anchor_chapter
+                    and queued_book.lower() == _xref_anchor_book.lower()
+                    and queued_chapter == str(_xref_anchor_chapter)
+                    and _xref_anchor_time
+                    and now - _xref_anchor_time < _XREF_ANCHOR_TTL
+                )
+                # A freshly accepted cross-reference owns a short-lived overlay
+                # anchor. Keep its range continuation eligible while that
+                # reviewed anchor is active, even though the sermon book stays
+                # unchanged for ordinary contextual verse requests.
+                if queued_book.lower() != current_book.lower() and not queued_xref_anchor:
                     with verse_queue_lock:
                         if verse_queue and verse_queue[0][3] == candidate_id:
                             verse_queue.pop(0)
@@ -4435,7 +4533,7 @@ def check_verse_queue(transcript, controller) -> bool:
                     return False
                 
                 # Condition (b): Same book, same chapter — check verse distance (5 verses ahead)
-                if queued_chapter == current_chapter and current_verse:
+                if not queued_xref_anchor and queued_chapter == current_chapter and current_verse:
                     if int(current_verse) >= int(queued_verse_num) + 5:
                         with verse_queue_lock:
                             if verse_queue and verse_queue[0][3] == candidate_id:
@@ -4445,7 +4543,8 @@ def check_verse_queue(transcript, controller) -> bool:
                 
                 # Condition (b-ext): Moved more than 1 chapter ahead in same book
                 try:
-                    if int(current_chapter) > int(queued_chapter) + 1:
+                    if (not queued_xref_anchor
+                            and int(current_chapter) > int(queued_chapter) + 1):
                         with verse_queue_lock:
                             if verse_queue and verse_queue[0][3] == candidate_id:
                                 verse_queue.pop(0)
@@ -4510,8 +4609,34 @@ def check_verse_queue(transcript, controller) -> bool:
 def check_and_queue_range(text, base_ref, controller):
     if ":" not in base_ref:
         return
-    num_norm = normalize_numbers_only(text)
-    range_m  = RANGE_RE.search(num_norm)
+    try:
+        start_v = int(base_ref.rsplit(":", 1)[1])
+    except (TypeError, ValueError, IndexError):
+        return
+
+    # Keep a numeric dash range beginning at this reference recognizable
+    # through number normalization, without treating unrelated dates or
+    # quantities elsewhere in the transcript as verse ranges.
+    def preserve_matching_dash_range(match):
+        try:
+            if int(match.group(1)) == start_v:
+                return f"{match.group(1)} to {match.group(2)}"
+        except ValueError:
+            pass
+        return match.group(0)
+
+    range_text = re.sub(
+        r"(?<!\d)(\d+)\s*[-–—]\s*(\d+)(?!\d)",
+        preserve_matching_dash_range,
+        text,
+    )
+    range_text = re.sub(r"(?<!\w)(?:ടു|മുതൽ)(?!\w)", "to", range_text)
+    num_norm = normalize_numbers_only(range_text)
+    range_m = next(
+        (match for match in RANGE_RE.finditer(num_norm)
+         if int(match.group("start")) == start_v),
+        None,
+    )
     if not range_m:
         return
     try:
@@ -5333,6 +5458,10 @@ class VerseController:
                       "Browser executed PRESENT click; visible presentation is unverified")
                 if SCRIPTURE_READ_MODE:
                     scripture_read_advance_expected(int(ref.rsplit(":", 1)[1]))
+                    _session_decision("scripture_read_lock", "PROGRESSED",
+                                      "Accepted command advanced the reading pointer",
+                                      candidate_id=candidate_id, ref=ref, source=source,
+                                      stream=stream, expected_verse=_sr_expected_verse)
                 # When two STT streams are running, announce the verse AND which
                 # transcription it was detected from (e.g. Malayalam GCP vs
                 # English AssemblyAI). Single-STT keeps the original one-line log.
@@ -5388,6 +5517,11 @@ class VerseController:
                             f"{_sermon_anchor_book} {_sermon_anchor_chapter}:{_sermon_anchor_verse or '?'}  "
                             f"— contextual 'verse N' will resolve against sermon anchor"
                         )
+                        _session_decision("context", "UPDATED", "Accepted cross-reference anchor",
+                                          candidate_id=candidate_id, ref=ref, source=source,
+                                          stream=stream, anchor_book=new_book,
+                                          anchor_chapter=new_chapter,
+                                          anchor_verse=new_verse_str or "", context_changed=False)
                         # current_book/chapter/verse intentionally NOT updated — stays on sermon
                     else:
                         # Sermon is moving (same book, or first explicit ref ever)
@@ -5406,6 +5540,11 @@ class VerseController:
                             f"📌 SERMON ANCHOR updated: "
                             f"{_sermon_anchor_book} {_sermon_anchor_chapter}:{_sermon_anchor_verse or '?'}"
                         )
+                        _session_decision("context", "UPDATED", "Accepted sermon anchor",
+                                          candidate_id=candidate_id, ref=ref, source=source,
+                                          stream=stream, anchor_book=new_book,
+                                          anchor_chapter=new_chapter,
+                                          anchor_verse=new_verse_str or "", context_changed=True)
 
                 # Bug 1: Reset range latch when passage changes
                     new_book_chapter = f"{current_book} {current_chapter}"
@@ -6222,7 +6361,11 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
         refs = [] if is_multi_verse_list else _active_parser(text_for_parser)
         if refs:
             verse      = refs[0]
-            candidate_id = _delivery_candidate(verse, "PARSER", _safe_stream_role())
+            candidate_id = _delivery_candidate(
+                verse, "PARSER", _safe_stream_role(),
+                matched_evidence="validated_parser_reference",
+                normalized_reference=verse,
+            )
             blocked_reason = None
             is_blocked = False
             
@@ -6458,7 +6601,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
 
         # Fix 12: Verse range → capture first verse ("verses 7 8 9" or "verse 7 to 9")
         m_range_first = re.search(
-            r'\\bverse[s]?\\s+(\\d{1,3})(?:\\s+(?:to|through|thru|and)\\s+\\d+|(?:\\s+\\d+){1,4})',
+            r'\bverse[s]?\s+(\d{1,3})(?:\s+(?:to|through|thru|and)\s+\d+|(?:\s+\d+){1,4})',
             num_norm, re.IGNORECASE
         )
         if m_range_first and current_book and current_chapter:
@@ -6471,7 +6614,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
 
         # VERSE-OF-CHAPTER (e.g. "verse 13 of 25")
         m_vof = re.search(
-            r'\\bverse\\s+(\\d{1,3})\\s+of\\s+(?:chapter\\s+)?(\\d{1,3})\\b',
+            r'\bverse\s+(\d{1,3})\s+of\s+(?:chapter\s+)?(\d{1,3})\b',
             num_norm, re.IGNORECASE
         )
         if m_vof and current_book:
@@ -6479,8 +6622,10 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
             chap_n = m_vof.group(2)
             ref = f"{current_book} {chap_n}:{verse_n}"
             logger.info(f"🔍 VERSE-OF-CHAPTER: {ref} (100% Acc)")
-            deliver_verse(ref, controller, bypass_cooldown=False,
-                          confidence=confidence, source="VERSE-OF-CHAPTER")
+            _arbitrate_contextual_reference(
+                ref, text, controller, source="VERSE-OF-CHAPTER",
+                confidence=confidence, bypass_cooldown=False, queue_range=False,
+            )
             return True
 
         # Layer 2 — contextual (number only, same book/chapter)
@@ -6489,6 +6634,17 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
         _ctx_book, _ctx_chapter, _ctx_verse = _get_contextual_anchor()
         if _ctx_book and _ctx_chapter:
             text_lower = num_norm.lower()
+            ml_verse_cues = re.findall(r'വാക്യ\S*|വചന\S*|വേഴ്സ്', text, re.IGNORECASE)
+            if len(ml_verse_cues) == 1:
+                ml_jump = parse_verse_jump(text)
+                if ml_jump is not None and 1 <= ml_jump <= _MAX_VERSE_NUMBER:
+                    ref = f"{_ctx_book} {_ctx_chapter}:{ml_jump}"
+                    logger.info(f"🔍 MALAYALAM VERSE-JUMP: {ref} ({int(confidence*100)}% Acc)")
+                    _arbitrate_contextual_reference(
+                        ref, text, controller, source="CONTEXTUAL-ML-JUMP",
+                        confidence=confidence, bypass_cooldown=False,
+                    )
+                    return True
             # Issue 5: Check if multiple numbers appear in a short phrase
             all_numbers = re.findall(r'\b(\d{1,3})\b', num_norm)
             has_multiple_numbers = len(all_numbers) > 1
@@ -6498,7 +6654,20 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
             m_vkw = re.search(r'\b(?:verse|verses)\s+(\d{1,3})\b', text_lower)
             
             # Issue 5: If multiple numbers, only allow with explicit verse keyword
-            if has_multiple_numbers and not m_vkw:
+            _READ_INTENT_CUE = re.search(
+                r"\b(?:read|reading|let\s*['\u2019]?s\s+read|we\s+read|let\s+us\s+read)\b",
+                text, re.IGNORECASE,
+            )
+            _read_intent_has_target = False
+            if _READ_INTENT_CUE:
+                _read_intent_text = normalize_numbers_only(text)
+                _read_intent_tail = _read_intent_text[_READ_INTENT_CUE.end():]
+                _read_intent_has_target = bool(re.match(
+                    r"^\s*(?:(?:from|at)\s+)?(?:the\s+)?(?:verses?\s+)?"
+                    r"\d{1,3}(?:\s*(?:and|to|through|[-–])\s*\d{1,3})?\b",
+                    _read_intent_tail, re.IGNORECASE,
+                ))
+            if has_multiple_numbers and not m_vkw and not _read_intent_has_target:
                 logger.debug(f"🚫 Multiple numbers without verse keyword - ignoring: '{text[:60]}'")
                 return False
             
@@ -6568,9 +6737,10 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                 logger.info(f"🔍 CONTEXTUAL: {ref} ({int(confidence*100)}% Acc) "
                             f"[anchor={_ctx_book} {_ctx_chapter}, floor rule: "
                             f"{'bypassed: ' + _floor_bypass_reason if _floor_bypass_reason else 'passed normally'}]")
-                deliver_verse(ref, controller, bypass_cooldown=False, confidence=confidence, source="CONTEXTUAL")
-                trigger_onwards_if_needed(ref, text)
-                check_and_queue_range(num_norm, ref, controller)
+                _arbitrate_contextual_reference(
+                    ref, text, controller, source="CONTEXTUAL",
+                    confidence=confidence, bypass_cooldown=False,
+                )
                 return True
             
             # Fallback: bare digit — only for short utterances or other explicit patterns
@@ -6685,14 +6855,25 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
         # when we have chapter context but no current verse yet.
         # This fires BEFORE Layer 6 so the strict "no current_verse" guard there doesn't block it.
         _READ_INTENT_RE = re.compile(
-            r"\b(?:read|reading|let\s*['\u2019]?s\s+read|we\s+read|let\s+us\s+read|from)\b",
+            r"\b(?:read|reading|let\s*['\u2019]?s\s+read|we\s+read|let\s+us\s+read)\b",
             re.IGNORECASE,
         )
         if current_book and current_chapter and not current_verse:
-            if _READ_INTENT_RE.search(text):
+            read_intent = _READ_INTENT_RE.search(text)
+            if read_intent:
                 num_norm_ri = normalize_numbers_only(text)
+                # Bind the verse number to the reading instruction. Picking the
+                # first number anywhere in accumulated speech let enumerations
+                # such as "second thing ... from your mouth" become verse 2.
+                read_tail = num_norm_ri[read_intent.end():]
+                read_target = re.compile(
+                    r"^\s*(?:(?:from|at)\s+)?(?:the\s+)?(?:verses?\s+)?"
+                    r"(?P<start>\d{1,3})"
+                    r"(?:\s*(?:and|to|through|[-–])\s*(?P<end>\d{1,3}))?\b",
+                    re.IGNORECASE,
+                ).search(read_tail)
                 # Multi-verse: "read four and five" / "read three to seven"
-                range_ri = RANGE_RE.search(num_norm_ri)
+                range_ri = read_target if read_target and read_target.group("end") else None
                 if range_ri:
                     start_ri = int(range_ri.group("start"))
                     end_ri   = int(range_ri.group("end"))
@@ -6702,22 +6883,23 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                             f"🔍 READ-INTENT RANGE: {current_book} {current_chapter}:{start_ri}→{end_ri} "
                             f"({int(confidence*100)}% Acc)"
                         )
-                        deliver_verse(ref_start, controller, bypass_cooldown=False,
-                                      confidence=confidence, source="READ-INTENT-RANGE")
-                        queue_verse_range(current_book, current_chapter, start_ri, end_ri, controller)
-                        trigger_onwards_if_needed(ref_start, text)
+                        _arbitrate_contextual_reference(
+                            ref_start, text, controller, source="READ-INTENT-RANGE",
+                            confidence=confidence, bypass_cooldown=False,
+                            queue_range=False, range_end=end_ri,
+                        )
                         return True
                 # Single verse: "let's read verse four" / "read from four"
-                m_single_ri = re.search(r'\b(\d{1,3})\b', num_norm_ri)
-                if m_single_ri:
-                    candidate_ri = m_single_ri.group(1)
+                if read_target:
+                    candidate_ri = read_target.group("start")
                     ref_ri = f"{current_book} {current_chapter}:{candidate_ri}"
                     logger.info(
                         f"🔍 READ-INTENT: {ref_ri} ({int(confidence*100)}% Acc)"
                     )
-                    deliver_verse(ref_ri, controller, bypass_cooldown=False,
-                                  confidence=confidence, source="READ-INTENT")
-                    trigger_onwards_if_needed(ref_ri, text)
+                    _arbitrate_contextual_reference(
+                        ref_ri, text, controller, source="READ-INTENT",
+                        confidence=confidence, bypass_cooldown=False,
+                    )
                     return True
 
         # Layer 6 — range without explicit verse
@@ -6784,6 +6966,8 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
 
         # Layer 9 — LLM fallback (Groq only)
         if not LLM_ENABLED:
+            _model_decision_event("SKIPPED", "LLM detection is disabled",
+                                  input_chars=len(text), reason_code="llm_disabled")
             return False
 
         text_lower = text.lower()
@@ -6800,14 +6984,25 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
         )
 
         if not has_book and not has_number and not _is_verse_quote_candidate:
+            _model_decision_event("SKIPPED", "No book, number, or recent verse-quote evidence",
+                                  input_chars=len(text), has_book=False, has_number=False,
+                                  verse_quote_candidate=False, reason_code="insufficient_reference_evidence")
             return False
         # Require BOTH a book name AND a number before burning an LLM call
         # (unless this is a verse-quote candidate)
         if not (has_book and has_number) and not _is_verse_quote_candidate:
+            _model_decision_event("SKIPPED", "Book and number evidence were not both present",
+                                  input_chars=len(text), has_book=bool(has_book),
+                                  has_number=bool(has_number),
+                                  verse_quote_candidate=bool(_is_verse_quote_candidate),
+                                  reason_code="incomplete_reference_evidence")
             return False
 
         # Need at least 6 words so context is rich enough for LLM
         if len(text.split()) < 6:
+            _model_decision_event("SKIPPED", "Input was shorter than the minimum model context",
+                                  input_chars=len(text), word_count=len(text.split()),
+                                  minimum_words=6, reason_code="short_context")
             return False
 
         # ── Paraphrase-content guard ──────────────────────────────────────────
@@ -6834,6 +7029,9 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                         or re.search(r'(?:chapter|chap|ch)\s+\d{1,3}\s+(?:verse|v)\s+\d{1,3}', text, re.IGNORECASE)
                     )
                     if not has_explicit:
+                        _model_decision_event("SKIPPED", "Known paraphrase guard matched without explicit reference wording",
+                                              input_chars=len(text), matched_guard="known_verse_paraphrase",
+                                              reason_code="paraphrase_guard")
                         logger.debug(
                             f"🤖 LLM call BLOCKED (paraphrase-content guard): "
                             f"matched phrase '{phrase}' — no explicit ref signal in text"
@@ -6843,6 +7041,8 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
 
         global _llm_in_flight
         if _llm_in_flight:
+            _model_decision_event("SKIPPED", "Another extraction request is already in flight",
+                                  input_chars=len(text), reason_code="request_in_flight")
             return False  # let partial_context keep growing instead
 
         # Bug 5: Deduplication via MD5 hash + minimum transcript advancement threshold
@@ -6851,24 +7051,39 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
         llm_hash = _hashlib.md5(text_lower.encode()).hexdigest()
         now_ts   = time.time()
         if _llm_last_key == llm_hash:
-            logger.warning(f"⚠️ Duplicate LLM call suppressed (same context hash): '{text[:60]}...'")
+            _model_decision_event("SKIPPED", "Duplicate normalized context hash",
+                                  input_chars=len(text), reason_code="duplicate_context")
+            logger.warning("⚠️ Duplicate LLM call suppressed (same context hash).")
             return False
         # Require at least 30 new characters in the running transcript since last dispatch
         chars_added = len(full_sermon_transcript) - _llm_last_dispatch_len
         if chars_added < 30 and _llm_last_key is not None:
+            _model_decision_event("SKIPPED", "Transcript had not advanced enough since the prior model dispatch",
+                                  input_chars=len(text), chars_added=max(0, chars_added),
+                                  minimum_new_chars=30, reason_code="insufficient_transcript_advance")
             logger.debug(f"LLM call skipped: only {chars_added} new chars since last dispatch (need 30)")
             return False
         if (now_ts - _llm_last_time) < 25:
+            _model_decision_event("SKIPPED", "Model cooldown is active",
+                                  input_chars=len(text), reason_code="model_cooldown")
             return False
         # Bug 3: Thematic-only hits (no book keyword in raw text) require a recent explicit ref
         if not has_book and (now_ts - _last_explicit_ref_time) > _EXPLICIT_REF_EXPIRY:
+            _model_decision_event("SKIPPED", "Thematic candidate had no recent explicit reference",
+                                  input_chars=len(text), reason_code="stale_thematic_context")
             logger.debug(f"LLM thematic hit suppressed: no explicit ref in last {int(_EXPLICIT_REF_EXPIRY)}s")
             return False
         _llm_last_key          = llm_hash
         _llm_last_time         = now_ts
         _llm_last_dispatch_len = len(full_sermon_transcript)
 
-        logger.info(f"📞 LLM: '{text[:80]}'")
+        logger.info("📞 LLM extraction dispatch (input_chars=%d)", len(text))
+        _llm_decision_id = uuid.uuid4().hex[:12]
+        _model_decision_event("DISPATCHED", "Reference extraction request dispatched",
+                              stream=_safe_stream_role(), decision_id=_llm_decision_id,
+                              input_chars=len(text), has_book=bool(has_book),
+                              has_number=bool(has_number),
+                              verse_quote_candidate=bool(_is_verse_quote_candidate))
         _llm_in_flight = True
 
         # Capture the stream role NOW, on the stream task's context, so the
@@ -6885,6 +7100,9 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                 verse = extract_verse_with_llm(text)
                 if verse:
                     candidate_id = _delivery_candidate(verse, "LLM", _llm_stream)
+                    _model_decision_event("RESULT", "Model returned a normalized reference candidate",
+                                          stream=_llm_stream, decision_id=candidate_id,
+                                          normalized_reference=verse)
                     if _shutdown_flag.is_set() or _llm_epoch != _delivery_epoch:
                         _delivery_event(candidate_id, verse, "LLM", _llm_stream, "operator", "CANCELLED", "Delivery mode changed while model request was in flight")
                         return
@@ -6961,10 +7179,14 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                         deliver_verse(verse, controller, bypass_cooldown=False, confidence=confidence, source="LLM", stream=_llm_stream, candidate_id=candidate_id, expected_epoch=_llm_epoch)
                         trigger_onwards_if_needed(verse, text)
                         check_and_queue_range(text, verse, controller)
+                else:
+                    _model_decision_event("NO_REFERENCE", "Model completed without an accepted reference",
+                                          stream=_llm_stream, decision_id=_llm_decision_id,
+                                          input_chars=len(text))
             except Exception as exc:
-                _delivery_event(uuid.uuid4().hex[:12], None, "LLM", _llm_stream,
-                                "llm_worker", "ERROR", "LLM detection worker failed",
-                                error_type=type(exc).__name__)
+                _model_decision_event("ERROR", "LLM detection worker failed",
+                                      stream=_llm_stream, decision_id=_llm_decision_id,
+                                      error_type=type(exc).__name__)
             finally:
                 ACTIVE_TRANSCRIPT_ID.reset(transcript_token)
                 _llm_in_flight = False
@@ -7016,10 +7238,235 @@ def _is_explicit_full_ref(text: str) -> bool:
     return False
 
 
+def _has_ambiguous_verse_alternative(text: str) -> bool:
+    normalized = normalize_numbers_only(text or "")
+    return bool(re.search(
+        r'\b(?:verses?\s+\d+\s+or\s+verses?\s+\d+'
+        r'|verses?\s+\d+\s+or\s+\d+'
+        r'|\d+\s+or\s+verses?\s+\d+)\b',
+        normalized, re.IGNORECASE,
+    ))
+
+
+# Give the English stream up to two seconds to provide a credible paired
+# reference. The fallback deadline is fixed per candidate; unrelated speech
+# does not restart or extend it. STT providers expose no shared utterance ID,
+# so candidates arriving after the deadline cannot be reliably paired.
+_DUAL_EXPLICIT_ARBITRATION_WINDOW = 2.0
+_dual_explicit_lock = threading.Lock()
+_dual_explicit_pending = None
+
+
+def _stream_language_for_role(stream):
+    return ((SECONDARY_LANGUAGE if stream == "secondary" else PRIMARY_LANGUAGE)
+            or "unknown").lower().strip()
+
+
+def _dispatch_explicit_candidate(candidate):
+    accepted = deliver_verse(
+        candidate["ref"], candidate["controller"],
+        bypass_cooldown=candidate.get("bypass_cooldown", True),
+        confidence=candidate.get("confidence", 1.0),
+        source=candidate.get("source", "FAST-PATH"), stream=candidate["stream"],
+        candidate_id=candidate["candidate_id"], explicit_reference=True,
+    )
+    if accepted:
+        if candidate.get("range_end") is not None:
+            book_chapter, verse_text = candidate["ref"].rsplit(":", 1)
+            book, chapter = book_chapter.rsplit(" ", 1)
+            queue_verse_range(book, chapter, int(verse_text), candidate["range_end"], candidate["controller"])
+        elif candidate.get("queue_range", True):
+            check_and_queue_range(candidate["sentence"], candidate["ref"], candidate["controller"])
+        trigger_onwards_if_needed_standalone(candidate["ref"], candidate["sentence"])
+    return accepted
+
+
+def _arbitrate_contextual_reference(ref, sentence, controller, *, source, confidence=1.0,
+                                    bypass_cooldown=False, queue_range=True, candidate_id=None,
+                                    range_end=None):
+    """Apply bilingual selection to an explicit verse cue resolved from context."""
+    stream = _safe_stream_role() or "unknown"
+    if candidate_id is None:
+        candidate_id = _delivery_candidate(
+            ref, source, stream, matched_evidence="explicit_contextual_verse_cue",
+            normalized_reference=_normalize_delivery_reference(ref),
+        )
+    return _arbitrate_explicit_candidate({
+        "ref": ref, "sentence": sentence, "controller": controller,
+        "candidate_id": candidate_id, "stream": stream, "source": source,
+        "confidence": confidence, "bypass_cooldown": bypass_cooldown,
+        "queue_range": queue_range, "range_end": range_end,
+    })
+
+
+def _flush_dual_explicit_candidate(candidate_id):
+    global _dual_explicit_pending
+    with _dual_explicit_lock:
+        pending_rows = _dual_explicit_pending if isinstance(_dual_explicit_pending, list) else []
+        pending = next((row for row in pending_rows if row["candidate_id"] == candidate_id), None)
+        if pending is None or pending.get("_arbitration_status") != "pending":
+            return
+        now = time.monotonic()
+        pending["_arbitration_status"] = "ready"
+        pending["_ready_candidate"] = pending
+        pending["_fallback_reason"] = "No exact normalized cross-language reference match arrived before timeout"
+        _mark_expired_dual_candidates(pending_rows, now)
+    _drain_dual_explicit_ready()
+
+
+def _mark_expired_dual_candidates(pending_rows, now):
+    """Mark every elapsed row ready so timer scheduling cannot extend a window."""
+    for row in pending_rows:
+        if (row.get("_arbitration_status") == "pending"
+                and now - row.get("_queued_at", now) >= _DUAL_EXPLICIT_ARBITRATION_WINDOW):
+            row["timer"].cancel()
+            row["_arbitration_status"] = "ready"
+            row["_ready_candidate"] = row
+            row["_fallback_reason"] = "No exact normalized cross-language reference match arrived before timeout"
+
+
+def _drain_dual_explicit_ready():
+    """Dispatch completed arbitration rows in original candidate arrival order."""
+    global _dual_explicit_pending
+    with _dual_explicit_lock:
+        pending_rows = _dual_explicit_pending if isinstance(_dual_explicit_pending, list) else []
+        ready_rows = []
+        while pending_rows and pending_rows[0].get("_arbitration_status") == "ready":
+            ready_rows.append(pending_rows.pop(0))
+    for row in ready_rows:
+        candidate = row.get("_ready_candidate") or row
+        reason = row.get("_fallback_reason")
+        if reason:
+            _delivery_event(candidate["candidate_id"], candidate["ref"],
+                            candidate.get("source", "FAST-PATH"), candidate["stream"],
+                            "stream_arbitration", "FALLBACK", reason,
+                            window_ms=int(_DUAL_EXPLICIT_ARBITRATION_WINDOW * 1000),
+                            correlation_basis="exact_normalized_reference")
+        _dispatch_explicit_candidate(candidate)
+
+
+def _clear_dual_explicit_pending(reason):
+    """Cancel unresolved candidates at a session boundary so they cannot leak."""
+    global _dual_explicit_pending
+    with _dual_explicit_lock:
+        pending_rows = _dual_explicit_pending if isinstance(_dual_explicit_pending, list) else []
+        _dual_explicit_pending = []
+        for candidate in pending_rows:
+            if candidate.get("_arbitration_status") == "pending":
+                candidate["timer"].cancel()
+    for candidate in pending_rows:
+        row = candidate.get("_ready_candidate") or candidate
+        _delivery_event(row["candidate_id"], row["ref"],
+                        row.get("source", "FAST-PATH"), row["stream"],
+                        "stream_arbitration", "CANCELLED", reason,
+                        correlation_basis=("exact_normalized_reference"
+                                           if candidate.get("_ready_candidate") else "unresolved"))
+
+
+def _arbitrate_explicit_candidate(candidate):
+    """Prefer an explicit English candidate when both configured streams race.
+
+    Single-language sessions remain immediate. In dual-language sessions a
+    lone explicit candidate is held briefly so callback order does not decide
+    whether the English or non-English parser wins.
+    """
+    global _dual_explicit_pending
+    if not DUAL_STT_ENABLED:
+        _dispatch_explicit_candidate(candidate)
+        return
+    language = _stream_language_for_role(candidate["stream"])
+    other_language = ((PRIMARY_LANGUAGE if candidate["stream"] == "secondary" else SECONDARY_LANGUAGE)
+                      or "unknown").lower().strip()
+    if not ((language in ("en", "english") and other_language not in ("en", "english", "unknown"))
+            or (language not in ("en", "english", "unknown") and other_language in ("en", "english"))):
+        _dispatch_explicit_candidate(candidate)
+        return
+
+    selected = None
+    discarded = None
+    paired_row = None
+    queued = False
+    now = time.monotonic()
+    normalized_ref = _normalize_delivery_reference(candidate.get("ref"))
+    with _dual_explicit_lock:
+        pending_rows = _dual_explicit_pending if isinstance(_dual_explicit_pending, list) else []
+        _dual_explicit_pending = pending_rows
+        # A delayed timer callback must not extend any candidate's deadline.
+        _mark_expired_dual_candidates(pending_rows, now)
+        # Pair only exact normalized references. Different verses can be
+        # adjacent independent requests; arrival proximity alone is not enough
+        # evidence to suppress either stream.
+        paired_row = next((row for row in pending_rows
+                           if row.get("_arbitration_status") == "pending"
+                           and row["stream"] != candidate["stream"]
+                           and normalized_ref
+                           and _normalize_delivery_reference(row.get("ref")) == normalized_ref), None)
+        if paired_row is None:
+            timer = threading.Timer(
+                _DUAL_EXPLICIT_ARBITRATION_WINDOW,
+                lambda candidate_id=candidate["candidate_id"]: _flush_dual_explicit_candidate(candidate_id),
+            )
+            timer.daemon = True
+            candidate["timer"] = timer
+            candidate["_queued_at"] = now
+            candidate["_arbitration_status"] = "pending"
+            pending_rows.append(candidate)
+            queued = True
+        else:
+            language_is_english = language in ("en", "english")
+            pending_language = _stream_language_for_role(paired_row["stream"])
+            pending_is_english = pending_language in ("en", "english")
+            paired_row["timer"].cancel()
+            if language_is_english and not pending_is_english:
+                selected, discarded = candidate, paired_row
+            elif pending_is_english and not language_is_english:
+                selected, discarded = paired_row, candidate
+            else:
+                selected, discarded = paired_row, candidate
+            paired_row["_arbitration_status"] = "ready"
+            paired_row["_ready_candidate"] = selected
+            paired_row["_fallback_reason"] = None
+
+    if queued:
+        _delivery_event(candidate["candidate_id"], candidate["ref"], candidate.get("source", "FAST-PATH"), candidate["stream"],
+                        "stream_arbitration", "QUEUED",
+                        "Waiting for an exact normalized cross-language reference match or timeout",
+                        window_ms=int(_DUAL_EXPLICIT_ARBITRATION_WINDOW * 1000),
+                        correlation_basis="exact_normalized_reference",
+                        normalized_reference=normalized_ref)
+        _drain_dual_explicit_ready()
+        candidate["timer"].start()
+        return
+
+    if discarded:
+        _delivery_event(discarded["candidate_id"], discarded["ref"], discarded.get("source", "FAST-PATH"), discarded["stream"],
+                        "stream_arbitration", "SUPPRESSED",
+                        "Exact normalized reference matched; English candidate selected",
+                        selected_candidate_id=selected["candidate_id"],
+                        selected_language=_stream_language_for_role(selected["stream"]),
+                        correlation_basis="exact_normalized_reference",
+                        normalized_reference=normalized_ref)
+    if selected:
+        _delivery_event(selected["candidate_id"], selected["ref"], selected.get("source", "FAST-PATH"), selected["stream"],
+                        "stream_arbitration", "SELECTED",
+                        "Exact normalized reference matched across streams; English candidate selected",
+                        selected_language=_stream_language_for_role(selected["stream"]),
+                        paired_candidate_id=discarded["candidate_id"],
+                        correlation_basis="exact_normalized_reference",
+                        normalized_reference=normalized_ref)
+        _drain_dual_explicit_ready()
+
+
 def _detect_explicit_reference(sentence: str, controller, parser=None) -> bool:
     """Bug 7: Fast-path for fully explicit references (book + chapter + verse).
     Runs the parser directly on the raw sentence and delivers immediately,
     bypassing the LLM window queue. Only fires when chapter AND verse are present."""
+    if current_book and current_chapter and _has_ambiguous_verse_alternative(sentence):
+        candidate_id = uuid.uuid4().hex[:12]
+        _delivery_event(candidate_id, None, "CONTEXTUAL", _safe_stream_role(), "parser_guard",
+                        "SUPPRESSED", "Alternative verse choices are ambiguous",
+                        matched_evidence="alternative_verse_choices")
+        return True
     # Bug Fix 2B: strip ordinal-occasion phrases before parsing
     clean = _strip_ordinal_occasions(sentence)
     refs = (parser or PRIMARY_PARSER)(clean)
@@ -7027,7 +7474,11 @@ def _detect_explicit_reference(sentence: str, controller, parser=None) -> bool:
         return False
     for ref in refs:
         if ":" in ref:  # must have chapter:verse — not just a chapter
-            candidate_id = _delivery_candidate(ref, "FAST-PATH", _safe_stream_role())
+            candidate_id = _delivery_candidate(
+                ref, "FAST-PATH", _safe_stream_role(),
+                matched_evidence="validated_full_reference",
+                normalized_reference=ref,
+            )
             parts = ref.rsplit(":", 1)
             chap  = parts[0].split()[-1]
             verse = parts[1]
@@ -7079,8 +7530,10 @@ def _detect_explicit_reference(sentence: str, controller, parser=None) -> bool:
                     continue
 
             logger.info(f"⚡ FAST-PATH explicit ref: {ref}")
-            deliver_verse(ref, controller, bypass_cooldown=True, confidence=1.0, source="FAST-PATH", candidate_id=candidate_id)
-            trigger_onwards_if_needed_standalone(ref, sentence)
+            _arbitrate_explicit_candidate({
+                "ref": ref, "sentence": sentence, "controller": controller,
+                "candidate_id": candidate_id, "stream": _safe_stream_role() or "unknown",
+            })
             return True
 
     # Bug EN-3 fix: catch "chapter N ... [verse] X and Y" patterns where the parser
@@ -7195,8 +7648,10 @@ def _detect_from_translation(english_text: str, controller, *, sarvam_stream=Fal
                             "SUPPRESSED", 'Reference is structurally impossible', guard="translation_evidence")
             continue
         logger.info(f"⚡ TRANSLATION-PATH ref: {ref}")
-        deliver_verse(ref, controller, bypass_cooldown=True, confidence=1.0, source="TRANSLATION-PATH", candidate_id=candidate_id)
-        trigger_onwards_if_needed_standalone(ref, english_text)
+        _arbitrate_contextual_reference(
+            ref, english_text, controller, source="TRANSLATION-PATH",
+            confidence=1.0, bypass_cooldown=True, candidate_id=candidate_id,
+        )
         return True
     return False
 
@@ -7236,12 +7691,15 @@ def _process_transcript_blob(sentence: str, partial_context_ref: list, controlle
         return
 
     parts = _CLAUSE_SPLIT_RE.split(sentence.strip())
+    found_any = False
+    smart_amen_handled = False
     for part in parts:
         part = part.strip()
         if not part:
             continue
         if check_smart_amen(part, controller):
             partial_context = ""
+            smart_amen_handled = True
             break
         check_verse_queue(part, controller)
         partial_context += " " + part
@@ -7252,6 +7710,7 @@ def _process_transcript_blob(sentence: str, partial_context_ref: list, controlle
         _blob_conf     = 1.0 if _blob_words > 3 else 0.75
         found = detect_verse_hybrid(partial_context.strip(), controller, confidence=_blob_conf, parser=parser)
         if found:
+            found_any = True
             partial_context = ""
             break
     if partial_context:
@@ -7259,6 +7718,16 @@ def _process_transcript_blob(sentence: str, partial_context_ref: list, controlle
         if len(words) > 50:
             partial_context = " ".join(words[-25:])
     partial_context_ref[0] = partial_context
+    if not found_any and not smart_amen_handled:
+        _delivery_event(
+            uuid.uuid4().hex[:12], None, "DETECTOR", _safe_stream_role(),
+            "no_candidate", "NO_CANDIDATE",
+            "No validated reference candidate was produced by the active detection layers",
+            input_chars=len(sentence), partial_words=len(partial_context.split()),
+            context_book=current_book or "", context_chapter=current_chapter or "",
+            scripture_read_mode=bool(SCRIPTURE_READ_MODE),
+            model_pending=bool(_llm_in_flight),
+        )
 
 
 
@@ -7314,6 +7783,10 @@ def _drop_if_degenerate(text: str, tag: str) -> bool:
 
     # Still inside the throttle window from a previous drop?
     if now < _rep_drop_until.get(tag, 0.0):
+        _delivery_event(uuid.uuid4().hex[:12], None, "STT-FILTER", _safe_stream_role(),
+                        "input_filter", "DISCARDED", "Repetition throttle window active",
+                        input_chars=len(text), tag=tag,
+                        retry_after_seconds=max(0, int(_rep_drop_until[tag] - now)))
         logger.debug(
             f"🔇 {tag} chunk dropped (throttle window active, "
             f"{_rep_drop_until[tag] - now:.1f}s remaining): '{text[:60]}'"
@@ -7322,6 +7795,9 @@ def _drop_if_degenerate(text: str, tag: str) -> bool:
 
     degenerate, reason = _is_degenerate_chunk(text)
     if degenerate:
+        _delivery_event(uuid.uuid4().hex[:12], None, "STT-FILTER", _safe_stream_role(),
+                        "input_filter", "DISCARDED", "Degenerate repeated-token input",
+                        input_chars=len(text), tag=tag)
         logger.warning(
             f"♻️ {tag} repetition detected — chunk dropped | "
             f"reason={reason} | text='{text[:80]}'"
@@ -7953,6 +8429,7 @@ async def main():
     finally:
         # BUG 2: Set shutdown flag FIRST so background threads can see it and exit
         _shutdown_flag.set()
+        _clear_dual_explicit_pending("Engine stopped before stream arbitration resolved")
         _cancel_vtc("Engine stopped")
         with verse_queue_lock:
             _clear_verse_queue("Engine stopped")
