@@ -354,7 +354,10 @@ def parse_references(text: str):
     t = normalize_number_words_hi(t)
 
     # 1. English Parser Pipeline
-    t_eng = re.sub(r"[^a-z0-9 ]", " ", t)
+    # Preserve reference separators until REF_RE_ENG has had a chance to read
+    # chapter:verse pairs. Stripping ':' here silently reduced e.g. 2 Timothy
+    # 4:13 to chapter-only 2 Timothy 4.
+    t_eng = re.sub(r"[^a-z0-9 :]", " ", t)
     t_eng = re.sub(NOISE_ENG, " ", t_eng)
     t_eng = " ".join(t_eng.split())
     for m in REF_RE_ENG.finditer(t_eng):

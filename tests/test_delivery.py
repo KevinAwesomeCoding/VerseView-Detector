@@ -553,6 +553,24 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(engine._get_contextual_anchor(), ('Exodus', '32', '4'))
         self.assertIsNone(engine._explicit_chapter_anchor_book)
 
+    def test_hindi_parser_preserves_numbered_english_books_and_verse_separator(self):
+        for spoken, expected in (
+            ('Second Corinthians chapter seven verse ten', '2 Corinthians 7:10'),
+            ('Second Timothy chapter four verse thirteen', '2 Timothy 4:13'),
+            ('Second Peter chapter three verse fifteen', '2 Peter 3:15'),
+            ('First John chapter three', '1 John 3'),
+        ):
+            with self.subTest(spoken=spoken):
+                self.assertEqual(engine.parse_hindi(spoken)[0], expected)
+
+    def test_invalid_explicit_chapter_does_not_mutate_active_context(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = '1 Kings', '21', '5'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = '1 Kings', '21', '5'
+        self.assertFalse(engine.detect_verse_hybrid(
+            'First Kings chapter twenty five', self.ctrl, parser=engine.parse_hindi))
+        self.assertEqual((engine.current_book, engine.current_chapter, engine.current_verse),
+                         ('1 Kings', '21', '5'))
+
     def test_recorded_job_time_phrase_remains_suppressed(self):
         text = 'When when my when my job is last last two years ago,'
         with patch.object(engine, 'normalize_numbers_only', engine.norm_hindi):

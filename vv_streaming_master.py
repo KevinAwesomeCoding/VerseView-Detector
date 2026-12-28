@@ -6772,6 +6772,12 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
             m_ch = re.search(r'\b(?:chapter|chap|ch)\s+(\d{1,3})\b', num_norm.lower())
             if m_ch:
                 proposed_chapter = m_ch.group(1)
+                _chapter_limit = BOOK_CHAPTER_COUNTS.get(current_book)
+                if not _chapter_limit or not 1 <= int(proposed_chapter) <= _chapter_limit:
+                    _delivery_event(None, f"{current_book} {proposed_chapter}", "CONTEXT", _safe_stream_role(),
+                                    "chapter_context", "SUPPRESSED", "Chapter is outside the book's valid range",
+                                    guard="chapter_range")
+                    proposed_chapter = None
                 # Issue 1 fix: Reject a chapter that is suspiciously lower than the session
                 # high-water mark for this book.  "chapter nine" in a Revelation 19 sermon
                 # is almost always a mishear of "chapter nineteen" — don't let a low chapter
@@ -6788,7 +6794,9 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                             _best_hw_chapter = max(_best_hw_chapter, int(k.split()[-1]))
                         except ValueError:
                             pass
-                if _best_hw_chapter > 0 and int(proposed_chapter) < _best_hw_chapter - 2:
+                if proposed_chapter is None:
+                    pass
+                elif _best_hw_chapter > 0 and int(proposed_chapter) < _best_hw_chapter - 2:
                     logger.warning(
                         f"⚠️ Chapter downgrade blocked: '{current_book} {proposed_chapter}' "
                         f"contradicts session high-water chapter {_best_hw_chapter} — "
@@ -7079,6 +7087,15 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                 if blocked_reason == "Reference is out of range" and ":" in verse:
                     return False
             if not is_blocked:
+                if ':' not in verse:
+                    _chapter_only = _chapter_parts(verse)
+                    _chapter_limit = BOOK_CHAPTER_COUNTS.get(_chapter_only[0]) if _chapter_only else None
+                    if (_chapter_only and
+                            (not _chapter_limit or not 1 <= int(_chapter_only[1]) <= _chapter_limit)):
+                        _delivery_event(candidate_id, verse, 'PARSER', _safe_stream_role(), 'parser_guard',
+                                        'SUPPRESSED', "Chapter is outside the book's valid range",
+                                        guard='chapter_range')
+                        return False
                 _explicit_chapter = _explicit_book_chapter(text, verse)
                 if _explicit_chapter and _chapter_pair_is_ambiguous(text, _explicit_chapter[1]):
                     _delivery_event(candidate_id, verse, 'PARSER', _safe_stream_role(), 'parser_guard',
