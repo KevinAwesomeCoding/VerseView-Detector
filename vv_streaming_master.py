@@ -48,7 +48,7 @@ except ImportError:
 
 from parse_reference_eng import (parse_references as parse_eng,
                                  normalize_numbers_only as norm_eng, resolve_book as resolve_book_eng,
-                                 set_spoken_numeral_mode)
+                                 set_spoken_numeral_mode, BOOK_CHAPTER_COUNTS)
 from parse_reference_hindi import parse_references as parse_hindi, normalize_numbers_only as norm_hindi
 from parse_reference_ml import (parse_references as parse_ml, normalize_numbers_only as norm_ml,
                                 BOOKS_ML, normalize_chillu, normalize_romanized_ml,
@@ -1253,6 +1253,22 @@ def _get_contextual_anchor() -> tuple:
     Logs the decision so operators can see why a particular anchor was chosen.
     """
     global _xref_anchor_book, _xref_anchor_chapter, _xref_anchor_verse, _xref_anchor_time
+    global _explicit_chapter_anchor_book, _explicit_chapter_anchor_chapter, _explicit_chapter_anchor_time
+
+    explicit_chapter_age = (time.time() - _explicit_chapter_anchor_time
+                            if _explicit_chapter_anchor_time else float('inf'))
+    if (_explicit_chapter_anchor_book and _explicit_chapter_anchor_chapter
+            and explicit_chapter_age < _XREF_ANCHOR_TTL):
+        logger.debug(
+            f"🎯 ANCHOR: using newer explicit chapter "
+            f"{_explicit_chapter_anchor_book} {_explicit_chapter_anchor_chapter} "
+            f"(age={explicit_chapter_age:.0f}s) over sermon/xref context"
+        )
+        return _explicit_chapter_anchor_book, _explicit_chapter_anchor_chapter, None
+    if _explicit_chapter_anchor_time and explicit_chapter_age >= _XREF_ANCHOR_TTL:
+        _explicit_chapter_anchor_book = None
+        _explicit_chapter_anchor_chapter = None
+        _explicit_chapter_anchor_time = 0.0
 
     xref_age = time.time() - _xref_anchor_time if _xref_anchor_time else float('inf')
     xref_active = (
@@ -2673,6 +2689,8 @@ def reset_desktop_memory():
     values = dict(full_sermon_transcript_secondary='', current_book=None, current_chapter=None, current_verse=None,
         _sermon_anchor_book=None, _sermon_anchor_chapter=None, _sermon_anchor_verse=None,
         _xref_anchor_book=None, _xref_anchor_chapter=None, _xref_anchor_verse=None, _xref_anchor_time=0.,
+        _explicit_chapter_anchor_book=None, _explicit_chapter_anchor_chapter=None,
+        _explicit_chapter_anchor_time=0.,
         _last_presented_book_chapter=None, _last_presented_time=0., _last_presented_verse_num=0,
         _last_presented_verse_book_chap='', _manual_context_set_time=0., _quarantine_transcript_offset=0,
         _advance_transcript_offset=0, _llm_last_key=None, _llm_last_time=0., _llm_last_dispatch_len=0,
@@ -2995,6 +3013,7 @@ def configure(
     global BRIDGE_READY_CALLBACK, BOT_BRIDGE_ENABLED
     global _sermon_anchor_book, _sermon_anchor_chapter, _sermon_anchor_verse
     global _xref_anchor_book, _xref_anchor_chapter, _xref_anchor_verse, _xref_anchor_time
+    global _explicit_chapter_anchor_book, _explicit_chapter_anchor_chapter, _explicit_chapter_anchor_time
     global DUAL_STT_ENABLED, SECONDARY_LANGUAGE, SECONDARY_PARSER
     global SECONDARY_DEEPGRAM_LANGUAGE, SECONDARY_DEEPGRAM_MODEL, SECONDARY_USE_SARVAM
     global _force_stopped, _stream_tasks, _stream_generations, _input_levels
@@ -3053,6 +3072,9 @@ def configure(
     _sermon_anchor_book    = None
     _sermon_anchor_chapter = None
     _sermon_anchor_verse   = None
+    _explicit_chapter_anchor_book = None
+    _explicit_chapter_anchor_chapter = None
+    _explicit_chapter_anchor_time = 0.0
     _xref_anchor_book    = None
     _xref_anchor_chapter = None
     _xref_anchor_verse   = None
@@ -3556,6 +3578,14 @@ _xref_anchor_chapter: str   = None
 _xref_anchor_verse:   str   = None
 _xref_anchor_time:    float = 0.0   # time.time() when xref anchor was last set
 
+# A spoken, explicitly named book+chapter is a short-lived contextual target.
+# Keep it distinct from the stable sermon anchor: this lets a new spoken chapter
+# supersede an older cross-reference overlay without treating every xref verse as
+# a sermon move.
+_explicit_chapter_anchor_book: str = None
+_explicit_chapter_anchor_chapter: str = None
+_explicit_chapter_anchor_time: float = 0.0
+
 _gui_app               = None   # injected by configure(); used by bot bridge for GUI refresh
 BOT_BRIDGE_ENABLED = True
 BRIDGE_READY_CALLBACK  = None   # called once the bot bridge starts successfully
@@ -3671,6 +3701,7 @@ def set_context(book: str, chapter: str, verse: str):
     global _manual_context_set_time, _last_presented_verse_num, _last_presented_verse_book_chap
     global _sermon_anchor_book, _sermon_anchor_chapter, _sermon_anchor_verse
     global _xref_anchor_book, _xref_anchor_chapter, _xref_anchor_verse, _xref_anchor_time
+    global _explicit_chapter_anchor_book, _explicit_chapter_anchor_chapter, _explicit_chapter_anchor_time
 
     # ── Normalise inputs ──────────────────────────────────────────────────────
     _book    = (book    or "").strip()
@@ -3721,6 +3752,9 @@ def set_context(book: str, chapter: str, verse: str):
     _xref_anchor_chapter = None
     _xref_anchor_verse   = None
     _xref_anchor_time    = 0.0
+    _explicit_chapter_anchor_book = None
+    _explicit_chapter_anchor_chapter = None
+    _explicit_chapter_anchor_time = 0.0
 
     # Reset the contextual floor so it is relative to the new manual position,
     # not whatever verse was last auto-presented.  If the caller sets Daniel 11:5,
@@ -3980,6 +4014,11 @@ def get_session_snapshot() -> dict:
             "chapter": _sermon_anchor_chapter,
             "verse":   _sermon_anchor_verse,
         },
+        "explicit_chapter_anchor": {
+            "book": _explicit_chapter_anchor_book,
+            "chapter": _explicit_chapter_anchor_chapter,
+            "timestamp": _explicit_chapter_anchor_time,
+        },
         # ── Pause/resume additions ────────────────────────────────────────────
         "stt_log":         session_log_stream.getvalue(),
         "discord_msg_id":  _discord_live_log._msg_id,
@@ -4001,6 +4040,7 @@ def restore_session_snapshot(data: dict) -> None:
     global full_sermon_transcript, full_sermon_transcript_secondary, verses_cited, _verse_history
     global current_book, current_chapter, current_verse
     global _sermon_anchor_book, _sermon_anchor_chapter, _sermon_anchor_verse
+    global _explicit_chapter_anchor_book, _explicit_chapter_anchor_chapter, _explicit_chapter_anchor_time
 
     full_sermon_transcript = data.get("transcript", "")
     full_sermon_transcript_secondary = data.get("transcript_secondary", "")
@@ -4011,6 +4051,10 @@ def restore_session_snapshot(data: dict) -> None:
     _sermon_anchor_book    = anchor.get("book")
     _sermon_anchor_chapter = anchor.get("chapter")
     _sermon_anchor_verse   = anchor.get("verse")
+    chapter_anchor = data.get("explicit_chapter_anchor", {})
+    _explicit_chapter_anchor_book = chapter_anchor.get("book")
+    _explicit_chapter_anchor_chapter = chapter_anchor.get("chapter")
+    _explicit_chapter_anchor_time = chapter_anchor.get("timestamp", 0.0)
 
     current_book    = data.get("current_book")    or _sermon_anchor_book
     current_chapter = data.get("current_chapter") or _sermon_anchor_chapter
@@ -5851,6 +5895,7 @@ class VerseController:
                 if len(parts) >= 2:
                     global _sermon_anchor_book, _sermon_anchor_chapter, _sermon_anchor_verse
                     global _xref_anchor_book, _xref_anchor_chapter, _xref_anchor_verse, _xref_anchor_time
+                    global _explicit_chapter_anchor_book, _explicit_chapter_anchor_chapter, _explicit_chapter_anchor_time
                     old_book_chapter = f"{current_book} {current_chapter}" if current_book and current_chapter else None
                     new_book    = " ".join(parts[:-1])
                     if ":" in parts[-1]:
@@ -5871,6 +5916,11 @@ class VerseController:
                         and new_book.lower() != _sermon_anchor_book.lower()
                     )
                     if _is_xref:
+                        # A later accepted full cross-reference supersedes any
+                        # older chapter-only navigation target.
+                        _explicit_chapter_anchor_book = None
+                        _explicit_chapter_anchor_chapter = None
+                        _explicit_chapter_anchor_time = 0.0
                         _xref_anchor_book    = new_book
                         _xref_anchor_chapter = new_chapter
                         _xref_anchor_verse   = new_verse_str
@@ -5895,6 +5945,9 @@ class VerseController:
                         _sermon_anchor_book    = new_book
                         _sermon_anchor_chapter = new_chapter
                         _sermon_anchor_verse   = new_verse_str
+                        _explicit_chapter_anchor_book = None
+                        _explicit_chapter_anchor_chapter = None
+                        _explicit_chapter_anchor_time = 0.0
                         # Clear stale xref anchor — sermon itself moved
                         _xref_anchor_book    = None
                         _xref_anchor_chapter = None
@@ -6067,6 +6120,63 @@ def _apply_book_context_if_mentioned(text: str) -> bool:
     current_verse   = None
     logger.info(f"📖 Book context set to: {book} (from '…book of {raw}…')")
     return True
+
+
+def _chapter_parts(ref: str):
+    """Return canonical book and chapter for either a chapter or full reference."""
+    if not isinstance(ref, str):
+        return None
+    parts = ref.split()
+    if len(parts) < 2:
+        return None
+    tail = parts[-1].split(':', 1)[0]
+    if not tail.isdigit():
+        return None
+    return ' '.join(parts[:-1]), tail
+
+
+def _chapter_pair_is_ambiguous(text: str, chapter: str) -> bool:
+    normalized = normalize_numbers_only(text or '').lower()
+    return bool(re.search(
+        rf'\b(?:chapter|chap|ch|अध्याय)\s+{re.escape(str(chapter))}\s+'
+        r'(?:and|or|to|through|thru|और|या)\s+\d{1,3}\b',
+        normalized, re.IGNORECASE,
+    ))
+
+
+def _explicit_book_chapter(text: str, ref: str):
+    """Return (book, chapter) only when speech explicitly names both and is valid."""
+    parsed = _chapter_parts(ref)
+    if not parsed:
+        return None
+    book, chapter = parsed
+    try:
+        max_chapter = BOOK_CHAPTER_COUNTS.get(book)
+        if not max_chapter or not 1 <= int(chapter) <= max_chapter:
+            return None
+    except (TypeError, ValueError):
+        return None
+    normalized = normalize_numbers_only(text or '').lower()
+    book_match = re.search(rf'(?<!\w){re.escape(book.lower())}(?!\w)', normalized)
+    if not book_match:
+        return None
+    cue = re.search(rf'\b(?:chapter|chap|ch|अध्याय)\s+{re.escape(chapter)}\b', normalized)
+    if not cue:
+        return None
+    if abs(book_match.start() - cue.start()) > 80:
+        return None
+    return book, chapter
+
+
+def _record_explicit_chapter_context(book: str, chapter: str, text: str, stream=None):
+    """Record a spoken chapter target separately from the sermon/xref anchors."""
+    global _explicit_chapter_anchor_book, _explicit_chapter_anchor_chapter, _explicit_chapter_anchor_time
+    _explicit_chapter_anchor_book = book
+    _explicit_chapter_anchor_chapter = chapter
+    _explicit_chapter_anchor_time = time.time()
+    _session_decision('context', 'UPDATED', 'Explicit spoken chapter selected for contextual verse requests',
+                      ref=f'{book} {chapter}', source='PARSER', stream=stream or _safe_stream_role(),
+                      evidence={'chapter_keyword': True, 'explicit_book': True})
 
 
 def _dedup_blocked(text: str, reason: str) -> bool:
@@ -6643,13 +6753,22 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
         # Bug 6: "X and Y" → "X:Y" in num_norm so Layer 2+ can detect spoken chapter:verse
         num_norm = re.sub(r'\b(\d{1,3})\s+and\s+(\d{1,3})\b', r'\1:\2', num_norm)
 
+        _active_parser = parser or PRIMARY_PARSER
+        text_for_parser = _strip_ordinal_occasions(text)
+        _preliminary_refs = _active_parser(text_for_parser)
+        _named_other_chapter = any(
+            (_chapter_ref := _explicit_book_chapter(text, ref))
+            and current_book and _chapter_ref[0].lower() != current_book.lower()
+            for ref in _preliminary_refs
+        )
+
         # Context helper — if we already know the book, allow "chapter 3" / "ch 3" to set
         # (or UPDATE) the chapter context.  Previously this only fired when current_chapter
         # was None, so a preacher saying "that's what happens in chapter 8" while the context
         # was still stuck on chapter 6 would never advance.
         # Bug 3 fix: run whenever current_book is set, regardless of whether current_chapter
         # already has a value.  A safety check prevents nonsensical backward jumps.
-        if current_book:
+        if current_book and not _named_other_chapter:
             m_ch = re.search(r'\b(?:chapter|chap|ch)\s+(\d{1,3})\b', num_norm.lower())
             if m_ch:
                 proposed_chapter = m_ch.group(1)
@@ -6727,9 +6846,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                 is_multi_verse_list = True
 
         # Bug Fix 2B: strip ordinal-occasion phrases before re-parsing
-        text_for_parser = _strip_ordinal_occasions(text)
-        _active_parser = parser or PRIMARY_PARSER
-        refs = [] if is_multi_verse_list else _active_parser(text_for_parser)
+        refs = [] if is_multi_verse_list else _preliminary_refs
         if refs:
             verse      = refs[0]
             candidate_id = _delivery_candidate(
@@ -6962,8 +7079,17 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                 if blocked_reason == "Reference is out of range" and ":" in verse:
                     return False
             if not is_blocked:
+                _explicit_chapter = _explicit_book_chapter(text, verse)
+                if _explicit_chapter and _chapter_pair_is_ambiguous(text, _explicit_chapter[1]):
+                    _delivery_event(candidate_id, verse, 'PARSER', _safe_stream_role(), 'parser_guard',
+                                    'SUPPRESSED', 'Spoken chapter choices are ambiguous',
+                                    guard='ambiguous_chapter_choices')
+                    return False
                 logger.info(f"🔍 PARSER: {verse} ({int(confidence*100)}% Acc)")
                 deliver_verse(verse, controller, bypass_cooldown=False, confidence=confidence, source="PARSER", candidate_id=candidate_id)
+                if _explicit_chapter and ':' not in verse:
+                    _record_explicit_chapter_context(*_explicit_chapter, text=text,
+                                                     stream=_safe_stream_role())
                 _last_explicit_ref_time = time.time()
                 trigger_onwards_if_needed(verse, text)
                 if ":" in verse:

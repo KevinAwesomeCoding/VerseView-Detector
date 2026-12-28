@@ -69,6 +69,10 @@ class DeliveryTests(unittest.TestCase):
         engine.verses_cited.clear()
         engine.current_book = engine.current_chapter = engine.current_verse = None
         engine._sermon_anchor_book = engine._sermon_anchor_chapter = engine._sermon_anchor_verse = None
+        engine._xref_anchor_book = engine._xref_anchor_chapter = engine._xref_anchor_verse = None
+        engine._xref_anchor_time = 0.0
+        engine._explicit_chapter_anchor_book = engine._explicit_chapter_anchor_chapter = None
+        engine._explicit_chapter_anchor_time = 0.0
         engine._manual_context_set_time = 0
         engine._shutdown_flag.clear()
         engine._queue_semantic_in_flight = engine._vtc_semantic_in_flight = False
@@ -509,6 +513,45 @@ class DeliveryTests(unittest.TestCase):
                 engine._delivery_events.clear()
                 self.assertTrue(engine._detect_explicit_reference(text, ctrl, parser=engine.parse_eng))
                 self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], expected)
+
+    def test_new_explicit_chapter_supersedes_older_xref_and_sermon_anchor(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Exodus', '32', '4'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'Exodus', '32', '4'
+        engine._xref_anchor_book, engine._xref_anchor_chapter, engine._xref_anchor_verse = 'Ruth', '1', '1'
+        engine._xref_anchor_time = 999.0
+        ctrl = self.controller()
+        with patch.object(engine.time, 'time', return_value=1000.0):
+            self.assertTrue(engine.detect_verse_hybrid(
+                'Turn to Jeremiah chapter thirty nine', ctrl, parser=engine.parse_eng))
+            self.assertEqual((engine.current_book, engine.current_chapter), ('Jeremiah', '39'))
+            self.assertTrue(engine.detect_verse_hybrid(
+                'Later, we see in verse fifteen, when Jeremiah had been confined to the courtyard',
+                ctrl, parser=engine.parse_eng))
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], 'Jeremiah 39:15')
+
+    def test_ambiguous_chapter_pair_does_not_change_context(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Exodus', '32', '4'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'Exodus', '32', '4'
+        ctrl = self.controller()
+        self.assertFalse(engine.detect_verse_hybrid('Acts chapter ten and eleven', ctrl, parser=engine.parse_eng))
+        self.assertEqual((engine.current_book, engine.current_chapter), ('Exodus', '32'))
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+
+    def test_accepted_sermon_return_clears_explicit_chapter_overlay(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Jeremiah', '39', None
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'Exodus', '32', '4'
+        engine._explicit_chapter_anchor_book, engine._explicit_chapter_anchor_chapter = 'Jeremiah', '39'
+        engine._explicit_chapter_anchor_time = 999.0
+        self.assertTrue(engine.deliver_verse('Exodus 32:5', self.ctrl, source='FAST-PATH'))
+        self.assertEqual(engine._get_contextual_anchor(), ('Exodus', '32', '5'))
+
+    def test_explicit_chapter_context_expires_after_cross_reference_window(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Exodus', '32', '4'
+        engine._explicit_chapter_anchor_book, engine._explicit_chapter_anchor_chapter = 'Jeremiah', '39'
+        engine._explicit_chapter_anchor_time = 880.0
+        with patch.object(engine.time, 'time', return_value=1000.0):
+            self.assertEqual(engine._get_contextual_anchor(), ('Exodus', '32', '4'))
+        self.assertIsNone(engine._explicit_chapter_anchor_book)
 
     def test_recorded_job_time_phrase_remains_suppressed(self):
         text = 'When when my when my job is last last two years ago,'
