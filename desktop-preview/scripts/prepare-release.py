@@ -1,4 +1,4 @@
-"""Stage only the three verified native packages for an automated beta release."""
+"""Stage only the three verified native packages for an automated stable release."""
 import argparse
 import hashlib
 import json
@@ -16,10 +16,18 @@ EXPECTED = set(DOWNLOAD_NAMES)
 
 def changes_since_previous_release(repo):
     try:
-        tag = subprocess.run(
-            ['git', 'describe', '--tags', '--match', 'desktop-beta-*', '--abbrev=0'],
-            cwd=repo, capture_output=True, text=True, check=True, timeout=10,
-        ).stdout.strip()
+        try:
+            tag = subprocess.run(
+                ['git', 'describe', '--tags', '--match', 'v[0-9]*', '--abbrev=0'],
+                cwd=repo, capture_output=True, text=True, check=True, timeout=10,
+            ).stdout.strip()
+        except subprocess.CalledProcessError:
+            # The first stable release should include changes since the most
+            # recent published beta without changing that historical release.
+            tag = subprocess.run(
+                ['git', 'describe', '--tags', '--match', 'desktop-beta-*', '--abbrev=0'],
+                cwd=repo, capture_output=True, text=True, check=True, timeout=10,
+            ).stdout.strip()
         subjects = subprocess.run(
             ['git', 'log', '--first-parent', '--format=%s', f'{tag}..HEAD'],
             cwd=repo, capture_output=True, text=True, check=True, timeout=10,
@@ -38,9 +46,9 @@ def release_notes(checksums, source_commit=None, changes=()):
         f"| Mac with Apple Silicon (M-series) | `{DOWNLOAD_NAMES[('darwin', 'arm64')]}` |",
         f"| Mac with an Intel processor | `{DOWNLOAD_NAMES[('darwin', 'x64')]}` |", '',
         'Mac: extract the ZIP and move VerseView Detector.app to Applications. Windows: run Setup.exe to install for your user.', '',
-        '**Beta:** final native visual checks and real microphone/STT-to-visible-VerseVIEW acceptance',
+        '**Stable release:** automated native package verification passed. Final native visual checks and real microphone/STT-to-visible-VerseVIEW acceptance',
         'are deferred by the owner for later testing. Native Windows, Intel Mac and Apple Silicon build checks run before publication.',
-        'Paid publisher signing/notarization is intentionally omitted. The original intermittent delivery incident remains unresolved.', '',
+        'Physical display output is not established by browser command acceptance. Paid publisher signing/notarization is intentionally omitted.', '',
         "## What's new", '',
         *([f'- {change}' for change in changes] if changes else ['Detailed changes are available in the full changelog.']), '',
         '<details>', '<summary>Technical details and SHA256 checksums</summary>', '',
@@ -104,4 +112,4 @@ if __name__ == '__main__':
     parser.add_argument('--source-commit')
     args = parser.parse_args()
     count = prepare_artifacts(args.artifacts, args.output, args.source_commit)
-    print(f'Verified and staged {count} native packages for the beta release.')
+    print(f'Verified and staged {count} native packages for the stable release.')

@@ -136,7 +136,7 @@ let quitting = false;
 let availableUpdate = null;
 let updateBusy = false;
 let updateState = { phase: 'idle' };
-const updateChannel = 'all'; // Newest verified compatible stable or prerelease.
+const updateChannel = 'stable'; // Only verified, non-prerelease releases reach installed users.
 function publishUpdate(value) {
   updateState = value;
   if (window && !window.isDestroyed()) window.webContents.send('preview:update-changed', value);

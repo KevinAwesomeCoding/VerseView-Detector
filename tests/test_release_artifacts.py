@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('release_artifacts', Path(__file__).resolve().parents[1] / 'desktop-preview/scripts/prepare-release.py')
 release = importlib.util.module_from_spec(spec)
@@ -45,11 +46,35 @@ class ReleaseArtifactsTests(unittest.TestCase):
         self.assertEqual({p.name for p in self.output.iterdir()}, set(release.DOWNLOAD_NAMES.values()) | {'release-notes.md'})
         notes = (self.output / 'release-notes.md').read_text()
         self.assertIn('<details>', notes)
+        self.assertIn('Stable release', notes)
+        self.assertIn('real microphone/STT-to-visible-VerseVIEW acceptance', notes)
         for report in self.reports:
             data = json.loads(report.read_text())
             name = release.DOWNLOAD_NAMES[(data['platform'], data['arch'])]
             self.assertEqual(hashlib.sha256((self.output / name).read_bytes()).hexdigest(), data['sha256'])
             self.assertIn(data['sha256'] + '  ' + name, notes)
+
+    def test_change_summary_prefers_latest_stable_tag(self):
+        def run(args, **_kwargs):
+            if args[:3] == ['git', 'describe', '--tags']:
+                return type('Result', (), {'stdout': 'v0.15.1\n'})()
+            return type('Result', (), {'stdout': 'current stable candidate\n'})()
+        with patch.object(release.subprocess, 'run', side_effect=run) as mocked:
+            self.assertEqual(release.changes_since_previous_release(self.root), ['current stable candidate'])
+        self.assertEqual(mocked.call_args_list[0].args[0][4], 'v[0-9]*')
+        self.assertIn('v0.15.1..HEAD', mocked.call_args_list[1].args[0])
+
+    def test_first_stable_change_summary_falls_back_to_latest_beta(self):
+        def run(args, **_kwargs):
+            if args[:3] == ['git', 'describe', '--tags'] and args[4] == 'v[0-9]*':
+                raise release.subprocess.CalledProcessError(128, args)
+            if args[:3] == ['git', 'describe', '--tags']:
+                return type('Result', (), {'stdout': 'desktop-beta-259-1\n'})()
+            return type('Result', (), {'stdout': 'focused detector release\n'})()
+        with patch.object(release.subprocess, 'run', side_effect=run) as mocked:
+            self.assertEqual(release.changes_since_previous_release(self.root), ['focused detector release'])
+        self.assertEqual(mocked.call_args_list[1].args[0][4], 'desktop-beta-*')
+        self.assertIn('desktop-beta-259-1..HEAD', mocked.call_args_list[2].args[0])
 
     def test_missing_platform_cannot_publish(self):
         self.reports[0].unlink(); self.rejected()

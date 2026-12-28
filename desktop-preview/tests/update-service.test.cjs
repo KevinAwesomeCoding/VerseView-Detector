@@ -26,6 +26,13 @@ test('selects the newest compatible release with a published checksum and differ
   assert.equal(checksum(`${digest}  ${name}`, name), digest);
 });
 
+test('stable channel ignores prereleases even when a newer beta is available', () => {
+  const stable = release({ prerelease: false, tag_name: 'v0.16.0', published_at: '2026-10-23T12:00:00Z' });
+  const newerBeta = release({ tag_name: 'desktop-beta-260-1', published_at: '2026-10-24T12:00:00Z' });
+  assert.equal(candidate([newerBeta, stable], { ...context, channel: 'stable' })?.tag, 'v0.16.0');
+  assert.equal(candidate([newerBeta], { ...context, channel: 'stable' }), null);
+});
+
 test('selects only the matching Intel Mac or Windows installer asset', () => {
   for (const [platform, arch, assetName] of [
     ['darwin', 'x64', 'VerseView-Detector-Mac-Intel.zip'],

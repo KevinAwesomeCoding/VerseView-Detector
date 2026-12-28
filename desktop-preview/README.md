@@ -344,13 +344,14 @@ Electron app with its frozen Python backend on Windows x64, Mac ARM64 and Mac In
 The reusable workflow can also be run manually without publishing.
 
 After all three platforms pass, the main workflow verifies the extracted-runtime
-reports and archive checksums again, then automatically publishes a **GitHub beta
-release** containing three clearly named native app packages. SHA256 checksums
+reports and archive checksums again, then automatically publishes a **GitHub stable
+release** for the version in `package.json`, containing three clearly named native app packages. SHA256 checksums
 are in a collapsed section of the release notes; technical reports stay in Actions
 artifacts instead of cluttering the app download list.
-A missing, failed or corrupt package prevents publishing. Beta releases do not
-replace the existing stable release. These remain preview builds; production
-signing/notarization and the remaining physical acceptance gates are incomplete.
+A missing, failed or corrupt package prevents publishing. Existing version tags are
+never replaced; bump `package.json` before another stable release. The updater selects
+stable releases only. Experimental builds may use prerelease tags outside this workflow.
+Production signing/notarization and the remaining physical acceptance gates are incomplete.
 Uncommitted local changes are not included in GitHub builds.
 Other architectures can be selected explicitly:
 
@@ -365,7 +366,7 @@ frontend, local icons/licenses, runtime manifest, and build record are packaged;
 native builds additionally include the frozen companion outside `app.asar`.
 Credentials, production settings and test files are excluded from the runtime.
 Mac builds made on Mac receive verified local ad-hoc test signatures. Windows
-builds are unsigned. Downloads remain beta software.
+builds are unsigned. See release notes for completed checks and platform limits.
 
 The consumer Mac ZIP contains only `VerseView Detector.app`; required licenses
 and build metadata stay inside the bundle. Extract it and move it to Applications

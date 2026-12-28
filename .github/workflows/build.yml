@@ -1,6 +1,6 @@
 name: Build VerseView Detector
 
-# Every main push builds the current desktop app and publishes a verified beta.
+# Every main push builds the current desktop app and publishes a verified stable release.
 on:
   push:
     branches: [main]
@@ -19,7 +19,7 @@ jobs:
     uses: ./.github/workflows/desktop-preview.yml
 
   release:
-    name: Publish desktop beta
+    name: Publish desktop stable release
     needs: desktop
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -38,14 +38,29 @@ jobs:
           path: ./artifacts
       - name: Verify and stage all three native downloads
         run: python desktop-preview/scripts/prepare-release.py --artifacts ./artifacts --output ./release --source-commit "${{ github.sha }}"
-      - name: Publish beta downloads
+      - name: Read stable version
+        id: version
+        shell: bash
+        run: |
+          VERSION=$(node -p 'require("./desktop-preview/package.json").version')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Refuse to replace an existing stable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "v${VERSION}" >/dev/null 2>&1 || git ls-remote --tags origin "refs/tags/v${VERSION}" | grep -q .; then
+            echo "Stable tag or release v${VERSION} already exists; bump desktop-preview/package.json before publishing." >&2
+            exit 1
+          fi
+      - name: Publish stable downloads
         uses: softprops/action-gh-release@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: desktop-beta-${{ github.run_number }}-${{ github.run_attempt }}
-          name: VerseView Detector Beta ${{ github.run_number }}.${{ github.run_attempt }}
-          prerelease: true
-          make_latest: false
+          tag_name: v${{ steps.version.outputs.version }}
+          name: VerseView Detector ${{ steps.version.outputs.version }}
+          prerelease: false
+          make_latest: true
           fail_on_unmatched_files: true
           generate_release_notes: true
           body_path: ./release/release-notes.md
