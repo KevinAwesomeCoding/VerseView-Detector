@@ -102,7 +102,8 @@ class DeliveryTests(unittest.TestCase):
         old = (engine.ONWARDS_PROVIDER, engine.ONWARDS_FREEPI_TERMS_REVIEWED,
                engine.ONWARDS_FREEPI_EXTERNAL_CONSENT, engine.ONWARDS_FREEPI_USE_BASIS,
                engine.ONWARDS_FREEPI_PROBE_OK, engine.ONWARDS_FREEPI_API_KEY,
-               engine.ONWARDS_MODEL, engine.ONWARDS_TIMEOUT, engine.ONWARDS_INSTRUCTIONS)
+               engine.ONWARDS_MODEL, engine.ONWARDS_TIMEOUT, engine.ONWARDS_INSTRUCTIONS,
+               engine.ONWARDS_FREEPI_AUTHORIZATION_REF)
         self.addCleanup(lambda: (
             setattr(engine, 'ONWARDS_PROVIDER', old[0]),
             setattr(engine, 'ONWARDS_FREEPI_TERMS_REVIEWED', old[1]),
@@ -112,7 +113,8 @@ class DeliveryTests(unittest.TestCase):
             setattr(engine, 'ONWARDS_FREEPI_API_KEY', old[5]),
             setattr(engine, 'ONWARDS_MODEL', old[6]),
             setattr(engine, 'ONWARDS_TIMEOUT', old[7]),
-            setattr(engine, 'ONWARDS_INSTRUCTIONS', old[8])))
+            setattr(engine, 'ONWARDS_INSTRUCTIONS', old[8]),
+            setattr(engine, 'ONWARDS_FREEPI_AUTHORIZATION_REF', old[9])))
         engine.ONWARDS_PROVIDER = 'freepi'
         engine.ONWARDS_FREEPI_TERMS_REVIEWED = True
         engine.ONWARDS_FREEPI_EXTERNAL_CONSENT = True
@@ -125,6 +127,16 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(engine._onwards_freepi_ready())
         engine.ONWARDS_FREEPI_PROBE_OK = True
         self.assertTrue(engine._onwards_freepi_ready())
+        engine.ONWARDS_FREEPI_USE_BASIS = 'written_authorization'
+        engine.ONWARDS_FREEPI_AUTHORIZATION_REF = ''
+        self.assertFalse(engine._onwards_freepi_ready())
+        self.assertFalse(engine.test_onwards_provider_connection('freepi', {
+            'onwards_freepi_terms_reviewed': True, 'onwards_freepi_external_consent': True,
+            'onwards_freepi_use_basis': 'written_authorization', 'onwards_freepi_authorization_ref': '',
+            'onwards_freepi_api_key': 'synthetic-test-key'})[0])
+        engine.ONWARDS_FREEPI_AUTHORIZATION_REF = 'Agreement 2026-01'
+        self.assertTrue(engine._onwards_freepi_ready())
+        engine.ONWARDS_FREEPI_USE_BASIS = 'personal'
         with patch('onwards_ai.openai_completion', return_value='Please agree to continue'):
             self.assertIsNone(engine._onwards_model_result(
                 'John 3:16', 'current words', 'John 3:17', 'next words', 'fresh spoken words'))

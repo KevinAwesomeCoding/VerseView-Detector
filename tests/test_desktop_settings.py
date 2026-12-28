@@ -112,10 +112,16 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.settings.snapshot()['values']['onwards_provider'],'custom')
         with self.assertRaises(SettingsError):
             self.settings.save(self.settings.snapshot()['revision'],{'onwards_provider':'freepi'})
+        with self.assertRaises(SettingsError):
+            self.settings.save(self.settings.snapshot()['revision'],{'onwards_provider':'freepi',
+                'onwards_freepi_terms_reviewed':True,'onwards_freepi_external_consent':True,
+                'onwards_freepi_use_basis':'written_authorization'})
         self.settings.save(self.settings.snapshot()['revision'],{'onwards_provider':'freepi',
             'onwards_freepi_terms_reviewed':True,'onwards_freepi_external_consent':True,
-            'onwards_freepi_use_basis':'written_authorization'})
+            'onwards_freepi_use_basis':'written_authorization',
+            'onwards_freepi_authorization_ref':'Agreement 2026-01'})
         self.assertEqual(self.settings.snapshot()['values']['onwards_provider'],'freepi')
+        self.assertEqual(self.settings.snapshot()['values']['onwards_freepi_authorization_ref'],'Agreement 2026-01')
         self.assertNotIn('onwards_freepi_api_key',str(self.settings.snapshot()))
 
     def test_auto_clear_defaults_on_and_saves_delay(self):

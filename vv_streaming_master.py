@@ -2960,7 +2960,7 @@ def configure(
     onwards_max_requests=180, onwards_instructions="", onwards_deepseek_api_key="",
     onwards_freepi_api_key="", onwards_custom_api_key="",
     onwards_freepi_terms_reviewed=False, onwards_freepi_external_consent=False,
-    onwards_freepi_use_basis="unset",
+    onwards_freepi_use_basis="unset", onwards_freepi_authorization_ref="",
     # ── Local LLM (Ollama) — all optional, all default to today's behaviour ──
     local_llm_enabled=False,
     local_llm_endpoint="",          # blank → derived from host/port below
@@ -3024,6 +3024,7 @@ def configure(
     global ONWARDS_INSTRUCTIONS, ONWARDS_DEEPSEEK_API_KEY, ONWARDS_FREEPI_API_KEY
     global ONWARDS_CUSTOM_API_KEY, ONWARDS_FREEPI_TERMS_REVIEWED
     global ONWARDS_FREEPI_EXTERNAL_CONSENT, ONWARDS_FREEPI_USE_BASIS
+    global ONWARDS_FREEPI_AUTHORIZATION_REF
     global ONWARDS_FREEPI_PROBE_OK, _ONWARDS_PROBE_FINGERPRINT
     global _onwards_pending_streams, _onwards_stream_offsets, _onwards_total_requests
     global _onwards_request_times, _onwards_accepted_count
@@ -3049,6 +3050,9 @@ def configure(
     ONWARDS_FREEPI_TERMS_REVIEWED = onwards_freepi_terms_reviewed is True
     ONWARDS_FREEPI_EXTERNAL_CONSENT = onwards_freepi_external_consent is True
     ONWARDS_FREEPI_USE_BASIS = onwards_freepi_use_basis if onwards_freepi_use_basis in ('personal', 'written_authorization') else 'unset'
+    ONWARDS_FREEPI_AUTHORIZATION_REF = re.sub(r'[\x00-\x1f\x7f]', '', str(onwards_freepi_authorization_ref or ''))[:240].strip()
+    if ONWARDS_FREEPI_USE_BASIS == 'written_authorization' and not ONWARDS_FREEPI_AUTHORIZATION_REF:
+        ONWARDS_FREEPI_USE_BASIS = 'unset'
     ONWARDS_FREEPI_PROBE_OK = bool(_ONWARDS_PROBE_FINGERPRINT and _ONWARDS_PROBE_FINGERPRINT == _onwards_probe_fingerprint('freepi', {
         'onwards_freepi_api_key': ONWARDS_FREEPI_API_KEY, 'onwards_model': ONWARDS_MODEL,
         'onwards_timeout': ONWARDS_TIMEOUT}))
@@ -4296,6 +4300,7 @@ ONWARDS_CUSTOM_API_KEY = ''
 ONWARDS_FREEPI_TERMS_REVIEWED = False
 ONWARDS_FREEPI_EXTERNAL_CONSENT = False
 ONWARDS_FREEPI_USE_BASIS = 'unset'
+ONWARDS_FREEPI_AUTHORIZATION_REF = ''
 ONWARDS_FREEPI_PROBE_OK = False
 _ONWARDS_PROBE_FINGERPRINT = ''
 
@@ -4613,9 +4618,10 @@ def _onwards_model_result(current_ref, current_text, next_ref, next_text, excerp
 
 
 def _onwards_freepi_ready():
+    authorized = (ONWARDS_FREEPI_USE_BASIS == 'personal'
+                  or (ONWARDS_FREEPI_USE_BASIS == 'written_authorization' and bool(ONWARDS_FREEPI_AUTHORIZATION_REF)))
     return bool(ONWARDS_FREEPI_TERMS_REVIEWED and ONWARDS_FREEPI_EXTERNAL_CONSENT
-                and ONWARDS_FREEPI_USE_BASIS in ('personal', 'written_authorization')
-                and ONWARDS_FREEPI_PROBE_OK and ONWARDS_FREEPI_API_KEY)
+                and authorized and ONWARDS_FREEPI_PROBE_OK and ONWARDS_FREEPI_API_KEY)
 
 
 def _disable_onwards_freepi(reason):
@@ -4654,9 +4660,11 @@ def test_onwards_provider_connection(provider=None, values=None):
     if provider == 'deepseek':
         base, key, model = 'https://api.deepseek.com', values.get('onwards_deepseek_api_key', ONWARDS_DEEPSEEK_API_KEY), values.get('onwards_model') or ONWARDS_MODEL or 'deepseek-flash'
     elif provider == 'freepi':
+        use_basis = values.get('onwards_freepi_use_basis')
         if not (values.get('onwards_freepi_terms_reviewed') is True
                 and values.get('onwards_freepi_external_consent') is True
-                and values.get('onwards_freepi_use_basis') in ('personal', 'written_authorization')):
+                and use_basis in ('personal', 'written_authorization')
+                and (use_basis == 'personal' or str(values.get('onwards_freepi_authorization_ref') or '').strip())):
             return False, 'Freepi test skipped: review the terms, complete any required consent directly with Freepi, and confirm eligible key use first.'
         base, key, model = 'https://inference.freepi.ai/v1', values.get('onwards_freepi_api_key', ONWARDS_FREEPI_API_KEY), values.get('onwards_model') or 'deepseek-v4.1-flash'
     elif provider == 'custom':

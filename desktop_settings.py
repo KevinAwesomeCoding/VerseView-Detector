@@ -220,6 +220,10 @@ def validate_changes(changes, current, devices):
             and result.get('onwards_freepi_external_consent') is True
             and result.get('onwards_freepi_use_basis') in ('personal', 'written_authorization')):
         raise SettingsError('Freepi stays unavailable until its terms are reviewed, consent is completed outside VerseView, and the API key use basis is confirmed.')
+    if (result.get('onwards_provider') == 'freepi'
+            and result.get('onwards_freepi_use_basis') == 'written_authorization'
+            and not str(result.get('onwards_freepi_authorization_ref') or '').strip()):
+        raise SettingsError('Prior written authorization for church or organizational Freepi use needs a written agreement reference.')
     returned = set(changes) | ({'mic_device_key'} if 'mic_index' in changes else set())
     if 'mic_device_key' in changes and result['mic_device_key'] == 'system-default': returned.add('mic_index')
     return {key: result[key] for key in returned}

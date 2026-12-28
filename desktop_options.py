@@ -14,7 +14,7 @@ KEYS = ('atem_enabled','atem_ip','atem_key_duration','local_whisper_endpoint','l
         'onwards_mode','onwards_provider','onwards_model','onwards_endpoint','onwards_transcript_preference',
         'onwards_interval','onwards_timeout','onwards_max_advances','onwards_requests_per_minute',
         'onwards_max_requests','onwards_instructions','onwards_freepi_terms_reviewed',
-        'onwards_freepi_external_consent','onwards_freepi_use_basis',
+        'onwards_freepi_external_consent','onwards_freepi_use_basis','onwards_freepi_authorization_ref',
         'live_points_llm_enabled','live_points_prompt','llm_enabled','rate','chunk','cooldown','dedup_window',
         'silence_timeout','aai_turn_cutoff','gcp_interim_flush','vv_guild_id')
 DEFAULTS = {k: settings.DEFAULTS.get(k, '') for k in KEYS}
@@ -42,6 +42,7 @@ def valid(key, v):
     if key == 'onwards_transcript_preference': return isinstance(v,str) and v in ('english_preferred','primary_only','either')
     if key in ('onwards_freepi_terms_reviewed','onwards_freepi_external_consent'): return type(v) is bool
     if key == 'onwards_freepi_use_basis': return isinstance(v,str) and v in ('unset','personal','written_authorization')
+    if key == 'onwards_freepi_authorization_ref': return isinstance(v,str) and len(v)<=240 and not re.search(r'[\x00-\x1f\x7f]',v)
     if key == 'onwards_endpoint':
         from onwards_ai import valid_endpoint
         return isinstance(v,str) and (not v or valid_endpoint(v))

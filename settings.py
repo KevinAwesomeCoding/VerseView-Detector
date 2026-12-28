@@ -111,6 +111,7 @@ DEFAULTS = {
     "onwards_freepi_terms_reviewed":   False,
     "onwards_freepi_external_consent": False,
     "onwards_freepi_use_basis":        "unset",  # unset | personal | written_authorization
+"onwards_freepi_authorization_ref": "",      # written authorization reference; required for organizational use
     # ── Local LLM (Ollama) — opt-in, per-role; OFF by default ──
     # Master toggle OFF means the app behaves exactly as it always has: no local
     # client is built, no local endpoint is contacted, and every LLM role stays

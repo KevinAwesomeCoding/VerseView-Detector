@@ -90,7 +90,8 @@ test('watcher settings expose setup while Off and strictly bound developer tunin
 test('AI ONWARDS continuation fields are typed, bounded and keep credentials outside settings',()=>{
  const patch={onwards_mode:'auto',onwards_provider:'deepseek',onwards_model:'deepseek-flash',onwards_transcript_preference:'english_preferred',onwards_interval:3,onwards_timeout:60,onwards_max_advances:40,onwards_requests_per_minute:10,onwards_max_requests:180,onwards_instructions:'Prefer clear readings.'};
  assert.deepEqual(policy.validatePatch(patch),patch);
- for(const value of [{onwards_mode:'always'},{onwards_provider:'fallback'},{onwards_timeout:91},{onwards_interval:.5},{onwards_instructions:'x'.repeat(2001)},{onwards_endpoint:'http://public.example/v1'},{onwards_deepseek_api_key:'secret'}])assert.throws(()=>policy.validatePatch(value));
+ for(const value of [{onwards_mode:'always'},{onwards_provider:'fallback'},{onwards_timeout:91},{onwards_interval:.5},{onwards_instructions:'x'.repeat(2001)},{onwards_endpoint:'http://public.example/v1'},{onwards_deepseek_api_key:'secret'},{onwards_freepi_authorization_ref:'x'.repeat(241)},{onwards_freepi_authorization_ref:'bad\nref'}])assert.throws(()=>policy.validatePatch(value));
+ assert.equal(policy.validatePatch({onwards_freepi_authorization_ref:'Agreement 2026-01'}).onwards_freepi_authorization_ref,'Agreement 2026-01');
  const packet=policy.decode({revision:'a'.repeat(32),devices:[],values:{...values,onwards_mode:'auto',onwards_provider:'deepseek',onwards_deepseek_api_key:'PRIVATE'}});
- assert.equal(packet.values.onwards_provider,'deepseek');assert.equal(JSON.stringify(packet).includes('PRIVATE'),false);
+ assert.equal(packet.values.onwards_provider,'deepseek');assert.equal(packet.values.onwards_freepi_authorization_ref,'');assert.equal(JSON.stringify(packet).includes('PRIVATE'),false);
 });
