@@ -7266,7 +7266,11 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
             if m:
                 candidate = m.group(1)
                 is_valid  = False
-                if len(text.split()) <= 2:
+                # A number plus another word is ordinary speech as often as it
+                # is a verse target ("two tablets", "two thousand"). Keep a
+                # bare numeric jump limited to a single-number utterance; all
+                # longer phrases need a verse/reading/navigation cue above.
+                if len(text.split()) == 1:
                     is_valid = True
                 elif re.search(r'\b(?:v|vs)\s+' + candidate + r'\b', text_lower):
                     is_valid = True
@@ -7354,11 +7358,24 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                             "members", "steps", "ways", "items", "chapters", "churches",
                         }
                         _seq_nearby = {w.lower().rstrip(".,!?;:") for w in _seq_after[:3]}
+                        _number_start, _number_end = m_num.span(1)
+                        _seq_window = num_norm[max(0, _number_start - 32):min(len(num_norm), _number_end + 32)]
+                        _navigation_evidence = bool(re.search(
+                            rf'(?:\b(?:verse|verses|v)\s+{re.escape(candidate)}\b'
+                            rf'|\b{re.escape(candidate)}\s+(?:verse|verses)\b'
+                            rf'|\b(?:next|go\s+to|turn\s+to|read|move\s+to|look\s+at)\s+'
+                            rf'(?:the\s+)?(?:verse\s+)?{re.escape(candidate)}\b)',
+                            _seq_window, re.IGNORECASE))
                         if _seq_nearby & _SEQ_BLOCKERS:
                             logger.debug(
                                 f"🚫 SEQUENTIAL suppressed: '{candidate}' followed by "
                                 f"quantity word in '{text[:60]}'"
                             )
+                        elif not _navigation_evidence:
+                            _delivery_event(None, f"{_ctx_book} {_ctx_chapter}:{candidate}", "CONTEXT",
+                                            _safe_stream_role(), "sequential_guard", "SUPPRESSED",
+                                            "Next number lacks nearby verse navigation evidence",
+                                            guard="sequential_navigation_evidence")
                         else:
                             ref = f"{_ctx_book} {_ctx_chapter}:{candidate}"
                             logger.info(f"🔍 SEQUENTIAL: {ref} ({int(confidence*100)}% Acc)")

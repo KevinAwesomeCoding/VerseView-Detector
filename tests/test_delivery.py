@@ -587,6 +587,20 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(engine.detect_verse_hybrid(spoken, self.ctrl, parser=lambda _text: ['Ruth 1']))
         self.assertFalse(self.events('COMMAND_ACCEPTED'))
 
+    def test_plain_quantities_do_not_jump_to_active_chapter_verse(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Exodus', '32', '1'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'Exodus', '32', '1'
+        for spoken in ('two tablets', 'Point number two', 'two colors', 'two sorrows', 'two thousand'):
+            with self.subTest(spoken=spoken):
+                self.assertFalse(engine.detect_verse_hybrid(spoken, self.ctrl, parser=engine.parse_hindi))
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+
+    def test_sequential_verse_still_requires_and_accepts_local_navigation_evidence(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Exodus', '32', '1'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'Exodus', '32', '1'
+        self.assertTrue(engine.detect_verse_hybrid('go to verse two', self.ctrl, parser=engine.parse_eng))
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], 'Exodus 32:2')
+
     def test_recorded_job_time_phrase_remains_suppressed(self):
         text = 'When when my when my job is last last two years ago,'
         with patch.object(engine, 'normalize_numbers_only', engine.norm_hindi):
