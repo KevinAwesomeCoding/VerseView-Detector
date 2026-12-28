@@ -696,7 +696,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(self.events('COMMAND_ACCEPTED'))
         self.assertEqual(engine.current_chapter, '3')
 
-    def test_chapter_only_never_resumes_remembered_verse_even_when_repeated(self):
+    def test_redundant_chapter_only_echo_preserves_accepted_verse(self):
         engine._session_verse_high_water['John 3'] = 18
         engine.REQUIRE_VERIFY = True
         phrases = ('John chapter three verse sixteen', 'John three seventeen',
@@ -709,9 +709,10 @@ class DeliveryTests(unittest.TestCase):
                 else:
                     self.assertEqual(parsed,['John 3'])
                     self.assertFalse(engine.deliver_verse(parsed[0], self.ctrl, source='PARSER'))
+                self.assertEqual(engine.current_verse, '16' if index < 2 else '17')
         self.assertEqual([e['reference'] for e in self.events('COMMAND_ACCEPTED')],['John 3:16','John 3:17'])
         self.assertEqual(self.ctrl.driver.execute_script.call_count,4)
-        self.assertIsNone(engine.current_verse)
+        self.assertEqual(engine.current_verse, '17')
 
     def test_spoken_numeral_option_resolves_shorthand_and_keeps_duplicate_guard(self):
         engine._session_verse_high_water['John 3'] = 18
