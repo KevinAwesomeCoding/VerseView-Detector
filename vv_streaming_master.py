@@ -1384,6 +1384,7 @@ _smart_amen_timer: threading.Timer | None = None
 VERSE_INTERRUPT_ENABLED  = False
 SPOKEN_NUMERAL_MODE      = False
 WORSHIP_MODE             = False
+WORSHIP_SUPPRESSED_COUNT = 0
 DELIVERY_HOLD            = False
 _delivery_epoch          = 0
 _verse_history: list     = []
@@ -3007,7 +3008,7 @@ def configure(
     global LIVE_POINTS_PROMPT, LIVE_POINTS_CALLBACK, LIVE_POINTS_GET_CURRENT_CB
     global LIVE_POINTS_ENABLED, SILENCE_TIMEOUT, LIVE_POINTS_STATUS_CALLBACK
     global normalize_numbers_only
-    global VERSE_INTERRUPT_ENABLED, SPOKEN_NUMERAL_MODE, WORSHIP_MODE, _verse_history
+    global VERSE_INTERRUPT_ENABLED, SPOKEN_NUMERAL_MODE, WORSHIP_MODE, WORSHIP_SUPPRESSED_COUNT, _verse_history
     global ATEM_ENABLED, ATEM_IP, ATEM_KEY_DURATION
     global current_book, current_chapter, current_verse, _gui_app
     global BRIDGE_READY_CALLBACK, BOT_BRIDGE_ENABLED
@@ -3062,6 +3063,7 @@ def configure(
     global full_sermon_transcript_secondary
     global ASSEMBLYAI_API_KEY, STT_ENGINE, AAI_LANGUAGE, AAI_TURN_CUTOFF_SEC, GCP_INTERIM_FLUSH_SEC
     WORSHIP_MODE = False
+    WORSHIP_SUPPRESSED_COUNT = 0
     _exit_scripture_read_mode(reason="session-reset")
     if not _verse_history:          # only wipe on a true fresh launch
         _verse_history.clear()
@@ -3858,6 +3860,7 @@ def fetch_verse_text(ref: str) -> str | None:
 def set_delivery_mode(*, worship, hold=False):
     """Invalidate queued/timed work on either mode transition; never replay it."""
     global WORSHIP_MODE, DELIVERY_HOLD, _delivery_epoch, onwards_active
+    old_worship, old_hold = WORSHIP_MODE, DELIVERY_HOLD
     _delivery_epoch += 1
     WORSHIP_MODE, DELIVERY_HOLD = bool(worship), bool(hold)
     _cancel_vtc()
@@ -3866,6 +3869,14 @@ def set_delivery_mode(*, worship, hold=False):
     _stop_onwards()
     if _verse_watcher is not None: _verse_watcher.reset()
     _cancel_smart_amen_timer()
+    if old_worship != WORSHIP_MODE or old_hold != DELIVERY_HOLD:
+        _session_decision(
+            'operator_mode', 'CHANGED',
+            'Worship or delivery hold changed; pending delivery work was cancelled',
+            source='OPERATOR', stream='operator',
+            evidence={'worship': WORSHIP_MODE, 'hold': DELIVERY_HOLD,
+                      'queue_cancelled': True, 'pending_release_cancelled': True},
+        )
 
 
 def deliver_verse(ref: str, controller, bypass_cooldown=False, confidence=1.0, source="UNKNOWN", stream=None, candidate_id=None, expected_epoch=None, explicit_reference=False, scripture_read_manual_override=False):
@@ -5658,8 +5669,11 @@ class VerseController:
             # Worship Mode is the master gate — detection ran and logged above, but
             # nothing gets sent to the display (Selenium / VerseView) while worship is active.
             if WORSHIP_MODE:
+                global WORSHIP_SUPPRESSED_COUNT
+                WORSHIP_SUPPRESSED_COUNT += 1
                 logger.info(f"🎵 [WORSHIP MODE] Detected but suppressed: {ref}")
-                event("worship", "SUPPRESSED", "Worship mode active", guard="WORSHIP_MODE")
+                event("worship", "SUPPRESSED", "Worship mode active", guard="WORSHIP_MODE",
+                      suppression_count=WORSHIP_SUPPRESSED_COUNT)
                 return False
             if DELIVERY_HOLD:
                 event("operator", "CANCELLED", "Emergency delivery hold active")

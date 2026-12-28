@@ -46,6 +46,7 @@ class OperatorTools:
     def snapshot(self):
         with self.lock:
             return {'worship': self.worship, 'emergency': self.emergency, 'busy': bool(self.worker and self.worker.is_alive()),
+                    'worship_suppressed_count': int(getattr(self.runtime.engine, 'WORSHIP_SUPPRESSED_COUNT', 0)),
                     'status': self.status, 'message': self.message, 'saved': self.saved, 'library': self.library.snapshot()}
 
     def capture(self):

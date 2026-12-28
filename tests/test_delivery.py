@@ -38,6 +38,7 @@ class DeliveryTests(unittest.TestCase):
         engine.AUTO_CLEAR_VERSE_SECONDS = 60
         engine.CONFIDENCE_THRESHOLD = .75
         engine.WORSHIP_MODE = False
+        engine.WORSHIP_SUPPRESSED_COUNT = 0
         engine.DELIVERY_HOLD = False
         engine.VERSE_INTERRUPT_ENABLED = False
         engine.SCRIPTURE_READ_MODE = False
@@ -472,6 +473,17 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(self.send())
         self.ctrl.driver.execute_script.assert_not_called()
         self.assertEqual(self.events('SUPPRESSED')[-1]['guard'], 'WORSHIP_MODE')
+
+    def test_worship_suppression_count_and_mode_change_diagnostics(self):
+        decisions = []
+        with patch.object(engine, '_session_decision', side_effect=lambda *a, **kw: decisions.append((a, kw))):
+            engine.set_delivery_mode(worship=True, hold=False)
+            self.assertFalse(self.send())
+            self.assertEqual(engine.WORSHIP_SUPPRESSED_COUNT, 1)
+            self.assertEqual(self.events('SUPPRESSED')[-1]['suppression_count'], 1)
+            engine.set_delivery_mode(worship=False, hold=False)
+        self.assertEqual([entry[0][1] for entry in decisions], ['CHANGED', 'CHANGED'])
+        self.assertTrue(all(entry[1]['evidence']['queue_cancelled'] for entry in decisions))
 
     def test_invalid_candidate(self):
         self.assertFalse(self.send('John 3:999'))

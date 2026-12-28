@@ -10,7 +10,9 @@
   function render(s){
     const op=s.session?.control?.operator;
     if(!op)return '';
-    const message=notice||op.message||(op.worship?'Worship is on. Speech continues; new verses are not sent to VerseVIEW.':'');
+    const count=Number(op.worship_suppressed_count||0);
+    const worshipMessage=op.worship?`Worship is on. Speech continues; new verses are blocked (${count} detected and suppressed this session). Press Worship off to resume with fresh speech; suppressed references are not replayed.`:'';
+    const message=[notice||op.message,worshipMessage].filter(Boolean).join(' ');
     return message?`<p class="vv-caption vv-operator-notice" role="status">${escape(message)}</p>`:'';
   }
   function header(s){

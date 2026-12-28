@@ -2016,7 +2016,8 @@ class VerseViewApp(ctk.CTk):
 
         # Reset Worship Mode button visually if it was active
         if self._worship_mode_active:
-            self.btn_worship.configure(fg_color="transparent", text_color=COL_TEXT)
+            self.btn_worship.configure(fg_color="transparent", text_color=COL_TEXT,
+                                       text="🎵 Worship Mode")
         self._worship_mode_active = False
 
         self.manual_var.set(s.get("manual_confirm", True))
@@ -3789,12 +3790,14 @@ class VerseViewApp(ctk.CTk):
 
     def _toggle_worship_mode(self):
         self._worship_mode_active = not self._worship_mode_active
-        engine.WORSHIP_MODE = self._worship_mode_active
+        engine.set_delivery_mode(worship=self._worship_mode_active, hold=engine.DELIVERY_HOLD)
         if self._worship_mode_active:
-            self.btn_worship.configure(fg_color=COL_TOGGLE, text_color="white")
+            self.btn_worship.configure(fg_color=COL_TOGGLE, text_color="white",
+                                       text=f"🎵 Worship ON · {engine.WORSHIP_SUPPRESSED_COUNT} suppressed")
             self._append_log("🎵 Worship Mode ON — verse detection suspended")
         else:
-            self.btn_worship.configure(fg_color="transparent", text_color=COL_TEXT)
+            self.btn_worship.configure(fg_color="transparent", text_color=COL_TEXT,
+                                       text="🎵 Worship Mode")
             self._append_log("🎵 Worship Mode OFF — verse detection resumed")
 
 
