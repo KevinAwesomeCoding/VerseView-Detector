@@ -599,6 +599,16 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(engine.detect_verse_hybrid(spoken, self.ctrl, parser=lambda _text: ['Ruth 1']))
         self.assertFalse(self.events('COMMAND_ACCEPTED'))
 
+    def test_read_intent_question_does_not_select_a_verse_or_replay_after_worship(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Matthew', '28', '12'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'Matthew', '28', '12'
+        engine.set_delivery_mode(worship=True, hold=False)
+        spoken = 'What was the initial bible verse he read, which was the twelve'
+        self.assertFalse(engine.detect_verse_hybrid(spoken, self.ctrl, parser=engine.parse_hindi))
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+        engine.set_delivery_mode(worship=False, hold=False)
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+
     def test_plain_quantities_do_not_jump_to_active_chapter_verse(self):
         engine.current_book, engine.current_chapter, engine.current_verse = 'Exodus', '32', '1'
         engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'Exodus', '32', '1'
