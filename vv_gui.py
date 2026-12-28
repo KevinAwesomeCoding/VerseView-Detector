@@ -3791,14 +3791,19 @@ class VerseViewApp(ctk.CTk):
     def _toggle_worship_mode(self):
         self._worship_mode_active = not self._worship_mode_active
         engine.set_delivery_mode(worship=self._worship_mode_active, hold=engine.DELIVERY_HOLD)
+        self._refresh_worship_button()
         if self._worship_mode_active:
-            self.btn_worship.configure(fg_color=COL_TOGGLE, text_color="white",
-                                       text=f"🎵 Worship ON · {engine.WORSHIP_SUPPRESSED_COUNT} suppressed")
             self._append_log("🎵 Worship Mode ON — verse detection suspended")
         else:
-            self.btn_worship.configure(fg_color="transparent", text_color=COL_TEXT,
-                                       text="🎵 Worship Mode")
             self._append_log("🎵 Worship Mode OFF — verse detection resumed")
+
+    def _refresh_worship_button(self):
+        count = engine.WORSHIP_SUPPRESSED_COUNT
+        self.btn_worship.configure(
+            fg_color=COL_TOGGLE if self._worship_mode_active else "transparent",
+            text_color="white" if self._worship_mode_active else COL_TEXT,
+            text=f"🎵 Worship {'ON' if self._worship_mode_active else 'OFF'} · {count} suppressed",
+        )
 
 
     def _sync_scrollframe_bg(self, frame, color_pair):
@@ -4534,6 +4539,7 @@ class VerseViewApp(ctk.CTk):
 
     def _update_history_loop(self):
         try:
+            self._refresh_worship_button()
             hist = engine.get_verse_history()
             if len(hist) != self._last_history_len:
                 if len(hist) == 0:

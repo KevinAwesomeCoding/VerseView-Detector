@@ -483,7 +483,7 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(self.events('SUPPRESSED')[-1]['suppression_count'], 1)
             engine.set_delivery_mode(worship=False, hold=False)
         self.assertEqual([entry[0][1] for entry in decisions], ['CHANGED', 'CHANGED'])
-        self.assertTrue(all(entry[1]['evidence']['queue_cancelled'] for entry in decisions))
+        self.assertTrue(all(entry[1]['evidence']['timed_release_cancel_requested'] for entry in decisions))
 
     def test_invalid_candidate(self):
         self.assertFalse(self.send('John 3:999'))

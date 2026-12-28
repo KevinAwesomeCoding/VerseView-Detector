@@ -110,6 +110,8 @@ class SessionTests(unittest.TestCase):
         runtime=self.runtime();op=OperatorTools(runtime);op.set_worship(True)
         self.assertTrue(OperatorTools(runtime).worship)
         self.assertEqual(op.snapshot()['worship_suppressed_count'],0)
+        runtime.engine.WORSHIP_SUPPRESSED_COUNT=7
+        self.assertEqual(op.snapshot()['worship_suppressed_count'],7)
         with patch('desktop_operator.atomic_write',side_effect=RecoveryError('disk full')):
             with self.assertRaises(RecoveryError):op.set_worship(False)
         self.assertTrue(op.worship)

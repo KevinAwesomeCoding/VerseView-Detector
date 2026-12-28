@@ -3865,6 +3865,7 @@ def set_delivery_mode(*, worship, hold=False):
     WORSHIP_MODE, DELIVERY_HOLD = bool(worship), bool(hold)
     _cancel_vtc()
     with verse_queue_lock:
+        cancelled_range_items = len(verse_queue) + len(_queue_fetching)
         _clear_verse_queue('Operator delivery mode changed')
     _stop_onwards()
     if _verse_watcher is not None: _verse_watcher.reset()
@@ -3875,7 +3876,8 @@ def set_delivery_mode(*, worship, hold=False):
             'Worship or delivery hold changed; pending delivery work was cancelled',
             source='OPERATOR', stream='operator',
             evidence={'worship': WORSHIP_MODE, 'hold': DELIVERY_HOLD,
-                      'queue_cancelled': True, 'pending_release_cancelled': True},
+                      'range_queue_items_cancelled': cancelled_range_items,
+                      'timed_release_cancel_requested': True},
         )
 
 

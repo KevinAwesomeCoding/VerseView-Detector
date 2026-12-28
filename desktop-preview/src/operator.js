@@ -11,7 +11,7 @@
     const op=s.session?.control?.operator;
     if(!op)return '';
     const count=Number(op.worship_suppressed_count||0);
-    const worshipMessage=op.worship?`Worship is on. Speech continues; new verses are blocked (${count} detected and suppressed this session). Press Worship off to resume with fresh speech; suppressed references are not replayed.`:'';
+    const worshipMessage=`Worship is ${op.worship?'on':'off'}; ${count} verse requests have been suppressed this session. ${op.worship?'Speech continues. Press Worship off to resume with fresh speech; suppressed references are not replayed.':'Fresh verse requests can be presented when the normal delivery checks pass.'}`;
     const message=[notice||op.message,worshipMessage].filter(Boolean).join(' ');
     return message?`<p class="vv-caption vv-operator-notice" role="status">${escape(message)}</p>`:'';
   }
