@@ -6515,7 +6515,11 @@ def _is_book_as_person(book_name: str, text: str) -> bool:
         return False
 
     # Rule 2: chapter/verse keyword or reading command present → book reference
-    if _BOOK_EVIDENCE_RE.search(text):
+    if re.search(rf'\b{re.escape(book_name)}\s+(?:chapter|chap|ch|verse|verses)\b', text, re.IGNORECASE):
+        return False
+    if re.search(rf'\b(?:book|gospel|epistle|letter)\s+of\s+{re.escape(book_name)}\b', text, re.IGNORECASE):
+        return False
+    if re.search(rf'\b(?:turn\s+to|open|read(?:ing)?)\s+(?:the\s+)?(?:book\s+of\s+)?{re.escape(book_name)}\s+(?:chapter|chap|ch|\d)', text, re.IGNORECASE):
         return False
 
     # Rule 3: person-title prefix preceding the name
@@ -7034,7 +7038,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                 # Luke, James, Ruth, Joel, Job, Amos, Jonah, Micah, Peter, Jude, …).
                 # Replaces the old "John the Baptist" + "John gospel cue" pair with a
                 # single call that applies the same logic to all dual-use name tokens.
-                _ref_book_token = " ".join(verse.split()[:-1]).strip() if ":" in verse else " ".join(verse.split())
+                _ref_book_token = (_chapter_parts(verse) or (" ".join(verse.split()[:-1]), None))[0]
                 # Take just the last word of the book name for single-word books
                 _book_last_word = _ref_book_token.split()[-1] if _ref_book_token else ""
                 if _is_book_as_person(_book_last_word, text):

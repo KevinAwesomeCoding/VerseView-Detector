@@ -571,13 +571,28 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual((engine.current_book, engine.current_chapter, engine.current_verse),
                          ('1 Kings', '21', '5'))
 
+    def test_fuzzy_books_and_number_substrings_need_reference_evidence(self):
+        for spoken in (
+            'Achariah at one point if you read',
+            'Point number two',
+            'Ruth\'s dad first time',
+            'two tablets', 'two colors', 'two sorrows', 'two thousand',
+        ):
+            with self.subTest(spoken=spoken):
+                self.assertEqual(engine.parse_hindi(spoken), [])
+        self.assertEqual(engine.parse_hindi('Achariah chapter one verse two'), ['Zechariah 1:2'])
+
+    def test_person_guard_uses_book_token_for_chapter_only_candidate(self):
+        spoken = "Ruth's dad first time. For those who have read the book of Jeremiah."
+        self.assertFalse(engine.detect_verse_hybrid(spoken, self.ctrl, parser=lambda _text: ['Ruth 1']))
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+
     def test_recorded_job_time_phrase_remains_suppressed(self):
         text = 'When when my when my job is last last two years ago,'
         with patch.object(engine, 'normalize_numbers_only', engine.norm_hindi):
-            self.assertIn('Job 2', engine.parse_hindi(text))
-            engine.detect_verse_hybrid(text, self.ctrl, parser=engine.parse_hindi)
-        self.assertTrue(any(e['reference'] == 'Job 2' and e['reason'] == 'Number belongs to a time or people phrase'
-                            for e in self.events('SUPPRESSED')))
+            self.assertEqual(engine.parse_hindi(text), [])
+            self.assertFalse(engine.detect_verse_hybrid(text, self.ctrl, parser=engine.parse_hindi))
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
         self.ctrl.driver.execute_script.assert_not_called()
 
     def test_chapter_only_does_not_report_delivery(self):

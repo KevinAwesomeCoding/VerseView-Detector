@@ -199,11 +199,16 @@ def fuzzy_correct_book_names(text: str) -> str:
     words  = text.split()
     result = []
     i      = 0
+    explicit_reference_syntax = bool(re.search(
+        r'\b(?:chapter|chap|ch|verse|verses)\b|:\s*\d', text, re.IGNORECASE))
     while i < len(words):
         w = words[i]
         # Only attempt correction on ASCII-looking tokens (not Hindi/Devanagari)
         if w.isascii() and w.isalpha():
-            corrected = _fuzzy_correct_token(w)
+            nearby_command = bool(re.search(
+                r'(?:\b(?:turn\s+to|open|read)\s+(?:the\s+)?(?:book\s+of\s+)?)\s*$',
+                " ".join(words[max(0, i - 5):i]), re.IGNORECASE))
+            corrected = _fuzzy_correct_token(w) if explicit_reference_syntax or nearby_command else w
             if corrected != w:
                 result.append(corrected)
                 i += 1
@@ -266,13 +271,7 @@ def convert_word_numbers_eng(text):
 
 def resolve_book_eng(bookraw: str):
     b = bookraw.strip().lower()
-    if b in BOOKS_ENG:
-        return BOOKS_ENG[b]
-    if len(b) >= 4:
-        for key in BOOKS_ENG:
-            if key in b or b in key:
-                return BOOKS_ENG[key]
-    return None
+    return BOOKS_ENG.get(b)
 
 # ------------------- Hindi Normalizers -------------------
 def normalize_digits_hi(s: str) -> str:
