@@ -5693,9 +5693,15 @@ class VerseController:
                 if len(_parts) >= 2:
                     # A chapter carries no verse evidence. In particular, shorthand
                     # misparsed as a chapter must never resume a remembered verse.
-                    current_book = " ".join(_parts[:-1])
-                    current_chapter = _parts[-1]
-                    current_verse = None
+                    chapter_book = " ".join(_parts[:-1])
+                    chapter_number = _parts[-1]
+                    same_chapter = (current_book and current_chapter
+                                    and current_book.casefold() == chapter_book.casefold()
+                                    and current_chapter == chapter_number)
+                    current_book = chapter_book
+                    current_chapter = chapter_number
+                    if not same_chapter:
+                        current_verse = None
                     logger.info(f"📌 Chapter context set (no display): {current_book} {current_chapter}")
                     event("chapter_context", "SUPPRESSED", "Chapter-only reference updates context without display")
                     return False
@@ -6776,6 +6782,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
         _active_parser = parser or PRIMARY_PARSER
         text_for_parser = _strip_ordinal_occasions(text)
         _preliminary_refs = _active_parser(text_for_parser)
+        _has_full_reference_candidate = any(':' in str(ref) for ref in _preliminary_refs)
         _named_other_chapter = any(
             (_chapter_ref := _explicit_book_chapter(text, ref))
             and current_book and _chapter_ref[0].lower() != current_book.lower()
@@ -6788,7 +6795,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
         # was still stuck on chapter 6 would never advance.
         # Bug 3 fix: run whenever current_book is set, regardless of whether current_chapter
         # already has a value.  A safety check prevents nonsensical backward jumps.
-        if current_book and not _named_other_chapter:
+        if current_book and not _named_other_chapter and not _has_full_reference_candidate:
             m_ch = re.search(r'\b(?:chapter|chap|ch)\s+(\d{1,3})\b', num_norm.lower())
             if m_ch:
                 proposed_chapter = m_ch.group(1)

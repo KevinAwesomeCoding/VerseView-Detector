@@ -549,6 +549,65 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual((engine.current_book, engine.current_chapter), ('Exodus', '32'))
         self.assertFalse(self.events('COMMAND_ACCEPTED'))
 
+    def test_full_reference_wins_over_conflicting_chapter_only_same_blob_in_both_parsers(self):
+        timers = []
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.seconds, self.callback, self.cancelled = seconds, callback, False
+                timers.append(self)
+            def start(self): pass
+            def cancel(self): self.cancelled = True
+
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        self.addCleanup(setattr, engine, 'DUAL_STT_ENABLED', False)
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'en', 'ml'
+        engine.REQUIRE_VERIFY = engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        with patch.object(engine.threading, 'Timer', Timer):
+          for order in (('primary', 'secondary'), ('secondary', 'primary')):
+            with self.subTest(order=order):
+                engine.current_book, engine.current_chapter, engine.current_verse = 'John', '3', '6'
+                engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'John', '3', '6'
+                engine._dual_explicit_pending = None
+                engine._last_presented_book_chapter = None
+                engine._last_presented_time = 0
+                engine.verses_cited.clear()
+                engine._delivery_events.clear()
+                self.ctrl.history.clear()
+                self.ctrl.driver.reset_mock()
+                parsers = {'primary': engine.parse_eng, 'secondary': engine.parse_hindi}
+                for role in order:
+                    token = engine.STT_STREAM_ROLE.set(role)
+                    self.assertTrue(engine.detect_verse_hybrid(
+                        'John chapter four verse five. Chapter six.', self.ctrl, parser=parsers[role]))
+                    engine.STT_STREAM_ROLE.reset(token)
+                    self.assertNotEqual(engine.current_chapter, '6')
+                self.assertEqual([e['reference'] for e in self.events('COMMAND_ACCEPTED')], ['John 4:5'])
+
+    def test_worship_suppressed_full_reference_does_not_apply_same_blob_chapter_fallback(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'John', '3', '6'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'John', '3', '6'
+        engine.WORSHIP_MODE = True
+        self.assertTrue(engine.detect_verse_hybrid(
+            'John chapter four verse five. Chapter six.', self.ctrl, parser=engine.parse_eng))
+        self.assertEqual((engine.current_book, engine.current_chapter, engine.current_verse), ('John', '3', '6'))
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+
+    def test_same_chapter_echo_preserves_last_accepted_verse(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'John', '4', '9'
+        self.assertFalse(engine.deliver_verse('John 4', self.ctrl, source='PARSER'))
+        self.assertEqual((engine.current_book, engine.current_chapter, engine.current_verse), ('John', '4', '9'))
+
+    def test_genuine_later_chapter_change_sets_context_for_following_verse(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'John', '7', '12'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'John', '7', '12'
+        self.assertTrue(engine.detect_verse_hybrid('John chapter eight', self.ctrl, parser=engine.parse_eng))
+        self.assertEqual((engine.current_book, engine.current_chapter), ('John', '8'))
+        self.assertTrue(engine.detect_verse_hybrid('verse nine', self.ctrl, parser=engine.parse_eng))
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], 'John 8:9')
+
     def test_accepted_sermon_return_clears_explicit_chapter_overlay(self):
         engine.current_book, engine.current_chapter, engine.current_verse = 'Jeremiah', '39', None
         engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'Exodus', '32', '4'
