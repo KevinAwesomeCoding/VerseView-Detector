@@ -15,6 +15,7 @@ KEYS = ('atem_enabled','atem_ip','atem_key_duration','local_whisper_endpoint','l
         'onwards_interval','onwards_timeout','onwards_max_advances','onwards_requests_per_minute',
         'onwards_max_requests','onwards_instructions','onwards_freepi_terms_reviewed',
         'onwards_freepi_external_consent','onwards_freepi_use_basis','onwards_freepi_authorization_ref',
+        'outline_provider','summary_provider','freepi_watcher_data_ack','freepi_outline_data_ack','freepi_summary_data_ack',
         'live_points_llm_enabled','live_points_prompt','llm_enabled','rate','chunk','cooldown','dedup_window',
         'silence_timeout','aai_turn_cutoff','gcp_interim_flush','vv_guild_id')
 DEFAULTS = {k: settings.DEFAULTS.get(k, '') for k in KEYS}
@@ -37,6 +38,8 @@ def endpoint(v, blank=True):
 
 
 def valid(key, v):
+    if key in ('outline_provider','summary_provider'): return isinstance(v,str) and v in ('inherit','freepi')
+    if key in ('freepi_watcher_data_ack','freepi_outline_data_ack','freepi_summary_data_ack'): return type(v) is bool
     if key == 'onwards_mode': return isinstance(v,str) and v in ('auto','explicit','off','suggest')
     if key == 'onwards_provider': return isinstance(v,str) and v in ('inherit','groq','cerebras','mistral','local','deepseek','freepi','custom')
     if key == 'onwards_transcript_preference': return isinstance(v,str) and v in ('english_preferred','primary_only','either')

@@ -89,7 +89,12 @@ DEFAULTS = {
     # Parallel LLM watcher that surfaces paraphrased / indirect scripture
     # references into the Suggestions panel. Must be explicitly enabled.
     "watcher_enabled":            False,
-    "watcher_provider":           "groq",   # "groq" | "cerebras" | "mistral" | "local"
+    "watcher_provider":           "groq",   # "groq" | "cerebras" | "mistral" | "local" | "freepi"
+    "outline_provider":           "inherit", # inherit | freepi
+    "summary_provider":           "inherit", # inherit | freepi
+    "freepi_watcher_data_ack":    False,
+    "freepi_outline_data_ack":    False,
+    "freepi_summary_data_ack":    False,
     "watcher_batch_interval":     5.0,      # seconds between LLM cycles per stream
     "watcher_auto_confidence":    0.85,     # >= this (no fast-path conflict) → auto-present
     "watcher_passive_confidence": 0.60,     # >= this → passive suggestion; below → discard

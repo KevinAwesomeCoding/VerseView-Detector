@@ -10,7 +10,7 @@
   const bibles = ['KJV', 'WEB', 'ASV', 'NET', 'NLT', 'NIV', 'ESV', 'NASB', 'NKJV', 'AMP', 'CSB', 'MSG', 'OEB', 'WEBBE'];
   const detectionDefaults = {confidence: .75, manual_confirm: true, verify: true, verse_interrupt: false, spoken_numeral_mode: false, smart_amen: true, auto_clear_verse: true, auto_clear_verse_seconds: 60, auto_save_notes: true};
   const watcherDefaults = {watcher_enabled:false,watcher_provider:'groq',watcher_batch_interval:5,watcher_auto_confidence:.85,watcher_passive_confidence:.60,watcher_window_lines:10,watcher_window_seconds:40,watcher_cooldown:60};
-  const watcherProviders={groq:'Groq',cerebras:'Cerebras',mistral:'Mistral',local:'Local LLM'};
+  const watcherProviders={groq:'Groq',cerebras:'Cerebras',mistral:'Mistral',local:'Local LLM',freepi:'FreePI (separate opt-in)'};
   const defaults={...detectionDefaults,...watcherDefaults,...session.defaults,...options.defaults};
   const fields = ['language', 'stt_engine', 'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine', 'mic_index', 'mic_device_key', 'remote_url', 'bible_translation', ...Object.keys(defaults)];
   function providersFor(language) {

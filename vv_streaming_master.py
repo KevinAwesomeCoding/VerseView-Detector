@@ -75,6 +75,21 @@ normalize_numbers_only = norm_eng
 # Qwen instruct mode keeps the bounded 48-token verse response free of reasoning.
 GROQ_VERSE_MODEL = "qwen/qwen3.8-27b"
 _free_cloud_router = None
+_freepi_gate = None
+_freepi_session_id = ''
+_freepi_config = {}
+FREEPI_WATCHER_CLIENT = FREEPI_OUTLINE_CLIENT = FREEPI_SUMMARY_CLIENT = None
+WATCHER_PROVIDER = 'groq'
+FREEPI_OUTLINE_PROVIDER = FREEPI_SUMMARY_PROVIDER = 'inherit'
+
+
+def _freepi_role_client(role, session_id=None):
+    """Build a role-bound client for the current provider session."""
+    if _free_cloud_router or _freepi_gate is None:
+        return None
+    from freepi_client import FreepiClient
+    active = session_id or _freepi_session_id
+    return FreepiClient(role, active, lambda: dict(_freepi_config), _freepi_gate)
 
 
 def free_cloud_status():
@@ -1751,6 +1766,9 @@ def _role_has_llm(role: str, *cloud_clients) -> bool:
     live local client, or at least one cloud client exists for it."""
     if _free_cloud_router:
         return _free_cloud_router.available(role)
+    if role == 'outline' and FREEPI_OUTLINE_PROVIDER == 'freepi': return FREEPI_OUTLINE_CLIENT is not None
+    if role == 'summary' and FREEPI_SUMMARY_PROVIDER == 'freepi': return FREEPI_SUMMARY_CLIENT is not None
+    if role == 'watcher' and WATCHER_PROVIDER == 'freepi': return FREEPI_WATCHER_CLIENT is not None
     return _local_llm_active_for(role) or any(c is not None for c in cloud_clients)
 
 
@@ -2133,6 +2151,9 @@ def _watcher_clients_for_provider(provider: str):
     if _free_cloud_router:
         return (_free_cloud_router.watcher_client(), 'free-profile', None, '')
     p = (provider or "groq").lower().strip()
+    if p == 'freepi':
+        client = _freepi_role_client('watcher')
+        return (client, getattr(client, 'model', 'deepseek-v4.1-flash'), None, '')
     if p == "local":
         # "Local LLM" chosen in the Watcher Provider dropdown. Honoured only when
         # the master toggle is on and the client built; otherwise we log once and
@@ -2441,6 +2462,7 @@ async def live_points_loop(interval=90):
             local_outline = _local_client_for('outline') if _local_llm_active_for('outline') else None
             outline_cerebras, outline_groq = cerebras_client, groq_client
             free_outline = _free_cloud_router
+            freepi_outline = FREEPI_OUTLINE_CLIENT if FREEPI_OUTLINE_PROVIDER == 'freepi' and not free_outline else None
             failure_policy = LOCAL_LLM_ON_FAILURE
             report_status('generating')
             def fetch_points():
@@ -2451,6 +2473,11 @@ async def live_points_loop(interval=90):
                 if free_outline:
                     return free_outline.complete('outline', messages=[{'role': 'user', 'content': prompt}]
                                                   ).choices[0].message.content.strip()
+                if freepi_outline:
+                    return freepi_outline.chat.completions.create(
+                        model=freepi_outline.model,
+                        messages=[{'role': 'user', 'content': prompt}], max_tokens=1500,
+                        timeout=45).choices[0].message.content.strip()
                 if local_outline:
                     _oc = local_outline
                     try:
@@ -2529,6 +2556,7 @@ def generate_sermon_summary(snapshot=None, *, notify=True, strict=False):
         if strict: raise ValueError('Sermon summary unavailable or failed')
         return message
 
+    use_freepi_summary = bool(not _free_cloud_router and FREEPI_SUMMARY_PROVIDER == 'freepi')
     if not LLM_ENABLED or not _role_has_llm("summary", mistral_client, cerebras_client, groq_client):
         if _free_cloud_router:
             return unavailable('⚠️ Summary unavailable: ' + _free_cloud_router.snapshot().get('summary', {}).get('message', 'Check free provider settings.'))
@@ -2595,6 +2623,10 @@ def generate_sermon_summary(snapshot=None, *, notify=True, strict=False):
         f"{transcript_section}\n"
     )
 
+    summary_probe_session = ''
+    if use_freepi_summary and not _freepi_session_id and _freepi_gate is not None:
+        summary_probe_session = uuid.uuid4().hex
+        _freepi_gate.begin_session(summary_probe_session)
     try:
         def fetch_summary():
             if _free_cloud_router:
@@ -2604,6 +2636,15 @@ def generate_sermon_summary(snapshot=None, *, notify=True, strict=False):
                     messages=[{'role': 'user', 'content': prompt}],
                     cache_key=[primary, secondary,
                                list(cited)]).choices[0].message.content.strip()
+            if use_freepi_summary:
+                # A post-Stop summary is a new provider session and must run
+                # its own synthetic probe before sending the transcript.
+                client = (_freepi_role_client('summary', summary_probe_session)
+                          if summary_probe_session else FREEPI_SUMMARY_CLIENT)
+                if client is None: return None
+                return client.chat.completions.create(
+                    model=client.model, messages=[{'role': 'user', 'content': prompt}],
+                    max_tokens=6000, timeout=90).choices[0].message.content.strip()
             # 0. Local LLM — ONLY when the "Sermon Summary" role is set to Local
             #    LLM. Summaries are long; the configured timeout applies.
             if _local_llm_active_for("summary"):
@@ -2661,7 +2702,11 @@ def generate_sermon_summary(snapshot=None, *, notify=True, strict=False):
             
             return None
 
-        summary = fetch_summary()
+        try:
+            summary = fetch_summary()
+        finally:
+            if summary_probe_session:
+                _freepi_gate.end_session(summary_probe_session)
         if not summary:
             return unavailable("⚠️ Summary failed: All LLM clients failed or none available.")
 
@@ -2961,6 +3006,8 @@ def configure(
     onwards_freepi_api_key="", onwards_custom_api_key="",
     onwards_freepi_terms_reviewed=False, onwards_freepi_external_consent=False,
     onwards_freepi_use_basis="unset", onwards_freepi_authorization_ref="",
+    outline_provider='inherit', summary_provider='inherit',
+    freepi_watcher_data_ack=False, freepi_outline_data_ack=False, freepi_summary_data_ack=False,
     # ── Local LLM (Ollama) — all optional, all default to today's behaviour ──
     local_llm_enabled=False,
     local_llm_endpoint="",          # blank → derived from host/port below
@@ -2999,6 +3046,9 @@ def configure(
     global DEDUP_WINDOW, COOLDOWN, LLM_ENABLED, BIBLE_TRANSLATION, USE_XPATH
     global groq_client, cerebras_client, mistral_client
     global _free_cloud_router
+    global _freepi_gate, _freepi_session_id, _freepi_config
+    global FREEPI_WATCHER_CLIENT, FREEPI_OUTLINE_CLIENT, FREEPI_SUMMARY_CLIENT
+    global WATCHER_PROVIDER, FREEPI_OUTLINE_PROVIDER, FREEPI_SUMMARY_PROVIDER
     global local_llm_client, local_llm_clients, LOCAL_LLM_ENABLED, LOCAL_LLM_ENDPOINT
     global LOCAL_LLM_HOST, LOCAL_LLM_PORT
     global LOCAL_LLM_MODEL, LOCAL_LLM_TIMEOUT, LOCAL_LLM_ON_FAILURE, LOCAL_LLM_ROLES
@@ -3135,6 +3185,31 @@ def configure(
              'cloudflare': cloudflare_api_token, 'cloudflare_account_id': cloudflare_account_id},
             UsageLedger(os.path.join(os.path.dirname(_log_file_path()), 'free-cloud-usage.sqlite3')))
         logger.info('Free-only cloud profile enabled; local routes and legacy cloud fallbacks are bypassed.')
+    WATCHER_PROVIDER = str(watcher_provider or 'groq').lower().strip()
+    FREEPI_OUTLINE_PROVIDER = outline_provider if outline_provider in ('inherit', 'freepi') else 'inherit'
+    FREEPI_SUMMARY_PROVIDER = summary_provider if summary_provider in ('inherit', 'freepi') else 'inherit'
+    FREEPI_WATCHER_CLIENT = FREEPI_OUTLINE_CLIENT = FREEPI_SUMMARY_CLIENT = None
+    _freepi_gate = None
+    _freepi_session_id = ''
+    _freepi_config = {
+        'terms_reviewed': onwards_freepi_terms_reviewed is True,
+        'external_consent': onwards_freepi_external_consent is True,
+        'use_basis': onwards_freepi_use_basis,
+        'authorization_ref': str(onwards_freepi_authorization_ref or '').strip(),
+        'api_key': str(onwards_freepi_api_key or ''),
+        'model': str(onwards_model or '') or 'deepseek-v4.1-flash',
+        'freepi_watcher_data_ack': freepi_watcher_data_ack is True,
+        'freepi_outline_data_ack': freepi_outline_data_ack is True,
+        'freepi_summary_data_ack': freepi_summary_data_ack is True,
+    }
+    if not _free_cloud_router and (WATCHER_PROVIDER == 'freepi' or FREEPI_OUTLINE_PROVIDER == 'freepi' or FREEPI_SUMMARY_PROVIDER == 'freepi'):
+        from freepi_client import FreepiSessionGate
+        _freepi_gate = FreepiSessionGate()
+        _freepi_session_id = uuid.uuid4().hex
+        _freepi_gate.begin_session(_freepi_session_id)
+        if WATCHER_PROVIDER == 'freepi': FREEPI_WATCHER_CLIENT = _freepi_role_client('watcher')
+        if FREEPI_OUTLINE_PROVIDER == 'freepi': FREEPI_OUTLINE_CLIENT = _freepi_role_client('outline')
+        if FREEPI_SUMMARY_PROVIDER == 'freepi': FREEPI_SUMMARY_CLIENT = _freepi_role_client('summary')
     # Normalize "assemblyai_pro" / "assemblyai_multilingual" → "assemblyai" so
     # main() STT_ENGINE == "assemblyai" branches always match.  The model variant
     # is conveyed via AAI_LANGUAGE: "multi" → universal-streaming-multilingual,

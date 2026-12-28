@@ -542,6 +542,9 @@ class EngineRuntime:
 
     def stop(self):
         self.stop_requested.set()
+        if getattr(self.engine, '_freepi_gate', None) is not None and getattr(self.engine, '_freepi_session_id', ''):
+            self.engine._freepi_gate.end_session(self.engine._freepi_session_id)
+            self.engine._freepi_session_id = ''
         # Freepi readiness is bound to one configured sermon session. Stop
         # invalidates it before any later session can reuse it.
         self.engine.ONWARDS_FREEPI_PROBE_OK = False

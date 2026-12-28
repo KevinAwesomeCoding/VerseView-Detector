@@ -26,7 +26,7 @@ DETECTION_WIDGETS = {'confidence': 'conf_var', 'manual_confirm': 'manual_var',
 WATCHER_DEFAULTS = {'watcher_enabled': False, 'watcher_provider': 'groq', 'watcher_batch_interval': 5.,
                     'watcher_auto_confidence': .85, 'watcher_passive_confidence': .60,
                     'watcher_window_lines': 10, 'watcher_window_seconds': 40, 'watcher_cooldown': 60}
-WATCHER_PROVIDERS = {'groq': 'Groq', 'cerebras': 'Cerebras', 'mistral': 'Mistral', 'local': 'Local LLM'}
+WATCHER_PROVIDERS = {'groq': 'Groq', 'cerebras': 'Cerebras', 'mistral': 'Mistral', 'local': 'Local LLM', 'freepi': 'FreePI (separate opt-in)'}
 WATCHER_ENTRIES = dict(watcher_batch_interval='watcher_interval_entry', watcher_auto_confidence='watcher_auto_conf_entry',
                        watcher_passive_confidence='watcher_passive_conf_entry', watcher_window_lines='watcher_window_lines_entry',
                        watcher_window_seconds='watcher_window_seconds_entry', watcher_cooldown='watcher_cooldown_entry')
@@ -224,6 +224,21 @@ def validate_changes(changes, current, devices):
             and result.get('onwards_freepi_use_basis') == 'written_authorization'
             and not str(result.get('onwards_freepi_authorization_ref') or '').strip()):
         raise SettingsError('Prior written authorization for church or organizational Freepi use needs a written agreement reference.')
+    freepi_roles = []
+    if result.get('watcher_provider') == 'freepi': freepi_roles.append(('watcher', 'freepi_watcher_data_ack'))
+    if result.get('outline_provider') == 'freepi': freepi_roles.append(('outline', 'freepi_outline_data_ack'))
+    if result.get('summary_provider') == 'freepi': freepi_roles.append(('summary', 'freepi_summary_data_ack'))
+    if freepi_roles:
+        if not (result.get('onwards_freepi_terms_reviewed') is True
+                and result.get('onwards_freepi_external_consent') is True
+                and result.get('onwards_freepi_use_basis') in ('personal', 'written_authorization')):
+            raise SettingsError('FreePI roles need terms review, provider-side consent, and an eligible use basis.')
+        if (result.get('onwards_freepi_use_basis') == 'written_authorization'
+                and not str(result.get('onwards_freepi_authorization_ref') or '').strip()):
+            raise SettingsError('Prior written authorization needs a recorded agreement reference.')
+        missing = [role for role, ack in freepi_roles if result.get(ack) is not True]
+        if missing:
+            raise SettingsError('Each selected FreePI role needs its separate data-submission acknowledgment: ' + ', '.join(missing) + '.')
     returned = set(changes) | ({'mic_device_key'} if 'mic_index' in changes else set())
     if 'mic_device_key' in changes and result['mic_device_key'] == 'system-default': returned.add('mic_index')
     return {key: result[key] for key in returned}
