@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 import uuid
@@ -82,6 +83,45 @@ class DesktopControlTests(unittest.TestCase):
         thread.join(1)
         self.assertEqual(answer, [False])
         self.assertFalse(engine.ASK_BEFORE_SENDING)
+
+    def test_microphone_refresh_is_available_while_running_and_returns_only_status(self):
+        refresh = Mock(return_value=True)
+        self.broker.close()
+        self.state = 'running'
+        self.broker = DesktopControl(self.publisher, lambda: self.state, self.start, self.stop,
+                                     enabled=True, clock=lambda: 1000, refresh_devices=refresh)
+        self.addCleanup(self.broker.close)
+        self.assertIn('refresh_devices', self.publisher.snapshot()['control']['actions'])
+        self.broker.execute(self.request('refresh_devices'))
+        refresh.assert_called_once_with()
+        result = self.result()
+        self.assertEqual(result['outcome'], 'requested')
+        self.assertNotIn('devices', result)
+        self.assertNotIn('driver', result['reason'].lower())
+
+    def test_local_mic_test_is_stopped_only_and_carries_a_stable_identity(self):
+        tested = Mock()
+        self.broker.test_microphone = tested
+        self.broker.refresh()
+        self.assertIn('test_microphone', self.publisher.snapshot()['control']['actions'])
+        self.broker.execute(self.request('test_microphone', mic_index=2, mic_device_key='a' * 32))
+        tested.assert_called_once_with(2, 'a' * 32)
+        self.assertEqual(self.result()['outcome'], 'requested')
+        self.state = 'running'; self.broker.refresh()
+        self.assertNotIn('test_microphone', self.publisher.snapshot()['control']['actions'])
+        self.broker.execute(self.request('test_microphone', mic_index=2, mic_device_key='a' * 32))
+        self.assertEqual(self.result()['outcome'], 'rejected')
+
+    def test_panic_remains_available_while_a_live_settings_reconnect_is_pending(self):
+        settings = SimpleNamespace(snapshot=lambda: {'apply_effects': {'pending': True, 'status': 'reconnecting'},
+                                                      'values': {}, 'devices': []})
+        panic = Mock()
+        self.state = 'running'
+        broker = DesktopControl(self.publisher, lambda: self.state, self.start, self.stop,
+                                enabled=True, settings=settings, panic=panic)
+        self.addCleanup(broker.close)
+        self.assertIn('panic', self.publisher.snapshot()['control']['actions'])
+        self.assertTrue(self.publisher.snapshot()['control']['settings']['apply_effects']['pending'])
 
     def test_display_suppressed_requires_matching_detected_event(self):
         self.state='running'

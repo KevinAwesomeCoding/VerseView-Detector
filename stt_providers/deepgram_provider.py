@@ -58,6 +58,7 @@ class DeepgramProvider(STTProvider):
         # Open microphone — bail early if the device is unavailable.
         try:
             audio, stream = open_microphone(mic_index, rate, chunk)
+            self.mark_stream_ready()
         except RuntimeError as exc:
             logger.error(str(exc))
             return
@@ -86,7 +87,9 @@ class DeepgramProvider(STTProvider):
         loop    = asyncio.get_event_loop()
 
         def _read_audio():
-            return stream.read(chunk, exception_on_overflow=False)
+            data = stream.read(chunk, exception_on_overflow=False)
+            self.report_audio_level(data)
+            return data
 
         # Build an SSL context that explicitly trusts certifi's CA bundle.
         # On a PyInstaller-packaged macOS app there is no OS-level trust store,

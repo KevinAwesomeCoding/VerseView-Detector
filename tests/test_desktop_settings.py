@@ -178,6 +178,15 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(validate_changes({'bible_translation': 'WEB'}, values, [])['bible_translation'], 'WEB')
         with self.assertRaises(SettingsError): validate_changes({'mic_index': 88}, values, [])
 
+    def test_follow_default_is_explicit_and_tracks_only_the_current_default_row(self):
+        values = self.settings.snapshot()['values']
+        rows = [{'id': 4, 'stable_id': 'a' * 32, 'label': 'Input A', 'is_default': False},
+                {'id': 7, 'stable_id': 'b' * 32, 'label': 'Input B', 'is_default': True}]
+        result = validate_changes({'mic_device_key': 'system-default'}, values, rows)
+        self.assertEqual(result, {'mic_device_key': 'system-default', 'mic_index': 7})
+        with self.assertRaisesRegex(SettingsError, 'No system-default'):
+            validate_changes({'mic_device_key': 'system-default'}, values, rows[:1])
+
     def test_failed_save_restores_widgets_and_keeps_original_file(self):
         old_file, old_widgets = self.path.read_bytes(), self.gui._collect_settings()
         with patch.object(config, 'save', return_value=False):
@@ -209,10 +218,16 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(SettingsError): self.settings.save(uuid.uuid4().hex, {'mic_index': 2})
         self.assertEqual(self.path.read_text(), '{broken')
 
-    def test_binding_checks_stopped_state_and_last_disk_revision(self):
+    def test_binding_allows_running_scalar_save_and_checks_last_disk_revision(self):
         storage_revision = self.binding.read()['storage_revision']
         self.gui._running = True
-        with self.assertRaisesRegex(SettingsError, 'Stop'): self.binding.apply({'mic_index': 2}, storage_revision)
+        from concurrent.futures import Future
+        future = Future()
+        self.gui._desktop_active_settings = {**config.DEFAULTS, 'deepgram_api_key': 'fake'}
+        with patch('vv_streaming_master.request_stt_restart', return_value=future) as restart:
+            self.binding.apply({'mic_index': 2}, storage_revision)
+        restart.assert_called_once()
+        self.assertTrue(self.binding.read()['apply_effects']['pending'])
         self.gui._running = False
         self.path.write_text(self.path.read_text() + ' ')
         with self.assertRaisesRegex(SettingsError, 'changed elsewhere'): self.binding.apply({'mic_index': 2}, storage_revision)
@@ -234,13 +249,14 @@ class SettingsTests(unittest.TestCase):
                        settings_revision=settings.snapshot()['revision'], changes={'mic_index': 2})
         state[0] = 'running'
         broker.execute(request)
-        self.assertEqual(publisher.snapshot()['control']['results'][-1]['outcome'], 'rejected')
-        self.assertEqual(self.gui.mic_var.get(), '[0] Built-in test microphone')
+        self.assertEqual(publisher.snapshot()['control']['results'][-1]['outcome'], 'saved', publisher.snapshot()['control']['results'][-1])
+        self.assertEqual(self.gui.mic_var.get(), '[2] USB test microphone')
         # Confirmation-worker refresh only reads cached non-secret settings.
         worker = threading.Thread(target=broker.refresh)
         worker.start(); worker.join(1)
         state[0] = 'stopped'
         request['id'] = uuid.uuid4().hex
+        request['settings_revision'] = settings.snapshot()['revision']
         broker.execute(request)
         self.assertEqual(publisher.snapshot()['control']['results'][-1]['outcome'], 'saved')
         self.assertEqual(self.gui.mic_var.get(), '[2] USB test microphone')

@@ -8,7 +8,7 @@ const operatorActions = new Set(['list_sessions', 'preview_session', 'resume_sav
   'set_worship', 'set_ask_before_sending', 'emergency_save', 'set_context', 'verse_preview', 'chapter_browse', 'send_reference', 'display_suppressed',
   'preview_suggestion', 'dismiss_suggestion', 'clear_suggestions', 'clear_history', 'grid_preview',
   'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear',
-  'clear_memory', 'new_session']);
+  'clear_memory', 'new_session', 'refresh_devices', 'test_microphone']);
 
 function createWebApi({ observer, commands, manager, launchBackend, outlineOutput, version }) {
   const submit = (...args) => commands.submit(...args);

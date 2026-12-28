@@ -38,10 +38,11 @@ fs.mkdirSync(output, { recursive: true });
     const navSettings = () => page.locator('#preview-surface').getByRole('button', { name: 'Settings', exact: true }).filter({ visible: true }).click();
     await page.waitForFunction(() => !!window.previewShell.getObserver().session?.control?.settings);
     await navSettings();
-    assert.equal(await field('mic_index').inputValue(), '0');
-    assert.equal(await page.locator('[data-save-settings]').isEnabled(), false);
+    assert.match(await field('mic_device_key').inputValue(), /^[a-f0-9]{32}$/);
+    assert.equal(await page.locator('[data-save-settings]').isEnabled(), true, 'legacy index must be confirmed against discovered hardware');
     const target = 'http://test-host.local:50010/control.html';
-    await field('mic_index').selectOption('2');
+    const usbKey = await field('mic_device_key').locator('option').filter({ hasText: 'USB test microphone' }).getAttribute('value');
+    await field('mic_device_key').selectOption(usbKey);
     await field('language').selectOption('Malayalam');
     assert.equal(await field('stt_engine').inputValue(), 'sarvam');
     assert.equal(await field('stt_engine').locator('option[value="deepgram"]').count(), 0);
@@ -107,15 +108,25 @@ fs.mkdirSync(output, { recursive: true });
 
     await page.evaluate(() => window.verseviewDesktop.startEngine(window.previewShell.getObserver().session.session_id));
     await page.waitForFunction(() => window.previewShell.getObserver().session?.control?.state === 'running');
-    assert.equal(await field('mic_index').isEnabled(), false);
-    await assert.rejects(page.evaluate(() => {
+    assert.equal(await field('mic_device_key').isEnabled(), true);
+    await field('confidence').fill('88');
+    await page.locator('[data-save-settings]').click();
+    await page.waitForFunction(() => window.previewShell.getObserver().session?.control?.settings?.values.confidence === .88);
+    await page.waitForFunction(() => document.querySelector('[data-settings-status]')?.textContent.includes('update the current session'));
+    await page.evaluate(async () => {
       const session = window.previewShell.getObserver().session;
       return window.verseviewDesktop.saveSettings(session.session_id, session.control.settings.revision, { mic_index: 0 });
-    }));
+    });
+    await page.waitForFunction(() => window.previewShell.getObserver().session?.control?.results?.some(item => item.action === 'save_settings' && item.outcome === 'saved'));
+    const refresh = await page.evaluate(async () => {
+      const session = window.previewShell.getObserver().session;
+      return window.verseviewDesktop.operator(session.session_id, 'refresh_devices', {});
+    });
+    assert.equal(refresh.outcome, 'submitted');
     await page.evaluate(() => window.verseviewDesktop.stopEngine(window.previewShell.getObserver().session.session_id));
     await page.waitForFunction(() => window.previewShell.getObserver().session?.control?.state === 'stopped');
-    await page.waitForFunction(() => !document.querySelector('[data-detector-setting="mic_index"]').disabled);
-    checks.push('Running engine locks editing and rejects direct settings IPC; stopped status restores editing (mocked lifecycle)');
+    await page.waitForFunction(() => !document.querySelector('[data-detector-setting="mic_device_key"]').disabled);
+    checks.push('Running session accepts validated scalar and next-start settings, microphone refresh, and Stop remains available');
 
     let layoutCases = 0;
     for (const width of [1180, 900, 640]) {
@@ -127,7 +138,7 @@ fs.mkdirSync(output, { recursive: true });
           await page.locator('[data-reload-settings]').scrollIntoViewIfNeeded();
           const bounds = await page.locator('#preview-surface').evaluate(surface => ({ client: surface.clientWidth, scroll: surface.scrollWidth }));
           assert.ok(bounds.scroll <= bounds.client + 1, JSON.stringify({ width, layout, theme, bounds }));
-          assert.equal(await field('mic_index').inputValue(), '2'); layoutCases++;
+          assert.equal(await field('mic_device_key').inputValue(), usbKey); layoutCases++;
         }
       }
     }
@@ -136,14 +147,14 @@ fs.mkdirSync(output, { recursive: true });
     await page.locator('#preview-mode').selectOption('samples');
     assert.equal(await page.locator('[data-detector-setting]').count(), 0);
     await page.locator('#preview-mode').selectOption('observer');
-    assert.equal(await field('mic_index').inputValue(), '2');
+    assert.equal(await field('mic_device_key').inputValue(), usbKey);
     const processInfo = await application.evaluate(({ app }) => ({ executable: process.execPath, packaged: app.isPackaged }));
     const environment = await page.evaluate(() => window.verseviewDesktop.environment());
     await application.close(); application = null;
     page = await launch();
     await page.waitForFunction(() => !!window.previewShell.getObserver().session?.control?.settings);
     await navSettings();
-    assert.equal(await field('mic_index').inputValue(), '2');
+    assert.equal(await field('mic_device_key').inputValue(), usbKey);
     assert.equal(await field('confidence').inputValue(),'90');assert.equal(await field('spoken_numeral_mode').isChecked(),true);
     assert.equal(await field('remote_url').inputValue(), target);
     assert.equal(await page.locator('[data-save-settings]').isEnabled(), false);

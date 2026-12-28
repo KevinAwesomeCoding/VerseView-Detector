@@ -53,6 +53,24 @@ test('ask before sending uses a typed toggle and bounds review context', async t
   assert.equal(control.pending[0].context.before.length,200);
   assert.equal(control.pending[0].context.detected,'John 3:18');
 });
+test('microphone refresh is an opaque operator request allowed during listening', async t => {
+  const f = setup(t);
+  f.session.control.state = 'running'; f.session.control.actions = ['refresh_devices'];
+  const result = await f.client.submit(f.sessionId, 'refresh_devices', undefined, undefined, undefined, undefined, undefined, {});
+  const request = JSON.parse(fs.readFileSync(path.join(f.inbox, `command-${result.id}.json`)));
+  assert.deepEqual(request, { id: result.id, control_id: f.controlId, session_id: f.sessionId, created_at: f.now / 1000, action: 'refresh_devices' });
+  await assert.rejects(f.client.submit(f.sessionId, 'refresh_devices', undefined, undefined, undefined, undefined, undefined, { path: '../../settings.json' }));
+});
+test('brief microphone test accepts only an exact current device identity while stopped', async t => {
+  const f = setup(t); f.session.control.actions = ['test_microphone'];
+  const payload = { mic_index: 3, mic_device_key: 'a'.repeat(32) };
+  const submitted = await f.client.submit(f.sessionId, 'test_microphone', undefined, undefined, undefined, undefined, undefined, payload);
+  const request = JSON.parse(fs.readFileSync(path.join(f.inbox, `command-${submitted.id}.json`)));
+  assert.equal(request.action, 'test_microphone'); assert.deepEqual(request, { id: submitted.id, control_id: f.controlId,
+    session_id: f.sessionId, created_at: f.now / 1000, action: 'test_microphone', ...payload });
+  await assert.rejects(f.client.submit(f.sessionId, 'test_microphone', undefined, undefined, undefined, undefined, undefined,
+    { mic_index: 3, mic_device_key: '../../settings.json' }));
+});
 test('desktop operator bridge exposes the ask before sending command', () => {
   const source=fs.readFileSync(path.join(__dirname,'../main.cjs'),'utf8');
   const handler=source.match(/ipcMain\.handle\('preview:operator'[\s\S]*?\n\}\);/)?.[0];

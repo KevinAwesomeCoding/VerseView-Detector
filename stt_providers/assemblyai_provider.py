@@ -58,6 +58,7 @@ class AssemblyAIProvider(STTProvider):
         # Open microphone — bail early if the device is unavailable.
         try:
             audio, stream = open_microphone(mic_index, rate, chunk)
+            self.mark_stream_ready()
         except RuntimeError as exc:
             logger.error(str(exc))
             return
@@ -90,7 +91,9 @@ class AssemblyAIProvider(STTProvider):
                     """Yield raw PCM chunks until stop is signalled."""
                     while not _stop_mirror.is_set() and not stop_event.is_set():
                         try:
-                            yield stream.read(chunk, exception_on_overflow=False)
+                            data = stream.read(chunk, exception_on_overflow=False)
+                            self.report_audio_level(data)
+                            yield data
                         except Exception:
                             break
 

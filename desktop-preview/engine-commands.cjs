@@ -8,7 +8,7 @@ const { randomUUID } = require('node:crypto');
 class EngineCommands {
   constructor(reader, { clock = Date.now } = {}) { this.reader = reader; this.clock = clock; }
   async submit(sessionId, action, candidateId, settingsChange, recoveryRevision, suggestionId, outlineChange, operatorChange) {
-    if (!['display_suppressed', 'set_ask_before_sending', 'start', 'stop', 'approve', 'reject', 'save_settings', 'panic', 'restore_session', 'discard_session', 'send_suggestion', 'edit_outline', 'start_bot', 'stop_bot', 'pull_settings', 'list_sessions', 'preview_session', 'resume_saved', 'save_session', 'set_worship', 'emergency_save', 'set_context', 'verse_preview', 'chapter_browse', 'send_reference', 'preview_suggestion', 'dismiss_suggestion', 'clear_suggestions', 'clear_history', 'grid_preview', 'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear', 'clear_memory', 'new_session'].includes(action) || !/^[a-f0-9]{32}$/.test(sessionId || '')) {
+    if (!['display_suppressed', 'set_ask_before_sending', 'start', 'stop', 'approve', 'reject', 'save_settings', 'refresh_devices', 'test_microphone', 'panic', 'restore_session', 'discard_session', 'send_suggestion', 'edit_outline', 'start_bot', 'stop_bot', 'pull_settings', 'list_sessions', 'preview_session', 'resume_saved', 'save_session', 'set_worship', 'emergency_save', 'set_context', 'verse_preview', 'chapter_browse', 'send_reference', 'preview_suggestion', 'dismiss_suggestion', 'clear_suggestions', 'clear_history', 'grid_preview', 'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear', 'clear_memory', 'new_session'].includes(action) || !/^[a-f0-9]{32}$/.test(sessionId || '')) {
       throw new Error('Invalid detector command');
     }
     if (['approve', 'reject'].includes(action) && (typeof candidateId !== 'string' || !candidateId || candidateId.length > 128)) {
@@ -34,6 +34,17 @@ class EngineCommands {
       if(action==='resume_saved'&&!/^[a-f0-9]{32}$/.test(value.record_revision||''))throw new Error('Preview this session before resuming');
       if(['set_worship','set_ask_before_sending'].includes(action)&&typeof value.enabled!=='boolean')throw new Error('Invalid toggle choice');
       if(['list_sessions','preview_session'].includes(action)&&(!Number.isInteger(value.page)||value.page<0||value.page>(action==='list_sessions'?499:8388608)))throw new Error('Invalid session page');
+      operatorPayload=value;
+    }
+    if(action==='refresh_devices'){
+      if(!operatorChange||typeof operatorChange!=='object'||Array.isArray(operatorChange)||Object.keys(operatorChange).length)throw new Error('Invalid microphone refresh request');
+      operatorPayload={};
+    }
+    if(action==='test_microphone'){
+      const value=operatorChange||{};
+      if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!['mic_index','mic_device_key'].includes(key))
+        ||!Number.isSafeInteger(value.mic_index)||value.mic_index<0
+        ||!(value.mic_device_key==='system-default'||/^[a-f0-9]{32}$/.test(value.mic_device_key||'')))throw new Error('Choose a current microphone before testing it');
       operatorPayload=value;
     }
     const verseActions=['set_context','verse_preview','chapter_browse','send_reference','grid_preview','display_suppressed'];
@@ -80,12 +91,12 @@ class EngineCommands {
       || this.clock() - Date.parse(session.updated_at) > 6000 || control.state === 'closed') {
       throw new Error('Detector session unavailable; refresh before acting');
     }
-    if (['display_suppressed', 'set_ask_before_sending', 'start', 'stop', 'save_settings', 'panic', 'restore_session', 'discard_session', 'send_suggestion', 'edit_outline', 'start_bot', 'stop_bot', 'pull_settings', 'list_sessions', 'preview_session', 'resume_saved', 'save_session', 'set_worship', 'emergency_save', 'set_context', 'verse_preview', 'chapter_browse', 'send_reference', 'preview_suggestion', 'dismiss_suggestion', 'clear_suggestions', 'clear_history', 'grid_preview', 'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear', 'clear_memory', 'new_session'].includes(action) ? !control.actions.includes(action)
+    if (['display_suppressed', 'set_ask_before_sending', 'start', 'stop', 'save_settings', 'refresh_devices', 'test_microphone', 'panic', 'restore_session', 'discard_session', 'send_suggestion', 'edit_outline', 'start_bot', 'stop_bot', 'pull_settings', 'list_sessions', 'preview_session', 'resume_saved', 'save_session', 'set_worship', 'emergency_save', 'set_context', 'verse_preview', 'chapter_browse', 'send_reference', 'preview_suggestion', 'dismiss_suggestion', 'clear_suggestions', 'clear_history', 'grid_preview', 'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear', 'clear_memory', 'new_session'].includes(action) ? !control.actions.includes(action)
       : control.state !== 'running' || !control.pending.some(item => item.candidate_id === candidateId)) {
       throw new Error('Action is no longer available');
     }
-    if (action === 'save_settings' && (control.state !== 'stopped' || control.settings?.revision !== settingsChange.revision)) {
-      throw new Error('Settings changed or engine is running; reload before saving');
+    if (action === 'save_settings' && (!['stopped', 'running'].includes(control.state) || control.settings?.revision !== settingsChange.revision)) {
+      throw new Error('Settings changed or engine is starting/stopping; reload before saving');
     }
     if (recoveryAction && (control.state !== 'stopped' || control.recovery?.revision !== recoveryRevision)) {
       throw new Error('Recovery changed or engine is running; refresh before acting');

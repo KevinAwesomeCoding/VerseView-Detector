@@ -29,10 +29,12 @@ def now_seconds():
 
 
 class DesktopControl:
-    def __init__(self, publisher, state, start, stop, *, enabled=False, clock=now_seconds, settings=None, panic=None, recovery=None, suggestions=None, outline=None, bot=None, sync=None, operator=None, verses=None, notes=None, connections=None, engine=None, preference_path=None):
+    def __init__(self, publisher, state, start, stop, *, enabled=False, clock=now_seconds, settings=None, panic=None, recovery=None, suggestions=None, outline=None, bot=None, sync=None, operator=None, verses=None, notes=None, connections=None, engine=None, preference_path=None, refresh_devices=None, test_microphone=None):
         self.publisher, self.state = publisher, state
         self.start, self.stop, self.enabled, self.clock = start, stop, enabled, clock
         self.settings, self.panic = settings, panic
+        self.refresh_devices = refresh_devices
+        self.test_microphone = test_microphone
         self.recovery = recovery
         self.suggestions = suggestions
         self.outline = outline
@@ -84,8 +86,12 @@ class DesktopControl:
             if state == 'running' and suggestions and suggestions['active'] and not suggestions['busy']:
                 actions.extend(['send_suggestion', 'dismiss_suggestion', 'clear_suggestions'])
             settings = self.settings.snapshot() if self.settings else None
-            if state == 'stopped' and settings:
+            if state in ('stopped', 'running') and settings:
                 actions.append('save_settings')
+            if state in ('stopped', 'running') and self.refresh_devices:
+                actions.append('refresh_devices')
+            if state == 'stopped' and self.test_microphone:
+                actions.append('test_microphone')
             if state in ('stopped', 'running') and self.outline:
                 actions.append('edit_outline')
             bot=self.bot.snapshot() if self.bot else None
@@ -205,6 +211,8 @@ class DesktopControl:
                 'approve': {'candidate_id'}, 'reject': {'candidate_id'},
                 'set_ask_before_sending': {'enabled'},
                 'save_settings': {'settings_revision', 'changes'},
+                'refresh_devices': set(),
+                'test_microphone': {'mic_index', 'mic_device_key'},
                 'restore_session': {'recovery_revision'}, 'discard_session': {'recovery_revision'},
                 'grid_preview': {'reference', 'context_revision'}, 'preview_suggestion': {'suggestion_id'}, 'dismiss_suggestion': {'suggestion_id'}, 'clear_suggestions': {'revision'}, 'clear_history': {'history_revision'},
                 'send_suggestion': {'suggestion_id'}, 'edit_outline': {'outline_revision', 'outline_text'},
@@ -325,9 +333,25 @@ class DesktopControl:
                     elif action == 'edit_outline' and state in ('stopped', 'running') and self.outline:
                         self.outline.edit(request.get('outline_revision'), request.get('outline_text'))
                         outcome, reason = 'saved', 'Outline notes updated. Display output changes only in a window you explicitly opened.'
-                    elif action == 'save_settings' and state == 'stopped' and self.settings and action in self.publisher.snapshot()['control']['actions']:
+                    elif action == 'save_settings' and state in ('stopped', 'running') and self.settings and action in self.publisher.snapshot()['control']['actions']:
                         self.settings.save(request.get('settings_revision'), request.get('changes'))
-                        outcome, reason = 'saved', 'Settings saved. They apply when you next start the engine.'
+                        store = getattr(getattr(self.settings, 'apply', None), '__self__', None)
+                        last_apply = getattr(store, 'last_apply', {})
+                        immediate, next_start = len(last_apply.get('immediate', [])), len(last_apply.get('next_start', []))
+                        reason = ('Settings saved. The selected speech streams are reconnecting; Stop remains available.'
+                                  if last_apply.get('pending') else
+                                  f'Settings saved. {immediate} update the current session; {next_start} apply on the next Start.'
+                                  if state == 'running' else 'Settings saved. They apply when you next start the engine.')
+                        outcome = 'saved'
+                    elif action == 'refresh_devices' and state in ('stopped', 'running') and self.refresh_devices and action in self.publisher.snapshot()['control']['actions']:
+                        accepted = self.refresh_devices()
+                        outcome, reason = ('requested', 'Microphone refresh started; the list will update when discovery completes.') if accepted else ('requested', 'Microphone discovery is already running; the refreshed list will appear when it completes.')
+                    elif action == 'test_microphone' and state == 'stopped' and self.test_microphone and action in self.publisher.snapshot()['control']['actions']:
+                        device_id, stable_key = request.get('mic_index'), request.get('mic_device_key')
+                        if type(device_id) is not int or device_id < 0 or not isinstance(stable_key, str):
+                            raise SettingsError('Choose an available microphone before testing it.')
+                        self.test_microphone(device_id, stable_key)
+                        outcome, reason = 'requested', 'Local microphone check started. Captured test audio is discarded.'
                     elif action == 'stop' and state == 'running':
                         self._cancel_pending()
                         self.stop()
@@ -346,7 +370,7 @@ class DesktopControl:
                     outcome, reason = 'rejected', str(exc)
                 except Exception:
                     outcome, reason = 'failed', 'Detector control failed; inspect the detector log'
-            self.results.append(dict(id=command_id, action=action if action in ('display_suppressed', 'set_ask_before_sending', 'start', 'stop', 'approve', 'reject', 'save_settings', 'panic', 'restore_session', 'discard_session', 'send_suggestion', 'edit_outline', 'start_bot', 'stop_bot', 'pull_settings', 'list_sessions', 'preview_session', 'resume_saved', 'save_session', 'set_worship', 'emergency_save', 'set_context', 'verse_preview', 'chapter_browse', 'send_reference', 'preview_suggestion', 'dismiss_suggestion', 'clear_suggestions', 'clear_history', 'grid_preview', 'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear', 'clear_memory', 'new_session') else 'unknown',
+            self.results.append(dict(id=command_id, action=action if action in ('display_suppressed', 'set_ask_before_sending', 'start', 'stop', 'approve', 'reject', 'save_settings', 'refresh_devices', 'test_microphone', 'panic', 'restore_session', 'discard_session', 'send_suggestion', 'edit_outline', 'start_bot', 'stop_bot', 'pull_settings', 'list_sessions', 'preview_session', 'resume_saved', 'save_session', 'set_worship', 'emergency_save', 'set_context', 'verse_preview', 'chapter_browse', 'send_reference', 'preview_suggestion', 'dismiss_suggestion', 'clear_suggestions', 'clear_history', 'grid_preview', 'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear', 'clear_memory', 'new_session') else 'unknown',
                                      outcome=outcome, reason=reason))
             self.results = self.results[-32:]
             self.refresh()

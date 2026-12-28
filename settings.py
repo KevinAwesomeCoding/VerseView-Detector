@@ -54,6 +54,7 @@ DEFAULTS = {
     # ── Language / Input ──
     "language":                   "English",
     "mic_index":                  0,
+    "mic_device_key":             "",
     "show_malayalam_raw":         False,
     "malayalam_transliteration":  False,
     # ── Display ──

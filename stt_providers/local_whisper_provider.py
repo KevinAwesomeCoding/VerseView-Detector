@@ -110,6 +110,7 @@ class LocalWhisperProvider(STTProvider):
         # ── Microphone ──────────────────────────────────────────────────────────
         try:
             audio, stream = open_microphone(mic_index, rate, chunk)
+            self.mark_stream_ready()
         except RuntimeError as exc:
             logger.error(str(exc))
             return
@@ -121,7 +122,9 @@ class LocalWhisperProvider(STTProvider):
         actual_segment_secs = (reads_per_segment * chunk) / rate
 
         def _read_audio():
-            return stream.read(chunk, exception_on_overflow=False)
+            data = stream.read(chunk, exception_on_overflow=False)
+            self.report_audio_level(data)
+            return data
 
         logger.info(
             f"🎤 {tag} Local Whisper started — endpoint: {post_url} | "

@@ -180,8 +180,15 @@ class VerseViewApp(ctk.CTk):
 
         self._desktop_control = None
         self._desktop_stopping = False
+        self._mic_refreshing = False
+        self.mic_device_map = {}
+        from desktop_backend import DeviceInventory
+        self._mic_test_inventory = DeviceInventory(lambda: [], initial=[])
         self._build_ui()
         self._populate_mics()
+        self.after(3000, self._poll_mics)
+        self.after(500, self._refresh_mic_activity)
+        self.bind('<FocusIn>', lambda _event: self._populate_mics(), add='+')
         self._attach_log_handler()
         self._load_into_ui()
         if os.getenv("VERSEVIEW_DESKTOP_CONTROL") == "1" and observer_feed._publisher.enabled:
@@ -191,7 +198,7 @@ class VerseViewApp(ctk.CTk):
                 desktop_settings = DesktopSettings(binding.read, binding.apply)
                 self._desktop_control = DesktopControl(
                     observer_feed._publisher, self._desktop_state, self._desktop_start, self._stop,
-                    enabled=True, settings=desktop_settings)
+                    enabled=True, settings=desktop_settings, refresh_devices=self._populate_mics)
                 self.after(250, self._desktop_tick)
             except Exception:
                 self._append_log("⚠️ Desktop control unavailable; using detector controls.")
@@ -771,9 +778,16 @@ class VerseViewApp(ctk.CTk):
         self.mic_menu = ctk.CTkOptionMenu(right, variable=self.mic_var, values=["Loading..."])
         self.mic_menu.grid(row=row, column=0, sticky="ew", padx=PAD_L, pady=(0, PAD_S))
         row += 1
+        self.mic_status_lbl = ctk.CTkLabel(right, text="Microphone discovery is running…", anchor="w", font=self._f(FS_SMALL))
+        self.mic_status_lbl.grid(row=row, column=0, sticky="ew", padx=PAD_L, pady=(0, PAD_XS))
+        row += 1
         self._neutral_button(
             right, "↺  Refresh Mics", self._populate_mics, height=30,
         ).grid(row=row, column=0, sticky="ew", padx=PAD_L, pady=(0, PAD_M))
+        row += 1
+        self.btn_test_mic = self._neutral_button(right, "Test Microphone Briefly", self._test_selected_microphone,
+                                                  height=30)
+        self.btn_test_mic.grid(row=row, column=0, sticky="ew", padx=PAD_L, pady=(0, PAD_M))
         row += 1
 
 
@@ -2251,6 +2265,7 @@ class VerseViewApp(ctk.CTk):
                 'cloudflare_api_token', 'cloudflare_account_id') if key in self._s},
             "language":                   self.lang_var.get(),
             "bible_translation":          self.bible_var.get().lower(),
+            "mic_device_key":             self.mic_device_map.get(self.mic_var.get(), {}).get("stable_id", ""),
             "display_screen":             self.live_app.get_screen(),
             "remote_url":                 self.url_entry.get(),
             "confidence":                 self.conf_var.get(),
@@ -2425,9 +2440,43 @@ class VerseViewApp(ctk.CTk):
                     state="normal", text="⬇  Pull Now"))
 
     def _save_settings(self):
-        self._s = self._collect_settings()
-        cfg.save(self._s)
-        self._append_log("✅ Settings saved.")
+        values = self._collect_settings()
+        previous = dict(self._s)
+        if self._running:
+            try:
+                from desktop_settings import GuiSettings
+                binding = GuiSettings(self, cfg)
+                changes = {key: value for key, value in values.items()
+                           if key in previous and previous.get(key) != value}
+                if changes:
+                    _, revision = binding.storage()
+                    binding.apply(changes, revision)
+                self._s = values
+                pending = bool(binding.last_apply.get('pending'))
+                self._append_log('✅ Settings saved. ' +
+                    ('Affected speech streams are reconnecting; listening remains active.' if pending else
+                     f"{len(binding.last_apply.get('immediate', []))} apply during this session; "
+                     f"{len(binding.last_apply.get('next_start', []))} apply on the next Start."))
+            except Exception as exc:
+                self._append_log(f"⚠️ Settings could not be applied: {exc}")
+            return
+        if not cfg.save(values):
+            self._append_log("⚠️ Settings could not be saved; previous values were retained.")
+            return
+        effects = {'immediate': [], 'next_start': list(values)}
+        if self._running:
+            try:
+                from desktop_settings import apply_live_patch
+                effects = apply_live_patch(engine, values)
+            except Exception:
+                restored = cfg.save(previous)
+                self._append_log("⚠️ Live settings apply failed." + (" Saved values were restored." if restored else " Saved recovery failed; stop listening and inspect settings."))
+                return
+            active = dict(getattr(self, '_desktop_active_settings', {}))
+            active.update({key: values[key] for key in effects['immediate']})
+            self._desktop_active_settings = active
+        self._s = values
+        self._append_log(f"✅ Settings saved. {len(effects['immediate'])} apply during this session; {len(effects['next_start'])} apply on the next Start.")
 
 
     def _export_settings(self):
@@ -2589,26 +2638,109 @@ class VerseViewApp(ctk.CTk):
 
 
     def _populate_mics(self):
-        import pyaudio  # type: ignore
-        p    = pyaudio.PyAudio()
-        mics = {}
-        for i in range(p.get_device_count()):
-            info = p.get_device_info_by_index(i)
-            if info.get("maxInputChannels", 0) > 0:
-                mics[i] = f"[{i}]  {info['name']}"
-        p.terminate()
+        if getattr(self, '_mic_refreshing', False): return
+        self._mic_refreshing = True
+        if hasattr(self, 'mic_status_lbl'): self.mic_status_lbl.configure(text='Checking connected input devices…')
+        def scan():
+            try:
+                from desktop_backend import enumerate_input_devices
+                rows, message = enumerate_input_devices(), ''
+            except Exception:
+                rows, message = None, 'Microphone discovery failed; the previous list is retained.'
+            try: self.after(0, lambda: self._apply_mic_inventory(rows, message))
+            except Exception: self._mic_refreshing = False
+        threading.Thread(target=scan, name='VerseViewLegacyMicScan', daemon=True).start()
 
 
-        if mics:
-            values       = list(mics.values())
-            self.mic_map = {v: k for k, v in mics.items()}
-            self.mic_menu.configure(values=values)
-            saved_idx    = self._s.get("mic_index", 0)
-            match        = next((v for v in values if f"[{saved_idx}]" in v), values[0])
-            self.mic_var.set(match)
+    def _apply_mic_inventory(self, rows, message=''):
+        self._mic_refreshing = False
+        if rows is None:
+            if hasattr(self, 'mic_status_lbl'): self.mic_status_lbl.configure(text=message)
+            return
+        saved_idx = self._s.get('mic_index', 0)
+        saved_key = self._s.get('mic_device_key', '')
+        current = self.mic_device_map.get(self.mic_var.get(), {})
+        selected_key = 'system-default' if saved_key == 'system-default' or current.get('stable_id') == 'system-default' else (current.get('stable_id') or saved_key)
+        if not selected_key:
+            legacy = next((row for row in rows if row['id'] == saved_idx), None)
+            if legacy:
+                selected_key = legacy['stable_id']
+                self._s['mic_device_key'] = selected_key
+        options = {row['label']: row for row in rows}
+        default_row = next((row for row in rows if row.get('is_default')), None)
+        if default_row:
+            options[f"Follow system default ({default_row['label']})"] = {**default_row, 'stable_id': 'system-default'}
+        selected = default_row if selected_key == 'system-default' else next((row for row in rows if row['stable_id'] == selected_key), None)
+        if selected is None and selected_key:
+            label = f'Unavailable microphone (saved selection · index {saved_idx})'
+            options[label] = {'id': -1, 'stable_id': selected_key, 'available': False}
+            selected_label = label
+        elif selected is not None:
+            selected_label = next((label for label, row in options.items() if row.get('stable_id') == selected_key), selected['label'])
         else:
-            self.mic_map = {}
-            self.mic_menu.configure(values=["No input devices found"])
+            selected_label = f'Unavailable microphone (saved index {saved_idx})'
+            options[selected_label] = {'id': -1, 'stable_id': '', 'available': False}
+        self.mic_device_map = options
+        self.mic_map = {label: row['id'] for label, row in options.items()}
+        with self._mic_test_inventory.lock:
+            self._mic_test_inventory.devices = self._mic_test_inventory._checked(rows)
+        self.mic_menu.configure(values=list(options))
+        self.mic_var.set(selected_label)
+        if hasattr(self, 'mic_status_lbl'):
+            status = ('Microphones refreshed.' if rows and any(row.get('is_default') for row in rows) else
+                      'No system-default microphone is available. Pinned inputs remain selectable.' if rows else
+                      'No microphone inputs found. Check connection and permission.')
+            self.mic_status_lbl.configure(text=status)
+        active = getattr(self, '_desktop_active_settings', {}) if self._running else {}
+        if saved_key == 'system-default' and default_row and default_row['id'] != active.get('mic_index'):
+            try:
+                from desktop_settings import GuiSettings
+                binding = GuiSettings(self, cfg)
+                _, storage_revision = binding.storage()
+                binding.apply({'mic_index': default_row['id']}, storage_revision)
+                if hasattr(self, 'mic_status_lbl'):
+                    self.mic_status_lbl.configure(text='System-default microphone changed; reconnecting the active stream.')
+            except Exception:
+                if hasattr(self, 'mic_status_lbl'):
+                    self.mic_status_lbl.configure(text='System-default microphone changed; reconnect is waiting for current settings work.')
+
+    def _refresh_mic_activity(self):
+        if self._closing: return
+        if self._running:
+            levels = engine.get_input_levels()
+            parts = []
+            for role in ('primary', 'secondary'):
+                sample = levels.get(role)
+                if sample is None: continue
+                level = sample.get('level_dbfs')
+                parts.append(f"{role.title()}: no audio frames" if not sample.get('has_frames') else
+                             f"{role.title()}: quiet input ({level} dBFS)" if level <= -55 else
+                             f"{role.title()}: input signal ({level} dBFS)")
+            if hasattr(self, 'mic_status_lbl'):
+                self.mic_status_lbl.configure(text=' · '.join(parts) if parts else 'Listening for microphone audio frames…')
+        elif self._mic_test_inventory.test.get('status') != 'idle':
+            if hasattr(self, 'mic_status_lbl'): self.mic_status_lbl.configure(text=self._mic_test_inventory.test['message'])
+        self.after(500, self._refresh_mic_activity)
+
+    def _test_selected_microphone(self):
+        if self._running:
+            return  # live level uses only the active provider capture
+        selected = self.mic_device_map.get(self.mic_var.get(), {})
+        if type(selected.get('id')) is not int or selected['id'] < 0 or not selected.get('stable_id'):
+            self.mic_status_lbl.configure(text='Choose an available microphone before testing it.')
+            return
+        try:
+            self._mic_test_inventory.test_microphone(selected['id'], selected['stable_id'],
+                self._s.get('rate', 16000), self._s.get('chunk', 4096))
+            self.mic_status_lbl.configure(text='Checking selected input locally; test audio is discarded.')
+        except Exception as exc:
+            self.mic_status_lbl.configure(text=str(exc))
+
+
+    def _poll_mics(self):
+        if self._closing: return
+        self._populate_mics()
+        self.after(3000, self._poll_mics)
 
 
     def _attach_log_handler(self):
@@ -2758,7 +2890,8 @@ class VerseViewApp(ctk.CTk):
 
 
     def _mic_index(self) -> int:
-        return self.mic_map.get(self.mic_var.get(), 0)
+        device = self.mic_device_map.get(self.mic_var.get())
+        return device.get('id', -1) if device and device.get('available', True) else -1
 
 
     def _safe_int(self, e, d):
@@ -3020,8 +3153,16 @@ class VerseViewApp(ctk.CTk):
             if self._running:
                 return
 
+            if self._mic_test_inventory.test_busy:
+                if not self._mic_test_inventory.cancel_microphone_test():
+                    self._append_log('⚠️ Microphone check is still closing; wait before Start.')
+                    return
+
 
             s = self._collect_settings()
+            if self._mic_index() < 0:
+                self._append_log("⚠️ The selected microphone is unavailable. Refresh microphones and choose an available input before starting.")
+                return
             cfg.save(s)
 
 
@@ -3177,12 +3318,16 @@ class VerseViewApp(ctk.CTk):
 
 
             self._running = True
+            self._desktop_active_settings = dict(s)
             self._notes_saved     = False   # reset note state for new session
             self._notes_generated = False
             self.btn_stop.configure(state="normal")
+            self.btn_test_mic.configure(state="disabled")
             self.lbl_status.configure(text="● Running", text_color=COL_OK)
-            self.lang_menu.configure(state="disabled")
-            self.mic_menu.configure(state="disabled")
+            # Language and microphone changes are applied through targeted live
+            # stream replacement; Stop stays independently available.
+            self.lang_menu.configure(state="normal")
+            self.mic_menu.configure(state="normal")
 
 
             self._engine_thread = threading.Thread(target=self._run_engine, daemon=True)  # type: ignore
@@ -3218,6 +3363,7 @@ class VerseViewApp(ctk.CTk):
     def _stop(self):
         self._desktop_stopping = True
         self.btn_stop.configure(state="disabled")
+        self.btn_test_mic.configure(state="normal")
         self.lbl_status.configure(text="● Stopping...", text_color=COL_WARN)
         engine.request_stop()
 
@@ -4512,6 +4658,8 @@ class VerseViewApp(ctk.CTk):
 
     def _finish_close(self):
         """Called after the engine has fully stopped (or was already stopped)."""
+        if self._mic_test_inventory.test_busy:
+            self._mic_test_inventory.cancel_microphone_test()
         # Intentional, clean shutdown. Set _closing FIRST so the autosave loop
         # can't fire while the summary block below pumps the event loop via
         # self.update(); mark _clean_exit so the atexit safety net doesn't

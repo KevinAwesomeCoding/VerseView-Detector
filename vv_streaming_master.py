@@ -2275,6 +2275,10 @@ stop_event             = None
 _force_stopped         = False   # set by force_stop(); cleared in configure()
 engine_loop            = None
 _controller            = None
+_stream_tasks          = {'primary': None, 'secondary': None}
+_stream_generations    = {'primary': 0, 'secondary': 0}
+_input_levels          = {'primary': None, 'secondary': None}
+_input_levels_lock     = threading.Lock()
 full_sermon_transcript = ""
 verses_cited           = []
 
@@ -2983,8 +2987,11 @@ def configure(
     global _xref_anchor_book, _xref_anchor_chapter, _xref_anchor_verse, _xref_anchor_time
     global DUAL_STT_ENABLED, SECONDARY_LANGUAGE, SECONDARY_PARSER
     global SECONDARY_DEEPGRAM_LANGUAGE, SECONDARY_DEEPGRAM_MODEL, SECONDARY_USE_SARVAM
-    global _force_stopped
+    global _force_stopped, _stream_tasks, _stream_generations, _input_levels
     _force_stopped = False
+    _stream_tasks = {'primary': None, 'secondary': None}
+    _stream_generations = {'primary': 0, 'secondary': 0}
+    _input_levels = {'primary': None, 'secondary': None}
     global SECONDARY_STT_ENGINE
     global full_sermon_transcript_secondary
     global ASSEMBLYAI_API_KEY, STT_ENGINE, AAI_LANGUAGE, AAI_TURN_CUTOFF_SEC, GCP_INTERIM_FLUSH_SEC
@@ -8012,11 +8019,13 @@ def create_sarvam_transcript_handler(controller, is_secondary: bool, tag: str, p
     return _with_transcript_context(handle_transcript, is_secondary)
 
 
-def launch_stt_task(controller, is_secondary: bool = False):
+def launch_stt_task(controller, is_secondary: bool = False, *, prepared_provider=None, generation=None):
     engine_name = _stream_engine(is_secondary)
+    role = "secondary" if is_secondary else "primary"
+    if generation is None: generation = _stream_generations[role]
 
     try:
-        provider = build_stt_provider(engine_name, controller, is_secondary=is_secondary)
+        provider = prepared_provider or build_stt_provider(engine_name, controller, is_secondary=is_secondary)
     except ValueError as exc:
         logger.error(f"❌ Cannot start {'secondary' if is_secondary else 'primary'} STT: {exc}")
         _observer_emit("stream", stream="secondary" if is_secondary else "primary", state="error")
@@ -8026,6 +8035,9 @@ def launch_stt_task(controller, is_secondary: bool = False):
 
     parser = _stream_parser(is_secondary)
     tag    = _stt_tag(engine_name, is_secondary)
+    ready = asyncio.Event()
+    provider._stream_ready_callback = ready.set
+    provider._audio_level_callback = lambda sample: _record_input_level(role, generation, sample)
 
     if engine_name == "sarvam":
         handler = create_sarvam_transcript_handler(controller, is_secondary, tag, parser)
@@ -8036,7 +8048,10 @@ def launch_stt_task(controller, is_secondary: bool = False):
         f"🎤 Starting {'secondary' if is_secondary else 'primary'} STT via {engine_name}"
     )
 
-    role = "secondary" if is_secondary else "primary"
+    def generation_guard(sentence, is_final, metadata=None):
+        if (_stream_generations.get(role) == generation and stop_event is not None
+                and not stop_event.is_set()):
+            return handler(sentence, is_final, metadata)
 
     async def _run_stream():
         # Stamp this task's context so all logging done while the stream runs
@@ -8045,7 +8060,7 @@ def launch_stt_task(controller, is_secondary: bool = False):
         STT_STREAM_ROLE.set(role)
         _observer_emit("stream", stream=role, state="starting")
         try:
-            await provider.stream_audio(MIC_INDEX, stop_event, handler)
+            await provider.stream_audio(MIC_INDEX, stop_event, generation_guard)
         except asyncio.CancelledError:
             _observer_emit("stream", stream=role, state="stopped")
             raise
@@ -8061,7 +8076,195 @@ def launch_stt_task(controller, is_secondary: bool = False):
                 logger.error("Speech stream ended unexpectedly (%s). Check microphone and provider settings.", role)
                 _observer_emit("stream", stream=role, state="error")
 
-    return asyncio.create_task(_run_stream())
+    task = asyncio.create_task(_run_stream())
+    task._verseview_stream_ready = ready
+    return task
+
+
+def _record_input_level(role, generation, sample):
+    if _stream_generations.get(role) != generation or stop_event is None or stop_event.is_set():
+        return
+    with _input_levels_lock:
+        _input_levels[role] = dict(sample, generation=generation)
+
+
+def get_input_levels():
+    now = time.time()
+    with _input_levels_lock:
+        result = {}
+        for role, sample in _input_levels.items():
+            if not sample: continue
+            age = max(0, now - float(sample.get('sampled_at', 0)))
+            result[role] = {'level_dbfs': sample.get('level_dbfs') if age <= 2.0 else None,
+                            'has_frames': age <= 2.0 and sample.get('frames', 0) > 0,
+                            'age_seconds': round(age, 1)}
+        return result
+
+
+def install_live_stt_settings(values):
+    """Install only STT globals after replacement providers have been staged."""
+    global MIC_INDEX, RATE, CHUNK, STT_ENGINE, PRIMARY_LANGUAGE, PRIMARY_PARSER
+    global DEEPGRAM_LANGUAGE, DEEPGRAM_MODEL, AAI_LANGUAGE, USE_SARVAM, SARVAM_LANGUAGE
+    global SECONDARY_LANGUAGE, SECONDARY_STT_ENGINE, SECONDARY_PARSER, SECONDARY_USE_SARVAM
+    global SECONDARY_DEEPGRAM_LANGUAGE, SECONDARY_DEEPGRAM_MODEL, DUAL_STT_ENABLED
+    global DEEPGRAM_API_KEY, SARVAM_API_KEY, SARVAM_API_KEY_BACKUP, ASSEMBLYAI_API_KEY
+    global GLADIA_API_KEY, GCP_CREDENTIALS_PATH, MALAYALAM_TRANSLITERATION
+    global AAI_TURN_CUTOFF_SEC, GCP_INTERIM_FLUSH_SEC
+    MIC_INDEX, RATE, CHUNK = values.get('mic_index', MIC_INDEX), values.get('rate', RATE), values.get('chunk', CHUNK)
+    DEEPGRAM_API_KEY = values.get('deepgram_api_key', DEEPGRAM_API_KEY)
+    SARVAM_API_KEY = values.get('sarvam_api_key', SARVAM_API_KEY)
+    SARVAM_API_KEY_BACKUP = values.get('sarvam_api_key_backup', SARVAM_API_KEY_BACKUP)
+    ASSEMBLYAI_API_KEY = values.get('assemblyai_api_key', ASSEMBLYAI_API_KEY)
+    GLADIA_API_KEY = values.get('gladia_api_key', GLADIA_API_KEY)
+    GCP_CREDENTIALS_PATH = values.get('gcp_credentials_path', GCP_CREDENTIALS_PATH)
+    MALAYALAM_TRANSLITERATION = bool(values.get('malayalam_transliteration', MALAYALAM_TRANSLITERATION))
+    AAI_TURN_CUTOFF_SEC = max(3, min(11, int(values.get('aai_turn_cutoff', AAI_TURN_CUTOFF_SEC))))
+    GCP_INTERIM_FLUSH_SEC = max(0, min(30, int(values.get('gcp_interim_flush', GCP_INTERIM_FLUSH_SEC))))
+    language = {'English': 'en', 'Malayalam': 'ml', 'Hindi': 'hi', 'Multi-Language': 'multi',
+                'Hindi Nova-3': 'hi', 'Hindi Sarvam AI': 'hi'}.get(values.get('language'), values.get('language', 'en'))
+    raw_primary = values.get('stt_engine', 'deepgram')
+    STT_ENGINE = 'assemblyai' if raw_primary.startswith('assemblyai') else raw_primary
+    AAI_LANGUAGE = 'multi' if raw_primary == 'assemblyai_multilingual' else language
+    PRIMARY_LANGUAGE = language
+    if language == 'en':
+        USE_SARVAM, DEEPGRAM_LANGUAGE, DEEPGRAM_MODEL = False, 'en', 'nova-3'
+        PRIMARY_PARSER = parse_eng
+    elif language == 'hi':
+        USE_SARVAM, DEEPGRAM_LANGUAGE, DEEPGRAM_MODEL = False, 'hi', 'nova-3'
+        PRIMARY_PARSER = parse_hindi
+    elif language == 'ml':
+        USE_SARVAM, SARVAM_LANGUAGE = STT_ENGINE == 'sarvam', 'ml-IN'
+        PRIMARY_PARSER = parse_ml
+    else:
+        USE_SARVAM, DEEPGRAM_LANGUAGE, DEEPGRAM_MODEL = False, 'multi', 'nova-3'
+        PRIMARY_PARSER = parse_eng
+    SECONDARY_LANGUAGE = values.get('secondary_language')
+    DUAL_STT_ENABLED = values.get('dual_stt_enabled') is True
+    raw_secondary = values.get('secondary_stt_engine', 'deepgram')
+    SECONDARY_STT_ENGINE = 'assemblyai' if raw_secondary.startswith('assemblyai') else raw_secondary
+    SECONDARY_USE_SARVAM = SECONDARY_LANGUAGE == 'ml' and raw_secondary == 'sarvam'
+    SECONDARY_DEEPGRAM_LANGUAGE = 'en' if SECONDARY_LANGUAGE == 'ml' else (SECONDARY_LANGUAGE or 'en')
+    SECONDARY_DEEPGRAM_MODEL = 'nova-3'
+    SECONDARY_PARSER = parse_ml if SECONDARY_LANGUAGE == 'ml' else parse_hindi if SECONDARY_LANGUAGE == 'hi' else parse_eng
+
+
+async def _await_stream_ready(task, role, timeout=12):
+    ready = getattr(task, '_verseview_stream_ready', None)
+    if ready is None:
+        raise RuntimeError(f'{role} provider did not report microphone readiness.')
+    waiter = asyncio.create_task(ready.wait())
+    stopped = asyncio.create_task(stop_event.wait())
+    done, _ = await asyncio.wait({waiter, stopped, task}, timeout=timeout,
+                                 return_when=asyncio.FIRST_COMPLETED)
+    if stopped in done:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        raise RuntimeError('Listening stopped during stream replacement.')
+    stopped.cancel()
+    await asyncio.gather(stopped, return_exceptions=True)
+    if task in done:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        await task
+        raise RuntimeError(f'{role} stream ended before microphone readiness.')
+    if waiter not in done:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        raise RuntimeError(f'{role} microphone did not become ready in time.')
+
+
+async def _stage_streams(roles, values):
+    prepared = {}
+    for role in roles:
+        if role == 'secondary' and not (values.get('dual_stt_enabled') is True and values.get('secondary_language')):
+            continue
+        prepared[role] = await asyncio.to_thread(build_stt_provider_for_settings, values, role == 'secondary')
+    return prepared
+
+
+async def restart_stt_streams(roles, values, *, secondary_enabled=None, rollback_values=None):
+    """Replace selected providers without recreating the controller or sermon session."""
+    global DUAL_STT_ENABLED, _stream_tasks, _stream_generations
+    if stop_event is None or stop_event.is_set() or _controller is None:
+        raise RuntimeError('The listening session is no longer active.')
+    selected = sorted(set(roles) & {'primary', 'secondary'})
+    if secondary_enabled is not None:
+        if 'secondary' not in selected: selected.append('secondary')
+    prepared = await _stage_streams(selected, values)
+    if stop_event is None or stop_event.is_set():
+        raise RuntimeError('Listening stopped before replacement providers were ready.')
+    old_tasks = []
+    for role in selected:
+        _stream_generations[role] += 1  # invalidate callbacks before cancelling provider work
+        task = _stream_tasks.get(role)
+        if task is not None and not task.done():
+            task.cancel()
+            old_tasks.append(task)
+    if old_tasks: await asyncio.gather(*old_tasks, return_exceptions=True)
+    if stop_event is None or stop_event.is_set():
+        _stream_tasks.update({role: None for role in selected})
+        raise RuntimeError('Listening stopped during stream replacement.')
+    launched = []
+    try:
+        install_live_stt_settings(values)
+        for role in selected:
+            if role in prepared:
+                _stream_tasks[role] = launch_stt_task(_controller, role == 'secondary',
+                    prepared_provider=prepared[role], generation=_stream_generations[role])
+                launched.append(role)
+            else:
+                _stream_tasks[role] = None
+                _observer_emit('stream', stream=role, state='stopped')
+        for role in launched:
+            await _await_stream_ready(_stream_tasks[role], role)
+    except Exception as exc:
+        failed_tasks = [_stream_tasks.get(role) for role in launched if _stream_tasks.get(role)]
+        for role in launched:
+            _stream_generations[role] += 1
+        for task in failed_tasks:
+            if not task.done(): task.cancel()
+        if failed_tasks: await asyncio.gather(*failed_tasks, return_exceptions=True)
+        for role in selected: _stream_tasks[role] = None
+        if rollback_values and not stop_event.is_set():
+            try:
+                restored = await _stage_streams(selected, rollback_values)
+                install_live_stt_settings(rollback_values)
+                restored_tasks = []
+                for role in selected:
+                    if role in restored:
+                        task = launch_stt_task(_controller, role == 'secondary',
+                            prepared_provider=restored[role], generation=_stream_generations[role])
+                        _stream_tasks[role] = task
+                        restored_tasks.append((role, task))
+                for role, task in restored_tasks: await _await_stream_ready(task, role)
+                logger.warning('Live STT replacement failed; previous stream configuration was restored.')
+            except Exception:
+                logger.error('Live STT replacement and stream recovery both failed. Stop and restart listening.')
+        raise RuntimeError('A replacement stream failed to open; previous streams were restored when possible.') from exc
+    _observer_emit('config', value={'streams': {
+        'primary': {'enabled': True, 'language': PRIMARY_LANGUAGE, 'provider': _stream_engine(False)},
+        'secondary': {'enabled': bool(DUAL_STT_ENABLED and SECONDARY_LANGUAGE),
+                      'language': SECONDARY_LANGUAGE, 'provider': _stream_engine(True)}}})
+    return {'restarted': selected, 'secondary_enabled': bool(DUAL_STT_ENABLED and SECONDARY_LANGUAGE)}
+
+
+def request_stt_restart(roles, values, *, secondary_enabled=None, rollback_values=None):
+    """Schedule stream replacement on the engine loop without blocking Stop or panic."""
+    if engine_loop is None or not engine_loop.is_running():
+        raise RuntimeError('The engine event loop is unavailable.')
+    return asyncio.run_coroutine_threadsafe(
+        restart_stt_streams(roles, dict(values), secondary_enabled=secondary_enabled,
+                            rollback_values=dict(rollback_values) if rollback_values else None), engine_loop)
+
+
+async def cancel_active_stt_tasks():
+    """Stop whichever tasks currently own capture, including live replacements."""
+    global _stream_tasks
+    tasks = list({task for task in _stream_tasks.values() if task is not None})
+    for task in tasks:
+        if not task.done(): task.cancel()
+    if tasks: await asyncio.gather(*tasks, return_exceptions=True)
+    _stream_tasks = {'primary': None, 'secondary': None}
 
 
 def _stt_tag(engine: str, is_secondary: bool = False) -> str:
@@ -8276,6 +8479,44 @@ def build_stt_provider(engine_name: str, controller, is_secondary: bool = False)
     raise ValueError(f"Unsupported STT engine: {engine_name}")
 
 
+def build_stt_provider_for_settings(values: dict, is_secondary: bool = False):
+    """Stage a provider from a saved settings snapshot without mutating active globals."""
+    lang_name = values.get('secondary_language') if is_secondary else values.get('language')
+    language = {'English': 'en', 'Malayalam': 'ml', 'Hindi': 'hi', 'Multi-Language': 'multi',
+                'Hindi Nova-3': 'hi', 'Hindi Sarvam AI': 'hi'}.get(lang_name, lang_name or 'en')
+    raw_provider = values.get('secondary_stt_engine' if is_secondary else 'stt_engine') or 'deepgram'
+    engine_name = 'assemblyai' if raw_provider.startswith('assemblyai') else raw_provider
+    rate, chunk = values.get('rate', RATE), values.get('chunk', CHUNK)
+    tag = _stt_tag(engine_name, is_secondary)
+    if engine_name == 'deepgram':
+        return DeepgramProvider({'api_key': values.get('deepgram_api_key', ''), 'language': 'en' if language == 'ml' else language,
+                                 'model': 'nova-3', 'rate': rate, 'chunk': chunk, 'tag': tag})
+    if engine_name == 'assemblyai':
+        return AssemblyAIProvider({'api_key': values.get('assemblyai_api_key', ''),
+            'language': ('multi' if raw_provider == 'assemblyai_multilingual' else language),
+            'turn_cutoff': values.get('aai_turn_cutoff', AAI_TURN_CUTOFF_SEC), 'rate': rate, 'chunk': chunk, 'tag': tag})
+    if engine_name == 'sarvam':
+        return SarvamProvider({'api_key': values.get('sarvam_api_key', ''),
+            'api_key_backup': values.get('sarvam_api_key_backup', ''), 'on_key_switch': _mark_sarvam_backup_active,
+            'language_code': 'ml-IN' if language == 'ml' else 'hi-IN',
+            'transliteration': values.get('malayalam_transliteration') is True and language == 'ml',
+            'rate': rate, 'chunk': chunk, 'tag': tag, 'drop_fn': _drop_if_degenerate})
+    if engine_name == 'gladia':
+        return GladiaProvider({'api_key': values.get('gladia_api_key', ''), 'language': 'en' if language == 'ml' else language,
+                               'rate': rate, 'chunk': chunk, 'tag': tag})
+    if engine_name == 'gcp':
+        gcfg = _gcp_language_config(language)
+        return GoogleCloudProvider({'credentials_path': values.get('gcp_credentials_path', GCP_CREDENTIALS_PATH),
+            'language_code': gcfg['language_code'], 'alternative_language_codes': gcfg['alternative_language_codes'],
+            'rate': rate, 'chunk': chunk, 'tag': tag,
+            'interim_flush_sec': values.get('gcp_interim_flush', GCP_INTERIM_FLUSH_SEC) if language == 'ml' else 0})
+    if engine_name == 'local_whisper':
+        from whisper_server_manager import ensure_whisper_server
+        endpoint = ensure_whisper_server(language='en' if language == 'ml' else language)
+        return LocalWhisperProvider({'endpoint': endpoint, 'rate': rate, 'chunk': chunk, 'tag': tag})
+    raise ValueError(f'Unsupported STT provider: {engine_name}')
+
+
 
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 async def _connect_verseview(controller):
@@ -8315,7 +8556,7 @@ async def _connect_verseview(controller):
 
 
 async def main():
-    global stop_event, engine_loop, _controller
+    global stop_event, engine_loop, _controller, _stream_tasks
     _observer_emit("state", state="starting")
     stop_event  = asyncio.Event()
     engine_loop = asyncio.get_event_loop()
@@ -8406,11 +8647,13 @@ async def main():
 
         # ── Primary stream task ───────────────────────────────────────────────
         primary_task = launch_stt_task(_controller, is_secondary=False)
+        _stream_tasks['primary'] = primary_task
 
         # ── Optional secondary stream task ────────────────────────────────────
         secondary_task = None
         if DUAL_STT_ENABLED and SECONDARY_LANGUAGE:
             secondary_task = launch_stt_task(_controller, is_secondary=True)
+            _stream_tasks['secondary'] = secondary_task
             logger.info(
                 f"🌐 Secondary STT stream started (lang={SECONDARY_LANGUAGE}, engine={SECONDARY_STT_ENGINE})"
             )
@@ -8418,14 +8661,7 @@ async def main():
         # Wait for stop signal, then cancel all stream tasks
         _observer_emit("state", state="running")
         await stop_event.wait()
-        primary_task.cancel()
-        if secondary_task:
-            secondary_task.cancel()
-
-        tasks_to_gather = [primary_task]
-        if secondary_task:
-            tasks_to_gather.append(secondary_task)
-        await asyncio.gather(*tasks_to_gather, return_exceptions=True)
+        await cancel_active_stt_tasks()
     finally:
         # BUG 2: Set shutdown flag FIRST so background threads can see it and exit
         _shutdown_flag.set()

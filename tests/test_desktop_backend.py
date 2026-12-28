@@ -5,16 +5,151 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import settings
-from desktop_backend import ProfileStore, BackendHost, BackendError, ProfileLock, configuration, start_problem
+from desktop_backend import ProfileStore, BackendHost, BackendError, ProfileLock, DeviceInventory, configuration, start_problem
 from observer_feed import ObserverPublisher
 
 
 class BackendTests(unittest.TestCase):
+    def test_device_inventory_refresh_is_nonblocking_coalesced_and_keeps_last_list_on_error(self):
+        entered, release = threading.Event(), threading.Event()
+        rows = [{'id': 3, 'stable_id': 'a' * 32, 'label': 'USB microphone · Core Audio', 'is_default': False}]
+        def scan():
+            entered.set()
+            release.wait(2)
+            return rows
+        inventory = DeviceInventory(scan, initial=[])
+        self.assertTrue(inventory.refresh())
+        self.assertTrue(entered.wait(1))
+        self.assertFalse(inventory.refresh())
+        self.assertEqual(inventory.snapshot()['status'], 'checking')
+        release.set()
+        deadline = time.monotonic() + 2
+        while inventory.busy and time.monotonic() < deadline: time.sleep(.005)
+        self.assertEqual(inventory.snapshot()['devices'], rows)
+        previous_revision = inventory.snapshot()['revision']
+        inventory.enumerate_devices = Mock(side_effect=PermissionError('driver details are private'))
+        self.assertTrue(inventory.refresh())
+        deadline = time.monotonic() + 2
+        while inventory.busy and time.monotonic() < deadline: time.sleep(.005)
+        snapshot = inventory.snapshot()
+        self.assertEqual(snapshot['status'], 'failed')
+        self.assertEqual(snapshot['devices'], rows)
+        self.assertEqual(snapshot['revision'], previous_revision)
+        self.assertNotIn('driver details', snapshot['message'])
+
+    def test_device_enumerator_disambiguates_identical_names_and_releases_audio_handle(self):
+        from desktop_backend import enumerate_input_devices
+        class Audio:
+            terminated = False
+            def get_device_count(self): return 3
+            def get_default_input_device_info(self): return {'index': 1}
+            def get_device_info_by_index(self, index):
+                if index == 2: return {'maxInputChannels': 0, 'name': 'Output only'}
+                return {'maxInputChannels': 1, 'hostApi': 0, 'defaultSampleRate': 48000, 'name': 'USB Mic'}
+            def get_host_api_info_by_index(self, index): return {'name': 'Host API'}
+            def terminate(self): self.terminated = True
+        audio = Audio()
+        with patch.dict('sys.modules', {'pyaudio': SimpleNamespace(PyAudio=lambda: audio)}):
+            rows = enumerate_input_devices()
+        self.assertEqual([row['id'] for row in rows], [0, 1])
+        self.assertNotEqual(rows[0]['stable_id'], rows[1]['stable_id'])
+        self.assertIn('device 1 of 2', rows[0]['label'])
+        self.assertIn('device 2 of 2', rows[1]['label'])
+        self.assertTrue(rows[1]['is_default'])
+        self.assertTrue(audio.terminated)
+
+    def test_device_hotplug_does_not_invalidate_settings_revision_or_drafts(self):
+        from desktop_settings import DesktopSettings
+        current = [{'id': 0, 'stable_id': 'a' * 32, 'label': 'First input'}]
+        store = ProfileStore(settings, lambda: 'stopped', lambda: list(current))
+        form = DesktopSettings(store.read, store.apply)
+        first = form.snapshot()
+        current[:] = [{'id': 1, 'stable_id': 'b' * 32, 'label': 'First input'}]
+        form.refresh()
+        second = form.snapshot()
+        self.assertEqual(second['revision'], first['revision'])
+        self.assertNotEqual(second['devices_revision'], first['devices_revision'])
+        self.assertEqual(second['devices'][0]['id'], 1)
+
+    def test_follow_default_resolves_only_an_explicit_default_and_reports_missing(self):
+        values = {**settings.DEFAULTS, 'mic_device_key': 'system-default', 'mic_index': 0}
+        self.path.write_text(json.dumps(values))
+        current = [{'id': 3, 'stable_id': 'a' * 32, 'label': 'Default input', 'is_default': True}]
+        store = ProfileStore(settings, lambda: 'stopped', lambda: list(current))
+        self.assertEqual(store.load()[0]['mic_index'], 3)
+        current.clear()
+        self.assertEqual(store.load()[0]['mic_index'], -1)
+
+    def test_follow_default_hotplug_changes_device_revision_without_settings_conflict(self):
+        from desktop_settings import DesktopSettings
+        self.path.write_text(json.dumps({**settings.DEFAULTS, 'mic_device_key': 'system-default'}))
+        current = [{'id': 1, 'stable_id': 'a' * 32, 'label': 'First input', 'is_default': True}]
+        store = ProfileStore(settings, lambda: 'stopped', lambda: list(current))
+        form = DesktopSettings(store.read, store.apply)
+        before = form.snapshot()
+        current[:] = [{'id': 2, 'stable_id': 'b' * 32, 'label': 'Second input', 'is_default': True}]
+        form.refresh()
+        after = form.snapshot()
+        self.assertEqual(after['revision'], before['revision'])
+        self.assertNotEqual(after['devices_revision'], before['devices_revision'])
+        self.assertEqual(after['values']['mic_index'], 2)
+
+    def test_stopped_microphone_test_discards_audio_and_always_tears_down(self):
+        from desktop_backend import DeviceInventory
+        stream = SimpleNamespace(read=Mock(return_value=b'\x00\x00' * 1024))
+        audio = object()
+        inventory = DeviceInventory(lambda: [], initial=[{'id': 2, 'stable_id': 'a' * 32, 'label': 'Test input'}])
+        with patch('stt_providers.utils.open_microphone', return_value=(audio, stream)) as opened, \
+             patch('stt_providers.utils.teardown_microphone') as close:
+            self.assertTrue(inventory.test_microphone(2, 'a' * 32))
+            deadline = time.monotonic() + 2
+            while inventory.test_busy and time.monotonic() < deadline: time.sleep(.005)
+        opened.assert_called_once_with(2, 16000, 4096)
+        close.assert_called_once_with(audio, stream, 4096, 16000)
+        self.assertEqual(inventory.snapshot()['test']['status'], 'quiet')
+
+    def test_stopped_microphone_test_distinguishes_no_frames_and_releases_capture(self):
+        from desktop_backend import DeviceInventory
+        stream = SimpleNamespace(read=Mock(return_value=b''))
+        audio = object()
+        inventory = DeviceInventory(lambda: [], initial=[{'id': 2, 'stable_id': 'a' * 32, 'label': 'Test input'}])
+        with patch('stt_providers.utils.open_microphone', return_value=(audio, stream)), \
+             patch('stt_providers.utils.teardown_microphone') as close:
+            inventory.test_microphone(2, 'a' * 32)
+            deadline = time.monotonic() + 2
+            while inventory.test_busy and time.monotonic() < deadline: time.sleep(.005)
+        self.assertEqual(inventory.snapshot()['test']['status'], 'failed')
+        self.assertIn('No audio frames', inventory.snapshot()['test']['message'])
+        close.assert_called_once()
+
+    def test_cancelled_microphone_test_releases_before_caller_continues(self):
+        from desktop_backend import DeviceInventory
+        stream = SimpleNamespace(read=Mock(side_effect=lambda *_args, **_kwargs: (time.sleep(.05), b'\x01\x00' * 1024)[1]))
+        inventory = DeviceInventory(lambda: [], initial=[{'id': 2, 'stable_id': 'a' * 32, 'label': 'Test input'}])
+        with patch('stt_providers.utils.open_microphone', return_value=(object(), stream)), \
+             patch('stt_providers.utils.teardown_microphone') as close:
+            inventory.test_microphone(2, 'a' * 32)
+            self.assertTrue(inventory.cancel_microphone_test())
+        close.assert_called_once()
+        self.assertEqual(inventory.snapshot()['test']['status'], 'cancelled')
+
+    def test_follow_default_hotplug_switches_only_when_the_default_identity_changes(self):
+        from desktop_backend import BackendHost
+        runtime = SimpleNamespace(active_settings=lambda: {'mic_device_key': 'system-default', 'mic_index': 1},
+                                  apply_live_settings=Mock())
+        host = SimpleNamespace(runtime=runtime, inventory=SimpleNamespace(snapshot=lambda: {'devices': [
+            {'id': 1, 'stable_id': 'a' * 32, 'is_default': False},
+            {'id': 2, 'stable_id': 'b' * 32, 'is_default': True}]}), notice='')
+        BackendHost._device_inventory_changed(host, True)
+        runtime.apply_live_settings.assert_called_once_with({'mic_index': 2, 'mic_device_key': 'system-default'})
+        self.assertIn('reconnecting', host.notice)
+
     def test_close_signals_engine_stop_even_when_owned_bot_is_still_draining(self):
         publisher=ObserverPublisher(True,self.temporary.name)
         runtime=SimpleNamespace(verification=True,state=lambda:'running',stop=Mock(),panic=Mock(),thread=None,
@@ -81,6 +216,79 @@ class BackendTests(unittest.TestCase):
         self.path.write_text('{broken')
         with self.assertRaises(ValueError): self.store.load()
         self.assertEqual(self.path.read_text(), '{broken')
+
+    def test_running_save_applies_prospective_settings_and_restores_disk_on_runtime_failure(self):
+        self.state = 'running'
+        runtime = SimpleNamespace(active_settings=lambda: {**settings.DEFAULTS},
+                                  apply_live_settings=Mock(return_value={'immediate': ['confidence'], 'next_start': ['language']}))
+        store = ProfileStore(settings, lambda: self.state, self.store.devices, runtime=runtime)
+        _, revision = store.load()
+        store.apply({'confidence': .9, 'language': 'Malayalam'}, revision)
+        self.assertEqual(json.loads(self.path.read_text())['confidence'], .9)
+        runtime.apply_live_settings.assert_called_once_with({'confidence': .9, 'language': 'Malayalam'})
+        previous = self.path.read_bytes()
+        _, revision = store.load()
+        runtime.apply_live_settings.side_effect = RuntimeError('private provider exception')
+        with self.assertRaisesRegex(ValueError, 'previous saved settings were restored'):
+            store.apply({'confidence': .8}, revision)
+        self.assertEqual(self.path.read_bytes(), previous)
+
+    def test_running_reconnect_is_pending_blocks_second_save_and_rolls_back_on_failure(self):
+        from concurrent.futures import Future
+        self.state = 'running'
+        future = Future()
+        runtime = SimpleNamespace(active_settings=lambda: {**settings.DEFAULTS, 'deepgram_api_key': 'private'},
+                                  apply_live_settings=Mock(return_value={'pending': True, 'status': 'reconnecting',
+                                                                         'streams': ['primary']}))
+        store = ProfileStore(settings, lambda: self.state, self.store.devices, runtime=runtime)
+        _, revision = store.load()
+        store.apply({'language': 'Malayalam', 'stt_engine': 'sarvam'}, revision)
+        self.assertTrue(store.read()['apply_effects']['pending'])
+        _, next_revision = store.load()
+        with self.assertRaisesRegex(ValueError, 'still reconnecting'):
+            store.apply({'confidence': .9}, next_revision)
+        saved_revision = store.pending_transaction['saved_revision']
+        store.complete_runtime_apply(False, 'RuntimeError')
+        self.assertEqual(json.loads(self.path.read_text())['language'], settings.DEFAULTS['language'])
+        self.assertEqual(store.read()['apply_effects']['status'], 'recovered')
+        self.assertIsNone(store.pending_transaction)
+
+    def test_running_reconnect_success_reports_active_and_saved_completion(self):
+        self.state = 'running'
+        runtime = SimpleNamespace(active_settings=lambda: {**settings.DEFAULTS},
+                                  apply_live_settings=Mock(return_value={'pending': True, 'status': 'reconnecting',
+                                                                         'streams': ['primary', 'secondary']}))
+        store = ProfileStore(settings, lambda: self.state, self.store.devices, runtime=runtime)
+        _, revision = store.load()
+        store.apply({'dual_stt_enabled': True, 'secondary_language': 'en'}, revision)
+        store.complete_runtime_apply(True)
+        self.assertEqual(store.read()['apply_effects']['status'], 'applied')
+        self.assertEqual(store.read()['apply_effects']['streams'], ['primary', 'secondary'])
+        self.assertFalse(store.read()['apply_effects'].get('pending', False))
+
+    def test_runtime_routes_shared_mic_to_both_streams_and_primary_language_only_to_primary(self):
+        from desktop_backend import EngineRuntime
+        from concurrent.futures import Future
+        active = {**settings.DEFAULTS, 'deepgram_api_key': 'private', 'dual_stt_enabled': True,
+                  'secondary_language': 'ml', 'secondary_stt_engine': 'sarvam', 'sarvam_api_key': 'private'}
+        request = Mock(return_value=Future())
+        runtime = EngineRuntime.__new__(EngineRuntime)
+        runtime.engine = SimpleNamespace(request_stt_restart=request)
+        runtime.settings_lock = threading.RLock()
+        runtime._active_settings = dict(active)
+        runtime.state = Mock(return_value='running')
+        runtime.loop = SimpleNamespace(is_running=lambda: True)
+        with patch('desktop_backend.start_problem', return_value=''):
+            effect = runtime.apply_live_settings({'mic_index': 4, 'mic_device_key': 'a' * 32})
+        self.assertTrue(effect['pending'])
+        self.assertEqual(request.call_args.args[0], {'primary', 'secondary'})
+        self.assertEqual(request.call_args.kwargs['rollback_values'], active)
+        runtime._reconnect_pending = False
+        request.reset_mock()
+        request.return_value = Future()
+        with patch('desktop_backend.start_problem', return_value=''):
+            runtime.apply_live_settings({'language': 'Hindi'})
+        self.assertEqual(request.call_args.args[0], {'primary'})
 
     def test_configuration_preserves_engine_guards_and_credentials(self):
         def configure(language='en', mic_index=0, confidence=.75, manual_confirm=True, verify=True,

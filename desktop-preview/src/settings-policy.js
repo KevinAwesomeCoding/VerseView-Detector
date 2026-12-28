@@ -12,7 +12,7 @@
   const watcherDefaults = {watcher_enabled:false,watcher_provider:'groq',watcher_batch_interval:5,watcher_auto_confidence:.85,watcher_passive_confidence:.60,watcher_window_lines:10,watcher_window_seconds:40,watcher_cooldown:60};
   const watcherProviders={groq:'Groq',cerebras:'Cerebras',mistral:'Mistral',local:'Local LLM'};
   const defaults={...detectionDefaults,...watcherDefaults,...session.defaults,...options.defaults};
-  const fields = ['language', 'stt_engine', 'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine', 'mic_index', 'remote_url', 'bible_translation', ...Object.keys(defaults)];
+  const fields = ['language', 'stt_engine', 'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine', 'mic_index', 'mic_device_key', 'remote_url', 'bible_translation', ...Object.keys(defaults)];
   function providersFor(language) {
     const allowed = ['deepgram', 'gladia', 'gcp', 'local_whisper'];
     if (['ml', 'hi'].includes(language)) allowed.splice(1, 0, 'sarvam');
@@ -39,6 +39,7 @@
     if (key === 'dual_stt_enabled') return typeof value === 'boolean';
     if (key === 'secondary_language') return value === null || ['en', 'ml', 'hi'].includes(value);
     if (key === 'mic_index') return Number.isSafeInteger(value) && value >= 0;
+    if (key === 'mic_device_key') return typeof value === 'string' && (value === 'system-default' || !value || /^[a-f0-9]{32}$/.test(value));
     if (key === 'remote_url') {
       if (typeof value !== 'string' || value.length > 512 || /[\s\x00-\x1f\x7f]/.test(value)) return false;
       try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !!url.hostname
@@ -55,15 +56,45 @@
   }
   function decode(value) {
     if (!value || !/^[a-f0-9]{32}$/.test(value.revision) || !value.values || !Array.isArray(value.devices)) return null;
-    const values = {};
-    for (const key of fields) {
-      const item = value.values[key] ?? defaults[key];
+    const projectValues = raw => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+      const values = {};
+      for (const key of fields) {
+      const item = raw[key] ?? defaults[key];
       // Invalid legacy values stay empty so the user can correct them without exporting arbitrary text.
       values[key] = validField(key, item) ? item : Object.hasOwn(defaults, key) ? defaults[key] : key === 'mic_index' ? -1 : key === 'secondary_language' ? null : key === 'dual_stt_enabled' ? false : '';
+      }
+      return values;
+    };
+    const values = projectValues(value.values);
+    const deviceStatus = value.devices_status && ['checking', 'ready', 'empty', 'failed'].includes(value.devices_status.status)
+      ? { status: value.devices_status.status, message: typeof value.devices_status.message === 'string' ? value.devices_status.message.slice(0, 180) : '',
+          test: value.devices_status.test && ['idle', 'checking', 'signal', 'quiet', 'failed', 'cancelled'].includes(value.devices_status.test.status)
+            ? { status: value.devices_status.test.status, message: typeof value.devices_status.test.message === 'string' ? value.devices_status.test.message.slice(0, 180) : '' }
+            : { status: 'idle', message: '' } }
+      : { status: 'unknown', message: '' };
+    const applyEffects = value.apply_effects && typeof value.apply_effects === 'object' ? {
+      immediate: Array.isArray(value.apply_effects.immediate) ? value.apply_effects.immediate.filter(key => fields.includes(key)).slice(0, fields.length) : [],
+      next_start: Array.isArray(value.apply_effects.next_start) ? value.apply_effects.next_start.filter(key => fields.includes(key)).slice(0, fields.length) : [],
+      pending: value.apply_effects.pending === true,
+      status: ['reconnecting', 'applied', 'recovered', 'recovery_required'].includes(value.apply_effects.status) ? value.apply_effects.status : '',
+      streams: Array.isArray(value.apply_effects.streams) ? value.apply_effects.streams.filter(role => role === 'primary' || role === 'secondary').slice(0, 2) : [],
+      message: typeof value.apply_effects.message === 'string' ? value.apply_effects.message.slice(0, 180) : ''
+    } : { immediate: [], next_start: [] };
+    const audioStatus = {};
+    if (value.audio_status && typeof value.audio_status === 'object') for (const role of ['primary', 'secondary']) {
+      const row = value.audio_status[role];
+      if (row && typeof row === 'object') audioStatus[role] = {
+        level_dbfs: typeof row.level_dbfs === 'number' && Number.isFinite(row.level_dbfs) ? Math.max(-90, Math.min(0, row.level_dbfs)) : null,
+        has_frames: row.has_frames === true,
+        age_seconds: typeof row.age_seconds === 'number' && Number.isFinite(row.age_seconds) ? Math.max(0, Math.min(60, row.age_seconds)) : 60
+      };
     }
-    return { revision: value.revision, values, cloud: cloud.decode(value.cloud), devices: value.devices.slice(0, 256)
+    return { revision: value.revision, devices_revision: /^[a-f0-9]{32}$/.test(value.devices_revision || '') ? value.devices_revision : '',
+      values, active_values: projectValues(value.active_values), apply_effects: applyEffects,
+      cloud: cloud.decode(value.cloud), devices_status: deviceStatus, audio_status: audioStatus, devices: value.devices.slice(0, 256)
       .filter(item => item && Number.isSafeInteger(item.id) && item.id >= 0 && typeof item.label === 'string')
-      .map(item => ({ id: item.id, label: item.label.slice(0, 160) })) };
+      .map(item => ({ id: item.id, stable_id: typeof item.stable_id === 'string' && /^[a-f0-9]{32}$/.test(item.stable_id) ? item.stable_id : '', label: item.label.slice(0, 160), is_default: item.is_default === true })) };
   }
   const api = Object.freeze({ languages, providers, bibles, fields, watcherProviders, providersFor, validatePatch, decode });
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

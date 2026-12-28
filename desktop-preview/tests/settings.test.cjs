@@ -9,6 +9,7 @@ const values = { language: 'English', stt_engine: 'deepgram', dual_stt_enabled: 
   bible_translation: 'KJV', remote_url: 'http://127.0.0.1:50010/control.html' };
 test('settings boundary allows only typed non-secret fields', () => {
   assert.deepEqual(policy.validatePatch({ mic_index: 2, dual_stt_enabled: true }), { mic_index: 2, dual_stt_enabled: true });
+  assert.deepEqual(policy.validatePatch({ mic_device_key: 'system-default' }), { mic_device_key: 'system-default' });
   assert.deepEqual(policy.validatePatch({confidence:.9,manual_confirm:false,verify:true,verse_interrupt:true,spoken_numeral_mode:true,smart_amen:false}),
     {confidence:.9,manual_confirm:false,verify:true,verse_interrupt:true,spoken_numeral_mode:true,smart_amen:false});
   assert.deepEqual(policy.validatePatch({auto_clear_verse:false,auto_clear_verse_seconds:90}),{auto_clear_verse:false,auto_clear_verse_seconds:90});
@@ -29,8 +30,14 @@ test('settings URLs exclude secrets, file schemes and malformed ports', () => {
 });
 test('settings decoder drops arbitrary fields and invalid URLs', () => {
   const decoded = policy.decode({ revision: 'a'.repeat(32), values: { ...values, api_key: 'private', remote_url: 'http://u:private@host' },
+    audio_status: { primary: { level_dbfs: -32, has_frames: true, age_seconds: .2, api_key: 'private' } },
+    apply_effects: { pending: true, status: 'reconnecting', streams: ['primary', 'secret-role'], message: 'Reconnecting selected stream.', api_key: 'private' },
     devices: [{ id: 0, label: 'Test microphone', api_key: 'private' }] });
   assert.equal(decoded.values.remote_url, '');
+  assert.deepEqual(decoded.apply_effects.streams, ['primary']);
+  assert.equal(decoded.apply_effects.pending, true);
+  assert.equal(decoded.apply_effects.status, 'reconnecting');
+  assert.deepEqual(decoded.audio_status.primary, { level_dbfs: -32, has_frames: true, age_seconds: .2 });
   assert.equal(JSON.stringify(decoded).includes('private'), false);
   assert.equal(policy.decode({ revision: '../../settings', values, devices: [] }), null);
 });
@@ -61,8 +68,10 @@ test('settings requests carry exact host/session/revision and bounded changes', 
 });
 test('running, stale, read-only and changed settings reject submission without writes', async t => {
   const f = setup(t), update = { revision: f.session.control.settings.revision, changes: { mic_index: 2 } };
-  f.session.control.state = 'running';
-  await assert.rejects(f.client.submit(f.session.session_id, 'save_settings', undefined, update));
+  f.session.control.state = 'running'; f.session.control.actions = ['save_settings'];
+  const liveSave = await f.client.submit(f.session.session_id, 'save_settings', undefined, update);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.inbox, `command-${liveSave.id}.json`))).action, 'save_settings');
+  fs.rmSync(path.join(f.inbox, `command-${liveSave.id}.json`));
   f.session.control.state = 'stopped'; f.snapshot.connection = 'stale';
   await assert.rejects(f.client.submit(f.session.session_id, 'save_settings', undefined, update));
   f.snapshot.connection = 'connected'; f.session.control.actions = ['start'];

@@ -83,7 +83,8 @@ def read_commands():
     commands.put('finish')
 
 
-broker = DesktopControl(observer_feed._publisher, lambda: state, start, stop, enabled=True, settings=settings_adapter)
+broker = DesktopControl(observer_feed._publisher, lambda: state, start, stop, enabled=True, settings=settings_adapter,
+                        refresh_devices=(lambda: True) if args.settings else None)
 engine.CONFIRM_REQUEST_CALLBACK = lambda *args: broker.confirm(*args, cancelled=lambda: state != 'running')
 threading.Thread(target=read_commands, daemon=True).start()
 observer_feed._publisher.flush()

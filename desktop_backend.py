@@ -14,10 +14,12 @@ import logging
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import sys
 import threading
 import time
+import uuid
 from service_schedule import effective_start_settings
 from desktop_recovery import SessionRecovery, RecoveryError
 from desktop_warmup import SessionWarmup
@@ -27,6 +29,180 @@ from desktop_outline import SessionOutline
 
 class BackendError(ValueError):
     pass
+
+
+def enumerate_input_devices():
+    """Return bounded input inventory with a name-independent session key."""
+    import pyaudio
+    audio = pyaudio.PyAudio()
+    found, hosts = [], {}
+    try:
+        try: default_index = int(audio.get_default_input_device_info().get('index', -1))
+        except Exception: default_index = -1
+        for index in range(audio.get_device_count()):
+            info = audio.get_device_info_by_index(index)
+            if info.get('maxInputChannels', 0) <= 0:
+                continue
+            host_index = int(info.get('hostApi', -1))
+            if host_index not in hosts:
+                try: hosts[host_index] = str(audio.get_host_api_info_by_index(host_index).get('name', 'Audio'))[:80]
+                except Exception: hosts[host_index] = 'Audio'
+            name = str(info.get('name', 'Input device'))[:120]
+            host = hosts[host_index]
+            signature = (host.casefold(), name.casefold(), str(int(info.get('maxInputChannels', 0))),
+                         str(info.get('defaultSampleRate', '')))
+            found.append((index, name, host, signature, index == default_index))
+    finally:
+        audio.terminate()
+    totals, ordinals = {}, {}
+    for _, _, _, signature, _ in found: totals[signature] = totals.get(signature, 0) + 1
+    rows = []
+    for index, name, host, signature, is_default in found[:256]:
+        ordinal = ordinals.get(signature, 0) + 1
+        ordinals[signature] = ordinal
+        identity = '\0'.join((*signature, str(totals[signature]), str(ordinal)))
+        stable_id = hashlib.sha256(identity.encode('utf-8', 'replace')).hexdigest()[:32]
+        suffix = f' · {host}' + (f' · device {ordinal} of {totals[signature]}' if totals[signature] > 1 else '')
+        rows.append({'id': index, 'stable_id': stable_id, 'label': (name + suffix)[:160],
+                     'is_default': is_default})
+    return rows
+
+
+class DeviceInventory:
+    """Coalesced background PyAudio scans; failures keep the last known list."""
+    def __init__(self, enumerate_devices, initial=None, on_change=None):
+        self.enumerate_devices = enumerate_devices
+        self.on_change = on_change
+        self.lock = threading.RLock()
+        self.devices = self._checked(initial or [], allow_missing_keys=True)
+        self.revision = uuid.uuid4().hex
+        self.status = 'ready' if initial is not None else 'checking'
+        self.message = ''
+        self.worker = None
+        self.test = {'status': 'idle', 'message': ''}
+        self.test_worker = None
+        self.test_cancel = threading.Event()
+        if initial is None:
+            self.refresh()
+
+    @property
+    def busy(self):
+        with self.lock: return bool(self.worker and self.worker.is_alive())
+
+    def snapshot(self):
+        with self.lock:
+            return {'revision': self.revision, 'status': self.status,
+                    'message': self.message, 'devices': [dict(row) for row in self.devices],
+                    'test': dict(self.test)}
+
+    @property
+    def test_busy(self):
+        with self.lock: return bool(self.test_worker and self.test_worker.is_alive())
+
+    def test_microphone(self, device_id, stable_key, rate=16000, chunk=4096):
+        with self.lock:
+            device = next((row for row in self.devices if row['id'] == device_id and
+                           (row['stable_id'] == stable_key or stable_key == 'system-default' and row.get('is_default'))), None)
+            if not device: raise BackendError('Microphone changed or disconnected. Refresh and select it again.')
+            if self.worker and self.worker.is_alive(): raise BackendError('Wait for microphone discovery to finish.')
+            if self.test_worker and self.test_worker.is_alive(): raise BackendError('A microphone check is already running.')
+            self.test = {'status': 'checking', 'message': 'Checking the selected input locally; audio is not saved or sent.'}
+            self.test_cancel.clear()
+            def run():
+                audio = stream = None
+                status, message = 'failed', 'No audio frames were received. Check the selected device and microphone permission.'
+                try:
+                    from stt_providers.utils import open_microphone, teardown_microphone
+                    audio, stream = open_microphone(device_id, rate, chunk)
+                    samples = []
+                    for _ in range(max(1, min(5, int(rate / chunk)))):
+                        if self.test_cancel.is_set(): break
+                        samples.append(stream.read(chunk, exception_on_overflow=False))
+                    if self.test_cancel.is_set():
+                        status, message = 'cancelled', 'Microphone check cancelled; audio was discarded.'
+                    else:
+                        import math, struct
+                        raw = b''.join(samples); count = len(raw) // 2
+                        if count == 0:
+                            status, message = 'failed', 'No audio frames were received. Check the selected device and microphone permission.'
+                            raise RuntimeError('No audio frames')
+                        values = (item[0] for item in struct.iter_unpack('<h', raw[:count * 2]))
+                        squares = [sample * sample for sample in values]
+                        level = math.sqrt(sum(squares) / max(1, len(squares))) / 32768
+                        status = 'signal' if level > .001 else 'quiet'
+                        message = ('Input signal detected; test audio was discarded.' if level > .001 else
+                                   'Audio frames arrived but the input was quiet. Check the microphone and its gain.')
+                except Exception:
+                    status = 'cancelled' if self.test_cancel.is_set() else 'failed'
+                    message = ('Microphone check cancelled; audio was discarded.' if status == 'cancelled' else
+                               'No audio frames were received. Check the selected device and microphone permission.')
+                finally:
+                    if audio is not None: teardown_microphone(audio, stream, chunk, rate)
+                    with self.lock:
+                        self.test = {'status': status, 'message': message}
+                        self.test_worker = None
+            self.test_worker = threading.Thread(target=run, name='VerseViewMicTest', daemon=True)
+            self.test_worker.start()
+            return True
+
+    def cancel_microphone_test(self):
+        self.test_cancel.set()
+        with self.lock: worker = self.test_worker
+        if worker and worker is not threading.current_thread(): worker.join(timeout=2)
+        return not worker or not worker.is_alive()
+
+    @staticmethod
+    def _checked(rows, allow_missing_keys=False):
+        checked, ids, duplicate_counts = [], set(), {}
+        for row in rows[:256]:
+            device_id = row.get('id')
+            if type(device_id) is not int or device_id < 0: continue
+            label = str(row.get('label', 'Input device'))[:160]
+            stable_id = row.get('stable_id')
+            if stable_id is None and allow_missing_keys:
+                identity = hashlib.sha256(label.casefold().encode('utf-8', 'replace')).hexdigest()[:24]
+                duplicate_counts[identity] = duplicate_counts.get(identity, 0) + 1
+                stable_id = hashlib.sha256(f'{identity}:{duplicate_counts[identity]}'.encode()).hexdigest()[:32]
+            if not isinstance(stable_id, str) or not re.fullmatch(r'[a-f0-9]{32}', stable_id) or stable_id in ids: continue
+            ids.add(stable_id)
+            checked.append({'id': device_id, 'stable_id': stable_id, 'label': label,
+                            'is_default': row.get('is_default') is True})
+        return checked
+
+    def refresh(self):
+        with self.lock:
+            if self.test_worker and self.test_worker.is_alive(): return False
+            if self.worker and self.worker.is_alive(): return False
+            self.status, self.message = 'checking', 'Checking connected input devices.'
+            def scan():
+                changed = False
+                try:
+                    rows = self.enumerate_devices()
+                    checked = self._checked(rows)
+                    with self.lock:
+                        if checked != self.devices:
+                            self.devices = checked
+                            self.revision = uuid.uuid4().hex
+                            changed = True
+                        self.status = 'ready' if checked else 'empty'
+                        self.message = ('No input devices are available. Check device connection and microphone permission.' if not checked else
+                                        'No system-default microphone is available. Pinned inputs remain selectable.'
+                                        if not any(row.get('is_default') for row in checked) else 'Input devices refreshed.')
+                except Exception:
+                    logging.getLogger(__name__).warning('Input device discovery failed; driver details were omitted.')
+                    with self.lock:
+                        self.status = 'failed'
+                        self.message = ('Device refresh failed; the previous list is retained.'
+                                        if self.devices else 'Device refresh failed. Check microphone permission and audio services.')
+                finally:
+                    with self.lock: self.worker = None
+                    callback = self.on_change
+                    if callback:
+                        try: callback(changed)
+                        except Exception: logging.getLogger(__name__).exception('Device inventory change handler failed')
+            self.worker = threading.Thread(target=scan, name='VerseViewDeviceScan', daemon=True)
+            self.worker.start()
+            return True
 
 
 class ProfileLock:
@@ -51,8 +227,13 @@ class ProfileLock:
 
 
 class ProfileStore:
-    def __init__(self, config, state, devices):
+    def __init__(self, config, state, devices, device_status=None, runtime=None):
         self.config, self.state, self.devices = config, state, devices
+        self.device_status = device_status or (lambda: {'status': 'ready', 'message': ''})
+        self.runtime = runtime
+        self.apply_lock = threading.Lock()
+        self.last_apply = {'immediate': [], 'next_start': []}
+        self.pending_transaction = None
 
     def load(self):
         path = self.config._settings_path()
@@ -60,25 +241,89 @@ class ProfileStore:
         value = json.loads(data)
         if not isinstance(value, dict):
             raise BackendError('Backend settings are invalid.')
-        return {**self.config.DEFAULTS, **value}, hashlib.sha256(data).hexdigest()
+        values = {**self.config.DEFAULTS, **value}
+        if values.get('mic_device_key') == 'system-default':
+            default = next((row for row in self.devices() if row.get('is_default')), None)
+            values['mic_index'] = default['id'] if default else -1
+        return values, hashlib.sha256(data).hexdigest()
 
     def read(self):
         values, revision = self.load()
-        return dict(values=values, storage_revision=revision, devices=self.devices())
+        active = self.runtime.active_settings() if self.runtime and hasattr(self.runtime, 'active_settings') else None
+        effects = dict(self.last_apply)
+        if self.pending_transaction:
+            effects = {**effects, 'pending': True, 'status': 'reconnecting',
+                       'streams': list(self.pending_transaction.get('roles', []))}
+        audio = self.runtime.audio_status() if self.runtime and hasattr(self.runtime, 'audio_status') else {}
+        return dict(values=values, active_values=active, apply_effects=effects, audio_status=audio,
+                    storage_revision=revision, devices=self.devices(), devices_status=self.device_status())
 
     def apply(self, changes, expected_storage):
         from desktop_settings import SettingsError
-        if self.state() != 'stopped':
-            raise SettingsError('Stop the engine before changing settings.')
-        if getattr(self,'blocked',lambda:False)():
-            raise SettingsError('Wait for settings sync before saving settings.')
-        values, revision = self.load()
-        if revision != expected_storage:
-            raise SettingsError('Settings changed elsewhere. Reload before saving.')
-        values.update(changes)
-        values['bible_translation'] = values['bible_translation'].lower()
-        if not self.config.save(values):
-            raise SettingsError('Could not save backend settings; previous values retained.')
+        with self.apply_lock:
+            state = self.state()
+            if state not in ('stopped', 'running') or (state == 'running' and self.runtime is None):
+                raise SettingsError('Settings cannot be changed while the engine is starting or stopping.')
+            if getattr(self,'blocked',lambda:False)():
+                raise SettingsError('Wait for settings sync before saving settings.')
+            if self.pending_transaction:
+                raise SettingsError('A settings change is still reconnecting. Stop remains available; retry after it completes.')
+            if getattr(self, 'mic_test_busy', lambda: False)():
+                raise SettingsError('Finish the brief microphone test before saving a device or speech change.')
+            values, revision = self.load()
+            if revision != expected_storage:
+                raise SettingsError('Settings changed elsewhere. Reload before saving.')
+            if 'mic_device_key' in changes:
+                key = changes.get('mic_device_key')
+                selected = (next((row for row in self.devices() if row.get('is_default')), None)
+                            if key == 'system-default' else
+                            next((row for row in self.devices() if row.get('stable_id') == key), None))
+                if not selected or selected.get('id') != changes.get('mic_index', values.get('mic_index')):
+                    raise SettingsError('The selected microphone changed or disconnected. Refresh and choose it again.')
+            previous = dict(values)
+            values.update(changes)
+            values['bible_translation'] = values['bible_translation'].lower()
+            if not self.config.save(values):
+                raise SettingsError('Could not save backend settings; previous values retained.')
+            if state == 'running':
+                try:
+                    applied = self.runtime.apply_live_settings(changes)
+                except Exception:
+                    if not self.config.save(previous):
+                        raise SettingsError('Live settings apply failed and saved recovery also failed. Stop listening and inspect the detector log.') from None
+                    raise SettingsError('Live settings apply failed; previous saved settings were restored.') from None
+                if applied.get('pending'):
+                    _saved, saved_revision = self.load()
+                    self.pending_transaction = {'previous': previous, 'saved_revision': saved_revision,
+                                                'roles': applied.get('streams', []), 'changes': dict(changes)}
+                    self.last_apply = applied
+                else:
+                    self.last_apply = applied
+            else:
+                self.last_apply = {'immediate': [], 'next_start': list(changes)}
+
+    def complete_runtime_apply(self, success, message=''):
+        """Finish a background in-session reconnect and restore saved values on failure."""
+        with self.apply_lock:
+            tx = self.pending_transaction
+            if not tx:
+                return
+            if success:
+                self.last_apply = {'immediate': sorted(tx['changes']), 'next_start': [],
+                                   'pending': False, 'status': 'applied',
+                                   'streams': tx['roles'], 'message': ''}
+            else:
+                try:
+                    _current, revision = self.load()
+                    restored = revision == tx['saved_revision'] and self.config.save(tx['previous'])
+                except Exception:
+                    restored = False
+                self.last_apply = {'immediate': [], 'next_start': [], 'pending': False,
+                                   'status': 'recovered' if restored else 'recovery_required',
+                                   'streams': tx['roles'],
+                                   'message': ('Reconnect failed; previous settings restored.' if restored
+                                               else 'Reconnect failed and settings recovery needs operator attention.')}
+            self.pending_transaction = None
 
     def apply_import(self,changes,credential,expected_storage):
         return self.apply_sync(changes,credential,expected_storage,imported=True)
@@ -158,6 +403,9 @@ class EngineRuntime:
         self.verification = verification
         self.thread = self.loop = None
         self.stop_requested = threading.Event()
+        self.settings_lock = threading.RLock()
+        self._active_settings = None
+        self._reconnect_pending = False
         self.error = ''
         self.recovery = SessionRecovery(profile)
         self.checkpoint_due = 0
@@ -206,6 +454,8 @@ class EngineRuntime:
             mapped.update(live_points_callback=callback, live_points_get_current_cb=current,
                           live_points_status_callback=status, live_points_enabled=bool(values.get('live_points_llm_enabled')))
         self.engine.configure(**mapped)
+        if not hasattr(self, 'settings_lock'): self.settings_lock = threading.RLock()
+        with self.settings_lock: self._active_settings = dict(values)
         if hasattr(self, 'operator'): self.operator.apply_mode()
         if hasattr(self, 'outline'):
             self.outline.provider_ready = bool(self.engine.LLM_ENABLED and
@@ -225,6 +475,70 @@ class EngineRuntime:
         self.thread = threading.Thread(target=self._run, args=(values,), name='VerseViewEngine', daemon=True)
         self.thread.start()
         return True
+
+    def active_settings(self):
+        with self.settings_lock:
+            return dict(self._active_settings) if self._active_settings is not None and self.state() == 'running' else None
+
+    def audio_status(self):
+        try: return self.engine.get_input_levels()
+        except Exception: return {}
+
+    def apply_live_settings(self, changes):
+        """Apply scalar settings or schedule a targeted provider/microphone replacement."""
+        from desktop_settings import apply_live_patch
+        if self.state() != 'running': raise BackendError('Listening changed while settings were being saved.')
+        with self.settings_lock:
+            if self.state() != 'running': raise BackendError('Listening changed while settings were being saved.')
+            if getattr(self, '_reconnect_pending', False): raise BackendError('A speech stream is already reconnecting. Stop and panic remain available.')
+            if self._active_settings is None: raise BackendError('Active settings are unavailable; stop and restart safely.')
+            merged = {**self._active_settings, **changes}
+            if start_problem(merged): raise BackendError(start_problem(merged))
+            shared = {'mic_index', 'mic_device_key', 'rate', 'chunk'}
+            primary = {'language', 'stt_engine', 'deepgram_api_key', 'assemblyai_api_key',
+                       'sarvam_api_key', 'sarvam_api_key_backup', 'gladia_api_key',
+                       'gcp_credentials_path', 'aai_turn_cutoff', 'gcp_interim_flush',
+                       'malayalam_transliteration'}
+            secondary = {'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine',
+                         'deepgram_api_key', 'assemblyai_api_key', 'sarvam_api_key',
+                         'sarvam_api_key_backup', 'gladia_api_key', 'gcp_credentials_path',
+                         'aai_turn_cutoff', 'gcp_interim_flush', 'malayalam_transliteration'}
+            roles = set()
+            if set(changes) & shared:
+                roles.add('primary')
+                if self._active_settings.get('dual_stt_enabled') or merged.get('dual_stt_enabled'):
+                    roles.add('secondary')
+            if set(changes) & primary: roles.add('primary')
+            if set(changes) & secondary: roles.add('secondary')
+            if roles:
+                if not hasattr(self, 'loop') or not self.loop or not self.loop.is_running():
+                    raise BackendError('The live STT event loop is unavailable; settings were not applied.')
+                future = self.engine.request_stt_restart(roles, merged,
+                    secondary_enabled=(merged.get('dual_stt_enabled')
+                                       if 'dual_stt_enabled' in changes else None),
+                    rollback_values=dict(self._active_settings))
+                self._reconnect_pending = True
+                future.add_done_callback(lambda task: self._finish_stream_reconnect(task, changes))
+                return {'immediate': [], 'next_start': [], 'pending': True,
+                        'status': 'reconnecting', 'streams': sorted(roles)}
+            effects = apply_live_patch(self.engine, changes)
+            if self._active_settings is None: self._active_settings = {}
+            self._active_settings.update({key: changes[key] for key in effects['immediate']})
+            return effects
+
+    def _finish_stream_reconnect(self, future, changes):
+        success, message = True, ''
+        try:
+            future.result()
+        except Exception as exc:
+            success, message = False, type(exc).__name__
+            logger.warning('Live STT reconnect failed; recovering saved settings (%s).', message)
+        if success:
+            with self.settings_lock:
+                if self._active_settings is not None:
+                    self._active_settings.update(changes)
+        with self.settings_lock: self._reconnect_pending = False
+        self.profile.complete_runtime_apply(success, message)
 
     def stop(self):
         self.stop_requested.set()
@@ -268,7 +582,9 @@ class EngineRuntime:
             self.checkpoint('stopped')
             if hasattr(self, 'operator'): self.operator.normal_stop_save()
             if not (hasattr(self, 'operator') and self.operator.emergency):
-                self._save_session(values)
+                with self.settings_lock:
+                    save_values = {**values, **(self._active_settings or {})}
+                self._save_session(save_values)
         except Exception:
             self.warmup.cancel()
             self.suggestions.cancel()
@@ -333,11 +649,13 @@ class BackendHost:
         from desktop_control import DesktopControl
         from desktop_settings import DesktopSettings
         self.config, self.publisher, self.runtime = config, publisher, runtime
+        self.verification = bool(getattr(runtime, 'verification', False))
         self.closing = False
         self.notice = 'Recognition is stopped. Automatic listening requires this computer’s explicit startup preference.'
-        self.devices = devices
+        self.inventory = devices if isinstance(devices, DeviceInventory) else DeviceInventory(lambda: devices, initial=devices)
+        self.inventory.on_change = self._device_inventory_changed
         self.clock = clock
-        self.store = ProfileStore(config, self.state, lambda: self.devices)
+        self.store = ProfileStore(config, self.state, self.device_rows, self.device_status, runtime=runtime)
         self.settings = DesktopSettings(self.store.read, self.store.apply)
         if hasattr(runtime, 'notes'): runtime.notes.prepare_provider = self.prepare_notes_provider
         if hasattr(runtime, 'verses'): runtime.verses.translation = lambda: self.store.load()[0].get('bible_translation', 'kjv')
@@ -352,13 +670,44 @@ class BackendHost:
         self.sync=SettingsSync(config,self.store.load,self.store.apply_sync,self.sync_ready,**sync_options)
         from desktop_connections import Connections
         runtime.connections=Connections(runtime,self.store,self.settings)
+        self.store.mic_test_busy=lambda:self.inventory.test_busy
         self.store.blocked=lambda:self.sync.busy or runtime.connections.busy
         self.sync.auto_start()
         self.publisher.begin({'streams': {}}, origin='callback-replay' if runtime.verification else 'engine')
         self.control = DesktopControl(publisher, self.state, self.start, runtime.stop, enabled=True, settings=self.settings,
                                       panic=runtime.panic, recovery=getattr(runtime, 'recovery', None),
                                       suggestions=getattr(runtime, 'suggestions', None), outline=getattr(runtime, 'outline', None),bot=self.bot,sync=self.sync,operator=getattr(runtime,'operator',None),verses=getattr(runtime,'verses',None), notes=getattr(runtime,'notes',None), connections=runtime.connections,
-                                      engine=getattr(runtime, 'engine', None), preference_path=runtime.profile/'approval-preferences.json')
+                                      engine=getattr(runtime, 'engine', None), preference_path=runtime.profile/'approval-preferences.json',
+                                      refresh_devices=self.request_device_refresh,
+                                      test_microphone=self.test_microphone)
+
+    @property
+    def devices(self): return self.inventory.snapshot()['devices']
+
+    def device_rows(self): return self.inventory.snapshot()['devices']
+
+    def device_status(self):
+        snapshot = self.inventory.snapshot()
+        return {key: snapshot[key] for key in ('status', 'message')} | {'test': snapshot['test']}
+
+    def request_device_refresh(self):
+        return self.inventory.refresh()
+
+    def test_microphone(self, device_id, stable_key):
+        values, _ = self.store.load()
+        return self.inventory.test_microphone(device_id, stable_key,
+            values.get('rate', 16000), values.get('chunk', 4096))
+
+    def _device_inventory_changed(self, changed):
+        active = self.runtime.active_settings() if hasattr(self.runtime, 'active_settings') else None
+        if not active or active.get('mic_device_key') != 'system-default': return
+        default = next((row for row in self.inventory.snapshot()['devices'] if row.get('is_default')), None)
+        if default and default['id'] != active.get('mic_index'):
+            try:
+                self.runtime.apply_live_settings({'mic_index': default['id'], 'mic_device_key': 'system-default'})
+                self.notice = 'System-default microphone changed; reconnecting the active stream.'
+            except BackendError:
+                self.notice = 'System-default microphone changed; waiting for the current settings action to finish.'
 
     def prepare_notes_provider(self):
         # Saved-session summaries can initialize clients without opening audio or Chrome.
@@ -379,6 +728,11 @@ class BackendHost:
         return 'closed' if self.closing else self.runtime.state()
 
     def start(self):
+        if self.inventory.test_busy:
+            self.inventory.cancel_microphone_test()
+            if self.inventory.test_busy:
+                self.notice = 'The local microphone check is still closing. Wait a moment before Start.'
+                return False
         if self.sync.busy:
             self.notice='Wait for settings sync before starting recognition.'
             return False
@@ -389,8 +743,20 @@ class BackendHost:
             schedule_notice = ('Smart Schedule selected ' + scheduled +
                                (' with English secondary. ' if scheduled != 'English' else ' only. ')) if scheduled else ''
             from desktop_settings import project, validate_changes, SettingsError
-            validate_changes(project(values), project(values), self.devices)
-            if values.get('mic_index') not in {device['id'] for device in self.devices}:
+            inventory = self.inventory.snapshot()['devices']
+            selected = (next((device for device in inventory if device.get('is_default')), None)
+                        if values.get('mic_device_key') == 'system-default' else
+                        next((device for device in inventory if device['stable_id'] == values.get('mic_device_key')), None)
+                        if values.get('mic_device_key') else None)
+            if not values.get('mic_device_key') and not self.verification:
+                raise BackendError('Confirm the microphone in Settings after device discovery. This prevents an index change from selecting different hardware.')
+            if values.get('mic_device_key') and selected is None:
+                if values.get('mic_device_key') == 'system-default':
+                    raise BackendError('The system-default microphone is unavailable. Refresh devices or choose a pinned input.')
+                raise BackendError('The selected microphone is unavailable. Choose an available input; VerseView will not switch microphones automatically.')
+            if selected is not None: values['mic_index'] = selected['id']
+            validate_changes(project(values), project(values), inventory)
+            if values.get('mic_index') not in {device['id'] for device in inventory}:
                 raise BackendError('The selected microphone is no longer an input device. Choose a microphone in Settings and save before starting.')
             result = self.runtime.start(values, self.config, self.confirm)
             self.notice = schedule_notice + 'Engine start requested; device/provider readiness is reported separately.'
@@ -473,14 +839,11 @@ def main():
         if hasattr(signal, name): signal.signal(getattr(signal, name), lambda *_: shutdown.set())
     runtime = EngineRuntime(observer_feed._publisher, profile, args.verify_isolated)
     if args.verify_isolated:
-        devices = [{'id': 0, 'label': 'Verification microphone — no audio capture'}]
+        devices = [{'id': 0, 'stable_id': hashlib.sha256(b'verification-input').hexdigest()[:32],
+                    'label': 'Verification microphone — no audio capture'}]
     else:
-        import pyaudio
-        audio = pyaudio.PyAudio()
-        try:
-            devices = [{'id': index, 'label': str(audio.get_device_info_by_index(index)['name'])}
-                       for index in range(audio.get_device_count()) if audio.get_device_info_by_index(index).get('maxInputChannels', 0) > 0]
-        finally: audio.terminate()
+        # Enumeration is asynchronous so launch never waits on a driver or permission prompt.
+        devices = DeviceInventory(enumerate_input_devices)
     clock = None
     if args.verify_isolated:
         from backend_verification import verification_time

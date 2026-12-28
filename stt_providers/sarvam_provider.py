@@ -105,6 +105,7 @@ class SarvamProvider(STTProvider):
         # Open microphone — bail early if the device is unavailable.
         try:
             audio, stream = open_microphone(mic_index, rate, chunk)
+            self.mark_stream_ready()
         except RuntimeError as exc:
             logger.error(str(exc))
             return
@@ -115,7 +116,9 @@ class SarvamProvider(STTProvider):
         def _read_burst_blocking():
             frames = []
             for _ in range(_chunks_per_burst):
-                frames.append(stream.read(chunk, exception_on_overflow=False))
+                data = stream.read(chunk, exception_on_overflow=False)
+                self.report_audio_level(data)
+                frames.append(data)
             return b"".join(frames)
 
         loop = asyncio.get_event_loop()

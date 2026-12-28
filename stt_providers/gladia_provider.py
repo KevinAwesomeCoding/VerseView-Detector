@@ -87,6 +87,7 @@ class GladiaProvider(STTProvider):
         # Open microphone — bail early so teardown never runs with None handles.
         try:
             audio, stream = open_microphone(mic_index, rate, chunk)
+            self.mark_stream_ready()
         except RuntimeError as exc:
             logger.error(str(exc))
             return
@@ -100,7 +101,9 @@ class GladiaProvider(STTProvider):
         ssl_context = ssl.create_default_context(cafile=certifi.where())
 
         def _read_audio():
-            return stream.read(chunk, exception_on_overflow=False)
+            data = stream.read(chunk, exception_on_overflow=False)
+            self.report_audio_level(data)
+            return data
 
         try:
             # ── Reconnect loop ──────────────────────────────────────────────────
