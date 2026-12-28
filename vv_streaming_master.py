@@ -21,6 +21,7 @@ import threading
 import datetime as _dt
 import json
 import uuid
+import hashlib
 from free_cloud import FreeCloudRouter, UsageLedger, CloudError
 from observer_feed import begin as _observer_begin, emit as _observer_emit
 from collections import deque
@@ -1679,7 +1680,7 @@ def _log_local_llm_failure(role: str, exc: Exception) -> None:
 
 def _role_completion(role: str, messages: list, cloud_client, cloud_model: str,
                      *, temperature: float = 0.2, max_tokens=None,
-                     local_only_kwargs: dict = None):
+                     local_only_kwargs: dict = None, request_timeout=None):
     """The ONE routing point for a per-role LLM call.
 
     • Role left on "Cloud (default)" → identical to the pre-existing call:
@@ -1707,6 +1708,7 @@ def _role_completion(role: str, messages: list, cloud_client, cloud_model: str,
             return _client.chat.completions.create(
                 model=_client.model, messages=messages,
                 temperature=temperature, max_tokens=max_tokens,
+                **({'timeout': request_timeout} if request_timeout is not None else {}),
                 **(local_only_kwargs or {}),
             )
         except Exception as e:
@@ -1723,6 +1725,7 @@ def _role_completion(role: str, messages: list, cloud_client, cloud_model: str,
     return cloud_client.chat.completions.create(
         model=cloud_model, messages=messages,
         temperature=temperature, max_tokens=max_tokens,
+        **({'timeout': request_timeout} if request_timeout is not None else {}),
     )
 
 
@@ -2932,6 +2935,13 @@ def configure(
     watcher_window_lines=10,
     watcher_window_seconds=40,
     watcher_cooldown=60,
+    onwards_mode="auto", onwards_provider="inherit", onwards_model="", onwards_endpoint="",
+    onwards_transcript_preference="english_preferred", onwards_interval=3.0,
+    onwards_timeout=60, onwards_max_advances=40, onwards_requests_per_minute=10,
+    onwards_max_requests=180, onwards_instructions="", onwards_deepseek_api_key="",
+    onwards_freepi_api_key="", onwards_custom_api_key="",
+    onwards_freepi_terms_reviewed=False, onwards_freepi_external_consent=False,
+    onwards_freepi_use_basis="unset",
     # ── Local LLM (Ollama) — all optional, all default to today's behaviour ──
     local_llm_enabled=False,
     local_llm_endpoint="",          # blank → derived from host/port below
@@ -2988,10 +2998,47 @@ def configure(
     global DUAL_STT_ENABLED, SECONDARY_LANGUAGE, SECONDARY_PARSER
     global SECONDARY_DEEPGRAM_LANGUAGE, SECONDARY_DEEPGRAM_MODEL, SECONDARY_USE_SARVAM
     global _force_stopped, _stream_tasks, _stream_generations, _input_levels
+    global ONWARDS_MODE, ONWARDS_PROVIDER, ONWARDS_MODEL, ONWARDS_ENDPOINT
+    global ONWARDS_TRANSCRIPT_PREFERENCE, ONWARDS_INTERVAL, ONWARDS_TIMEOUT
+    global ONWARDS_MAX_ADVANCES, ONWARDS_REQUESTS_PER_MINUTE, ONWARDS_MAX_REQUESTS
+    global ONWARDS_INSTRUCTIONS, ONWARDS_DEEPSEEK_API_KEY, ONWARDS_FREEPI_API_KEY
+    global ONWARDS_CUSTOM_API_KEY, ONWARDS_FREEPI_TERMS_REVIEWED
+    global ONWARDS_FREEPI_EXTERNAL_CONSENT, ONWARDS_FREEPI_USE_BASIS
+    global ONWARDS_FREEPI_PROBE_OK, _ONWARDS_PROBE_FINGERPRINT
+    global _onwards_pending_streams, _onwards_stream_offsets, _onwards_total_requests
+    global _onwards_request_times, _onwards_accepted_count
+    global _onwards_fallback_timers
     _force_stopped = False
     _stream_tasks = {'primary': None, 'secondary': None}
     _stream_generations = {'primary': 0, 'secondary': 0}
     _input_levels = {'primary': None, 'secondary': None}
+    ONWARDS_MODE = onwards_mode if onwards_mode in ('auto', 'explicit', 'off', 'suggest') else 'auto'
+    ONWARDS_PROVIDER = onwards_provider if onwards_provider in ('inherit', 'groq', 'cerebras', 'mistral', 'local', 'deepseek', 'freepi', 'custom') else 'inherit'
+    ONWARDS_MODEL = str(onwards_model or '')[:160]
+    ONWARDS_ENDPOINT = str(onwards_endpoint or '')[:512]
+    ONWARDS_TRANSCRIPT_PREFERENCE = onwards_transcript_preference if onwards_transcript_preference in ('english_preferred', 'primary_only', 'either') else 'english_preferred'
+    ONWARDS_INTERVAL = max(1.0, min(60.0, float(onwards_interval or 3.0)))
+    ONWARDS_TIMEOUT = max(10, min(90, int(onwards_timeout or 60)))
+    ONWARDS_MAX_ADVANCES = max(1, min(200, int(onwards_max_advances or 40)))
+    ONWARDS_REQUESTS_PER_MINUTE = max(1, min(60, int(onwards_requests_per_minute or 10)))
+    ONWARDS_MAX_REQUESTS = max(1, min(1000, int(onwards_max_requests or 180)))
+    ONWARDS_INSTRUCTIONS = str(onwards_instructions or '')[:2000]
+    ONWARDS_DEEPSEEK_API_KEY = str(onwards_deepseek_api_key or '')
+    ONWARDS_FREEPI_API_KEY = str(onwards_freepi_api_key or '')
+    ONWARDS_CUSTOM_API_KEY = str(onwards_custom_api_key or '')
+    ONWARDS_FREEPI_TERMS_REVIEWED = onwards_freepi_terms_reviewed is True
+    ONWARDS_FREEPI_EXTERNAL_CONSENT = onwards_freepi_external_consent is True
+    ONWARDS_FREEPI_USE_BASIS = onwards_freepi_use_basis if onwards_freepi_use_basis in ('personal', 'written_authorization') else 'unset'
+    ONWARDS_FREEPI_PROBE_OK = bool(_ONWARDS_PROBE_FINGERPRINT and _ONWARDS_PROBE_FINGERPRINT == _onwards_probe_fingerprint('freepi', {
+        'onwards_freepi_api_key': ONWARDS_FREEPI_API_KEY, 'onwards_model': ONWARDS_MODEL,
+        'onwards_timeout': ONWARDS_TIMEOUT}))
+    _ONWARDS_PROBE_FINGERPRINT = ''  # one synthetic probe authorizes at most this single session
+    _stop_onwards()
+    _onwards_pending_streams = []
+    _onwards_fallback_timers = {}
+    _onwards_stream_offsets = {'primary': 0, 'secondary': 0}
+    _onwards_total_requests = _onwards_accepted_count = 0
+    _onwards_request_times = []
     global SECONDARY_STT_ENGINE
     global full_sermon_transcript_secondary
     global ASSEMBLYAI_API_KEY, STT_ENGINE, AAI_LANGUAGE, AAI_TURN_CUTOFF_SEC, GCP_INTERIM_FLUSH_SEC
@@ -4163,9 +4210,44 @@ onwards_book       = None
 onwards_chapter    = None
 onwards_verse      = None
 onwards_timer      = None
+_onwards_timer_generation = 0
 onwards_target_ref = None
 onwards_trigger    = None
 onwards_target_text = None
+_onwards_generation = 0
+_onwards_accepted_count = 0
+_onwards_request_times = []
+_onwards_total_requests = 0
+_onwards_stream_offsets = {'primary': 0, 'secondary': 0}
+_onwards_pending_streams = []
+_onwards_fallback_timers = {}
+_onwards_lock = threading.RLock()
+ONWARDS_MODE = 'auto'
+ONWARDS_PROVIDER = 'inherit'
+ONWARDS_MODEL = ''
+ONWARDS_ENDPOINT = ''
+ONWARDS_TRANSCRIPT_PREFERENCE = 'english_preferred'
+ONWARDS_INTERVAL = 3.0
+ONWARDS_TIMEOUT = 60
+ONWARDS_MAX_ADVANCES = 40
+ONWARDS_REQUESTS_PER_MINUTE = 10
+ONWARDS_MAX_REQUESTS = 180
+ONWARDS_INSTRUCTIONS = ''
+ONWARDS_DEEPSEEK_API_KEY = ''
+ONWARDS_FREEPI_API_KEY = ''
+ONWARDS_CUSTOM_API_KEY = ''
+ONWARDS_FREEPI_TERMS_REVIEWED = False
+ONWARDS_FREEPI_EXTERNAL_CONSENT = False
+ONWARDS_FREEPI_USE_BASIS = 'unset'
+ONWARDS_FREEPI_PROBE_OK = False
+_ONWARDS_PROBE_FINGERPRINT = ''
+
+
+def _onwards_probe_fingerprint(provider, values):
+    base = {'deepseek': 'https://api.deepseek.com', 'freepi': 'https://inference.freepi.ai/v1'}.get(provider, values.get('onwards_endpoint', ''))
+    key_name = {'deepseek': 'onwards_deepseek_api_key', 'freepi': 'onwards_freepi_api_key', 'custom': 'onwards_custom_api_key'}.get(provider, '')
+    payload = '\0'.join((provider, base or '', str(values.get('onwards_model') or ''), str(values.get(key_name) or '')))
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
 # Counter for consecutive NO matches — abort ONWARDS if clearly in wrong chapter
@@ -4177,7 +4259,20 @@ _ONWARDS_MISMATCH_LIMIT = 12  # abort after this many straight NO results
 
 
 def _stop_onwards():
-    global onwards_active, onwards_timer, onwards_target_ref, onwards_trigger, _onwards_consecutive_no
+    global onwards_active, onwards_timer, onwards_target_ref, onwards_trigger, _onwards_consecutive_no, _onwards_generation
+    global _onwards_timer_generation
+    global _onwards_pending_streams
+    global _onwards_fallback_timers
+    with _onwards_lock:
+        _onwards_generation += 1
+        onwards_active = False
+        onwards_target_ref = None
+        onwards_trigger = None
+        _onwards_pending_streams = []
+        for _fallback_timer in _onwards_fallback_timers.values():
+            _fallback_timer.cancel()
+        _onwards_fallback_timers = {}
+        _onwards_timer_generation += 1
     onwards_active          = False
     _onwards_consecutive_no = 0
     if onwards_timer:
@@ -4310,128 +4405,385 @@ def check_vtc(text, controller) -> bool:
 
 
 def _reset_onwards_timer():
-    global onwards_timer
+    global onwards_timer, _onwards_timer_generation
     if onwards_timer:
         onwards_timer.cancel()
-    onwards_timer        = threading.Timer(60.0, _stop_onwards)
+    _onwards_timer_generation += 1
+    timer_generation = _onwards_timer_generation
+    onwards_timer = threading.Timer(60.0, lambda: _expire_onwards_timer(timer_generation))
     onwards_timer.daemon = True
     onwards_timer.start()
 
 
-def _fetch_next_onwards():
+def _expire_onwards_timer(generation):
+    if generation == _onwards_timer_generation:
+        _stop_onwards()
+
+
+def _fetch_next_onwards(controller=None):
     global onwards_target_ref, onwards_trigger, onwards_target_text
+    generation = _onwards_generation
     if not onwards_active:
         return
     next_v = onwards_verse + 1
     ref    = f"{onwards_book} {onwards_chapter}:{next_v}"
     text   = fetch_verse_text(ref)
-    if text:
+    if text and generation == _onwards_generation and onwards_active:
         onwards_target_text = text
         words           = re.findall(r'[a-z]+', text.lower())[:6]
         onwards_trigger    = " ".join(words)
         onwards_target_ref = ref
         logger.info(f"⏭️ ONWARDS READY: {ref}")
+        if controller is not None:
+            _drain_onwards_pending(controller)
     else:
         logger.warning(f"⚠️ ONWARDS couldn't fetch {ref} — stopping.")
         _stop_onwards()
 
 
-def _start_onwards(book, chapter, verse):
-    global onwards_active, onwards_book, onwards_chapter, onwards_verse
+def _start_onwards(book, chapter, verse, *, reset_budget=False, controller=None):
+    global onwards_active, onwards_book, onwards_chapter, onwards_verse, _onwards_generation
+    global onwards_target_ref, onwards_target_text, onwards_trigger
+    global _onwards_accepted_count, _onwards_total_requests, _onwards_request_times
+    if ONWARDS_MODE == 'off' or not str(verse).isdigit() or int(verse) < 1:
+        _session_decision('onwards', 'SUPPRESSED', 'Mode is off or reference has no verse', ref=f'{book} {chapter}:{verse}')
+        return False
     _stop_onwards()
-    onwards_active  = True
-    onwards_book    = book
-    onwards_chapter = chapter
-    onwards_verse   = int(verse)
+    with _onwards_lock:
+        _onwards_generation += 1
+        onwards_active  = True
+        onwards_book    = book
+        onwards_chapter = chapter
+        onwards_verse   = int(verse)
+        onwards_target_ref = onwards_target_text = onwards_trigger = None
+        if reset_budget:
+            _onwards_accepted_count = 0
+            _onwards_total_requests = 0
+            _onwards_request_times = []
+    _session_decision('onwards', 'STARTED', 'Monitoring from accepted verse', ref=f'{book} {chapter}:{verse}', mode=ONWARDS_MODE)
     _reset_onwards_timer()
     logger.info(f"▶️ ONWARDS mode started from {book} {chapter}:{verse}")
-    threading.Thread(target=_fetch_next_onwards, daemon=True).start()
+    threading.Thread(target=_fetch_next_onwards, args=(controller,), daemon=True).start()
+    return True
 
 
 _onwards_semantic_in_flight = False
 _onwards_last_check_time    = 0.0
 _onwards_last_excerpt       = ""
 
-def _check_onwards_advance(text, controller) -> bool:
+
+def _onwards_stream_excerpt(stream):
+    if stream == 'secondary':
+        data = full_sermon_transcript_secondary
+    else:
+        data = full_sermon_transcript
+    start = _onwards_stream_offsets.get(stream or 'primary', 0)
+    tail = data[start:].strip()
+    words = tail.split()
+    return ' '.join(words[-80:]) if words else ''
+
+
+def _drain_onwards_pending(controller):
+    with _onwards_lock:
+        if _onwards_semantic_in_flight or not onwards_active or not onwards_target_ref or not _onwards_pending_streams:
+            return
+        wait_for = ONWARDS_INTERVAL - (time.time() - _onwards_last_check_time)
+        if wait_for > 0:
+            generation = _onwards_generation
+            timer = threading.Timer(wait_for, lambda: _drain_onwards_pending(controller)
+                                    if generation == _onwards_generation else None)
+            timer.daemon = True
+            timer.start()
+            return
+        stream = _onwards_pending_streams.pop(0)
+    _check_onwards_advance('', controller, stream=stream)
+
+
+def _onwards_model_result(current_ref, current_text, next_ref, next_text, excerpt):
+    """Return strict structured evidence from the selected continuation route."""
+    import onwards_ai
+    provider = ONWARDS_PROVIDER
+    if provider == 'freepi':
+        if not _onwards_freepi_ready():
+            raise RuntimeError('Freepi unavailable: this sermon session needs an eligible, consented synthetic readiness check.')
+        base, key, model = 'https://inference.freepi.ai/v1', ONWARDS_FREEPI_API_KEY, ONWARDS_MODEL or 'deepseek-v4.1-flash'
+    elif provider == 'deepseek':
+        base, key, model = 'https://api.deepseek.com', ONWARDS_DEEPSEEK_API_KEY, ONWARDS_MODEL or 'deepseek-flash'
+    elif provider == 'custom':
+        base, key, model = ONWARDS_ENDPOINT, ONWARDS_CUSTOM_API_KEY, ONWARDS_MODEL
+    else:
+        messages = onwards_ai.build_progress_messages(current_ref, current_text, next_ref, next_text,
+                                                      excerpt, ONWARDS_INSTRUCTIONS)
+        if provider in ('groq', 'cerebras', 'mistral', 'local'):
+            clients = {'groq': groq_client, 'cerebras': cerebras_client, 'mistral': mistral_client}
+            models = {'groq': GROQ_VERSE_MODEL, 'cerebras': 'qwen-3.8-27b', 'mistral': 'mistral-small-latest'}
+            model = ONWARDS_MODEL or models.get(provider, '')
+            if provider == 'local':
+                local = _local_client_for('verse')
+                if local is None:
+                    raise RuntimeError('Selected local continuation model is unavailable.')
+                response = local.chat.completions.create(model=local.model, messages=messages,
+                                                         temperature=0, max_tokens=180,
+                                                         timeout=ONWARDS_TIMEOUT)
+            else:
+                client = clients.get(provider)
+                if client is None:
+                    raise RuntimeError(f'Selected {provider} continuation route is unavailable; no fallback was used.')
+                response = client.chat.completions.create(model=model, messages=messages,
+                                                          temperature=0, max_tokens=180,
+                                                          timeout=ONWARDS_TIMEOUT)
+        else:
+            response = _role_completion('verse', messages, groq_client or cerebras_client,
+                                        GROQ_VERSE_MODEL if groq_client else 'qwen-3.8-27b',
+                                        temperature=0, max_tokens=180,
+                                        request_timeout=ONWARDS_TIMEOUT)
+        raw = response.choices[0].message.content
+        return onwards_ai.parse_progress_result(raw, excerpt)
+    messages = onwards_ai.build_progress_messages(current_ref, current_text, next_ref, next_text,
+                                                  excerpt, ONWARDS_INSTRUCTIONS)
+    if provider == 'freepi' and not _onwards_freepi_ready():
+        raise RuntimeError('Freepi readiness changed before the request; no excerpt was sent.')
+    try:
+        raw = onwards_ai.openai_completion(base, key, model, messages, ONWARDS_TIMEOUT)
+    except Exception:
+        if provider == 'freepi':
+            _disable_onwards_freepi('Freepi request failed; continuation is disabled for this session.')
+        raise
+    result = onwards_ai.parse_progress_result(raw, excerpt)
+    if provider == 'freepi' and result is None:
+        _disable_onwards_freepi('Freepi returned an unexpected or ambiguous response; continuation is disabled for this session.')
+    return result
+
+
+def _onwards_freepi_ready():
+    return bool(ONWARDS_FREEPI_TERMS_REVIEWED and ONWARDS_FREEPI_EXTERNAL_CONSENT
+                and ONWARDS_FREEPI_USE_BASIS in ('personal', 'written_authorization')
+                and ONWARDS_FREEPI_PROBE_OK and ONWARDS_FREEPI_API_KEY)
+
+
+def _disable_onwards_freepi(reason):
+    global ONWARDS_FREEPI_PROBE_OK
+    ONWARDS_FREEPI_PROBE_OK = False
+    _session_decision('onwards', 'PROVIDER_DISABLED', reason, provider='freepi')
+
+
+def _onwards_route_identity():
+    if ONWARDS_PROVIDER != 'inherit':
+        return ONWARDS_PROVIDER, ONWARDS_MODEL or None
+    if _free_cloud_router:
+        try:
+            route = _free_cloud_router.snapshot().get('verse', {})
+            return route.get('provider', 'free-profile'), route.get('model')
+        except Exception:
+            return 'free-profile', None
+    if _local_llm_active_for('verse'):
+        client = _local_client_for('verse')
+        return 'local', getattr(client, 'model', None)
+    if groq_client:
+        return 'groq', GROQ_VERSE_MODEL
+    if cerebras_client:
+        return 'cerebras', 'qwen-3.8-27b'
+    if mistral_client:
+        return 'mistral', 'mistral-small-latest'
+    return 'unavailable', None
+
+
+def test_onwards_provider_connection(provider=None, values=None):
+    """Synthetic generic probe only; never uses transcript or verse content."""
+    global ONWARDS_FREEPI_PROBE_OK, _ONWARDS_PROBE_FINGERPRINT
+    import onwards_ai
+    values = values or {}
+    provider = provider or values.get('onwards_provider') or ONWARDS_PROVIDER
+    if provider == 'deepseek':
+        base, key, model = 'https://api.deepseek.com', values.get('onwards_deepseek_api_key', ONWARDS_DEEPSEEK_API_KEY), values.get('onwards_model') or ONWARDS_MODEL or 'deepseek-flash'
+    elif provider == 'freepi':
+        if not (values.get('onwards_freepi_terms_reviewed') is True
+                and values.get('onwards_freepi_external_consent') is True
+                and values.get('onwards_freepi_use_basis') in ('personal', 'written_authorization')):
+            return False, 'Freepi test skipped: review the terms, complete any required consent directly with Freepi, and confirm eligible key use first.'
+        base, key, model = 'https://inference.freepi.ai/v1', values.get('onwards_freepi_api_key', ONWARDS_FREEPI_API_KEY), values.get('onwards_model') or 'deepseek-v4.1-flash'
+    elif provider == 'custom':
+        base, key, model = values.get('onwards_endpoint', ONWARDS_ENDPOINT), values.get('onwards_custom_api_key', ONWARDS_CUSTOM_API_KEY), values.get('onwards_model') or ONWARDS_MODEL
+    else:
+        return False, 'Synthetic test is available for DeepSeek, Freepi and custom OpenAI-compatible endpoints. Existing AI routes use their configured connection checks.'
+    if not key or not model or not onwards_ai.valid_endpoint(base):
+        return False, 'Save a valid endpoint, model and separate provider key first.'
+    try:
+        ok = onwards_ai.synthetic_probe(base, key, model, timeout=min(30, int(values.get('onwards_timeout', ONWARDS_TIMEOUT))))
+    except Exception as exc:
+        ok = False
+        reason = str(exc)
+        if 'consent' in reason.casefold() or 'agree' in reason.casefold():
+            reason = 'Provider requires a consent response. VerseView did not reply; no speech excerpt will be sent.'
+        else:
+            reason = f'Synthetic provider probe failed ({type(exc).__name__}). No speech excerpt was sent.'
+    else:
+        reason = 'Synthetic probe succeeded. No sermon transcript or verse content was sent.' if ok else 'Provider did not return the expected generic probe response; no speech excerpt was sent.'
+    if provider == 'freepi':
+        ONWARDS_FREEPI_PROBE_OK = bool(ok)
+        _ONWARDS_PROBE_FINGERPRINT = _onwards_probe_fingerprint(provider, values) if ok else ''
+    return bool(ok), reason
+
+
+def _on_verse_accepted(ref, source, stream, controller):
+    """Start Auto only after the guarded browser command was accepted."""
+    global _onwards_stream_offsets, _onwards_accepted_count
+    global onwards_verse, onwards_target_ref, onwards_target_text
+    if str(source or '').upper() == 'ONWARDS' and onwards_active and ref == onwards_target_ref:
+        with _onwards_lock:
+            # Every stream's current text has been consumed by this progression
+            # decision. A queued second stream must not replay its old tail
+            # against the newly selected next verse.
+            _onwards_stream_offsets = {'primary': len(full_sermon_transcript),
+                                       'secondary': len(full_sermon_transcript_secondary)}
+            onwards_verse += 1
+            _onwards_accepted_count += 1
+            onwards_target_ref = None
+            onwards_target_text = None
+        _reset_onwards_timer()
+        threading.Thread(target=_fetch_next_onwards, args=(controller,), daemon=True).start()
+        return
+    if onwards_active and str(source or '').upper() != 'ONWARDS':
+        _stop_onwards()
+    if ':' not in ref or ONWARDS_MODE not in ('auto', 'suggest'):
+        return
+    source_name = str(source or '').upper()
+    if (source_name in {'MANUAL', 'QUEUE', 'ONWARDS', 'VTC', 'WATCHER', 'AI', 'RANGE'}
+            or 'MANUAL' in source_name):
+        _session_decision('onwards', 'SUPPRESSED', 'Accepted delivery source does not start Auto',
+                          ref=ref, source=source, stream=stream)
+        return
+    with verse_queue_lock:
+        if verse_queue or _queue_fetching:
+            _session_decision('onwards', 'SUPPRESSED', 'Explicit range queue is active', ref=ref, source=source)
+            return
+    parts = ref.rsplit(' ', 1)
+    if len(parts) != 2 or ':' not in parts[1]:
+        return
+    chapter, verse = parts[1].split(':', 1)
+    if not verse.isdigit():
+        return
+    _onwards_stream_offsets = {'primary': len(full_sermon_transcript),
+                               'secondary': len(full_sermon_transcript_secondary)}
+    _onwards_accepted_count = 0
+    _start_onwards(parts[0], chapter, verse, reset_budget=True, controller=controller)
+
+def _check_onwards_advance(text, controller, stream=None, *, release_fallback=False) -> bool:
     global onwards_verse, _onwards_semantic_in_flight, _onwards_last_excerpt, _onwards_last_check_time
+    global _onwards_total_requests, _onwards_request_times, _onwards_accepted_count
     if not onwards_active or not onwards_target_ref or not onwards_target_text:
         return False
-        
     now = time.time()
-    if now - _onwards_last_check_time < 3.0:
-        return False # Minimum 3s between semantic checks for ONWARDS
-        
-    excerpt = _excerpt_since_last_advance(40)
-    
-    if excerpt and cerebras_client:
-        if _onwards_semantic_in_flight:
+    stream = stream or _safe_stream_role() or 'primary'
+    if ONWARDS_TRANSCRIPT_PREFERENCE == 'primary_only' and stream != 'primary':
+        return False
+    if ONWARDS_TRANSCRIPT_PREFERENCE == 'english_preferred' and not release_fallback:
+        language = SECONDARY_LANGUAGE if stream == 'secondary' else PRIMARY_LANGUAGE
+        other_language = PRIMARY_LANGUAGE if stream == 'secondary' else SECONDARY_LANGUAGE
+        if language != 'en' and DUAL_STT_ENABLED and other_language == 'en':
+            with _onwards_lock:
+                if stream not in _onwards_fallback_timers:
+                    generation = _onwards_generation
+                    def release():
+                        with _onwards_lock:
+                            _onwards_fallback_timers.pop(stream, None)
+                        if generation == _onwards_generation:
+                            _session_decision('onwards', 'FALLBACK_RELEASED',
+                                              'English preference window elapsed; independent stream released',
+                                              stream=stream, preference_window_s=2)
+                            _check_onwards_advance('', controller, stream=stream, release_fallback=True)
+                    timer = threading.Timer(2.0, release)
+                    timer.daemon = True
+                    _onwards_fallback_timers[stream] = timer
+                    _session_decision('onwards', 'FALLBACK_HELD',
+                                      'Waiting up to two seconds for the configured English stream',
+                                      stream=stream, preference_window_s=2)
+                    timer.start()
             return False
-        if excerpt == _onwards_last_excerpt:
+    if release_fallback:
+        with _onwards_lock:
+            _onwards_fallback_timers.pop(stream, None)
+    if _onwards_semantic_in_flight:
+        with _onwards_lock:
+            if stream not in _onwards_pending_streams:
+                _onwards_pending_streams.append(stream)
+                _session_decision('onwards', 'QUEUED', 'Independent stream awaits the active continuation check', stream=stream)
+        return False
+    if now - _onwards_last_check_time < ONWARDS_INTERVAL:
+        return False
+    excerpt = _onwards_stream_excerpt(stream)
+    if not excerpt or excerpt == _onwards_last_excerpt:
+        return False
+    with _onwards_lock:
+        if _onwards_total_requests >= ONWARDS_MAX_REQUESTS or _onwards_accepted_count >= ONWARDS_MAX_ADVANCES:
+            _session_decision('onwards', 'LIMIT_REACHED', 'Session continuation limit reached',
+                              stream=stream, requests=_onwards_total_requests, advances=_onwards_accepted_count)
+            _stop_onwards()
             return False
-            
-        current_ref = onwards_target_ref
-        current_text = onwards_target_text
-        onwards_epoch = _delivery_epoch
+        recent = [stamp for stamp in _onwards_request_times if now - stamp < 60]
+        _onwards_request_times = recent
+        if len(recent) >= ONWARDS_REQUESTS_PER_MINUTE:
+            _session_decision('onwards', 'SUPPRESSED', 'Per-minute request limit reached', stream=stream)
+            return False
+        current_ref = f'{onwards_book} {onwards_chapter}:{onwards_verse}'
+        next_ref, next_text = onwards_target_ref, onwards_target_text
+        generation, delivery_epoch = _onwards_generation, _delivery_epoch
         _onwards_semantic_in_flight = True
         _onwards_last_excerpt = excerpt
         _onwards_last_check_time = now
-        
-        def task():
-            global onwards_verse, _onwards_semantic_in_flight, _onwards_last_excerpt, _onwards_consecutive_no
-            try:
-                if _shutdown_flag.is_set():
-                    return
-                matched = _llm_semantic_match(current_text, excerpt, label=f"ONWARDS {current_ref}")
-                if _shutdown_flag.is_set():
-                    return
-                if matched:
-                    if onwards_epoch == _delivery_epoch and onwards_active and onwards_target_ref == current_ref:
-                        _onwards_consecutive_no = 0  # reset mismatch counter on success
-                        logger.info(f"🎯 ONWARDS ADVANCE: {current_ref} (Cerebras)")
-                        if not controller.send_verse(current_ref, bypass_cooldown=True, source="ONWARDS", expected_epoch=onwards_epoch):
-                            return
-                        _mark_advance_offset()
-                        onwards_verse += 1
-                        _reset_onwards_timer()
-                        threading.Thread(target=_fetch_next_onwards, daemon=True).start()
+        _onwards_request_times.append(now)
+        _onwards_total_requests += 1
+    def task():
+        global onwards_verse, onwards_target_ref, onwards_target_text
+        global _onwards_semantic_in_flight, _onwards_last_excerpt
+        try:
+            current_text = fetch_verse_text(current_ref)
+            if not current_text:
+                _delivery_event(uuid.uuid4().hex[:12], current_ref, 'ONWARDS', stream,
+                                'fetch', 'ERROR', 'Current comparison verse unavailable')
+                return
+            route_provider, route_model = _onwards_route_identity()
+            _model_decision_event('REQUESTED', 'Comparing fresh speech with current and next verse',
+                                  stream=stream, reference=current_ref, next_reference=next_ref,
+                                  provider=route_provider, model=route_model, excerpt_chars=len(excerpt))
+            result = _onwards_model_result(current_ref, current_text, next_ref, next_text, excerpt)
+            decision = result.get('decision') if result else 'UNCERTAIN'
+            _model_decision_event('RESULT', 'Structured continuation classification completed',
+                                  stream=stream, reference=current_ref, next_reference=next_ref,
+                                  provider=route_provider, model=route_model, decision=decision,
+                                  confidence=result.get('confidence') if result else None,
+                                  evidence_chars=len(result.get('evidence', '')) if result else 0)
+            if decision == 'COMMENTARY' and generation == _onwards_generation:
+                _session_decision('onwards', 'SUSPENDED', 'Commentary paused automatic continuation',
+                                  ref=current_ref, stream=stream)
+                _stop_onwards()
+                return
+            if (decision != 'NEXT' or generation != _onwards_generation or delivery_epoch != _delivery_epoch
+                    or not onwards_active or onwards_target_ref != next_ref or WORSHIP_MODE or DELIVERY_HOLD):
+                return
+            if ONWARDS_MODE == 'suggest':
+                _session_decision('onwards', 'APPROVAL_REQUIRED', 'Continuation suggestion awaits operator approval',
+                                  ref=next_ref, stream=stream, confidence=result['confidence'])
+                if CONFIRM_REQUEST_CALLBACK:
+                    approved = CONFIRM_REQUEST_CALLBACK(next_ref, result['confidence'],
+                        uuid.uuid4().hex[:12], 'ONWARDS_SUGGEST', stream)
+                    if not approved or generation != _onwards_generation or delivery_epoch != _delivery_epoch:
+                        return
                 else:
-                    # Bug 1: Track consecutive NO results to detect chapter mismatch
-                    _onwards_consecutive_no += 1
-                    if _onwards_consecutive_no >= _ONWARDS_MISMATCH_LIMIT:
-                        logger.warning(
-                            f"⚠️ ONWARDS MISMATCH: {_onwards_consecutive_no} consecutive NO results "
-                            f"for {current_ref} — aborting ONWARDS (likely wrong chapter context)"
-                        )
-                        _stop_onwards()
-            except Exception as exc:
-                _delivery_event(uuid.uuid4().hex[:12], current_ref, "ONWARDS", None,
-                                "onwards_worker", "ERROR", "Onwards worker failed",
-                                error_type=type(exc).__name__)
-            finally:
-                _onwards_semantic_in_flight = False
-                _onwards_last_excerpt = ""  # clear so next new excerpt triggers a fresh check
-                
-        _onwards_t = threading.Thread(target=task, daemon=True)
-        _active_bg_threads.append(_onwards_t)
-        _onwards_t.start()
-        return False
+                    return
+            deliver_verse(next_ref, controller, bypass_cooldown=True, confidence=result['confidence'],
+                          source='ONWARDS', stream=stream, expected_epoch=delivery_epoch)
+        except Exception as exc:
+            _delivery_event(uuid.uuid4().hex[:12], current_ref, 'ONWARDS', stream,
+                            'onwards_worker', 'ERROR', 'Onwards worker failed', error_type=type(exc).__name__)
+        finally:
+            _onwards_semantic_in_flight = False
+            _onwards_last_excerpt = ''
+            _drain_onwards_pending(controller)
 
-    # Fallback: legacy keyword trigger when no Cerebras client
-    if not cerebras_client and onwards_trigger:
-        transcript_words = set(re.findall(r'[a-z]+', text.lower()))
-        check_words      = onwards_trigger.split()[:4]
-        if not check_words:
-            return False
-        matches   = sum(1 for w in check_words if w in transcript_words)
-        threshold = min(2, len(check_words))
-        if matches >= threshold:
-            logger.info(f"🎯 ONWARDS ADVANCE: {onwards_target_ref} (heard '{onwards_trigger[:30]}')")
-            if not controller.send_verse(onwards_target_ref, bypass_cooldown=True, source="ONWARDS"):
-                return False
-            onwards_verse += 1
-            _reset_onwards_timer()
-            threading.Thread(target=_fetch_next_onwards, daemon=True).start()
-            return True
+    worker = threading.Thread(target=task, daemon=True)
+    _active_bg_threads.append(worker)
+    worker.start()
     return False
 
 
@@ -4448,6 +4800,7 @@ def _clear_verse_queue(reason):
 
 
 def queue_verse_range(book, chapter, start_verse, end_verse, controller):
+    _stop_onwards()
     stream = _safe_stream_role()
     with verse_queue_lock:
         _clear_verse_queue("Replaced by new verse range")
@@ -5240,6 +5593,10 @@ class VerseController:
                 stream = _safe_stream_role()
             ref = _normalize_delivery_reference(ref)
             candidate_id = _delivery_candidate(ref, source, stream, candidate_id)
+            if 'MANUAL' in str(source or '').upper() and onwards_active:
+                _session_decision('onwards', 'CANCELLED', 'Manual presentation action cancelled continuation',
+                                  candidate_id=candidate_id, ref=ref, source=source, stream=stream)
+                _stop_onwards()
 
             def event(stage, outcome, reason, **context):
                 _delivery_event(candidate_id, ref, source, stream, stage, outcome, reason,
@@ -5578,6 +5935,13 @@ class VerseController:
                 if len(self.history) > 20:
                     oldest = min(self.history.items(), key=lambda x: x[1])
                     del self.history[oldest[0]]
+
+                try:
+                    _on_verse_accepted(ref, source, stream, self)
+                except Exception as onwards_exc:
+                    _session_decision('onwards', 'ERROR', 'Could not initialize continuation monitor',
+                                      candidate_id=candidate_id, ref=ref, source=source,
+                                      stream=stream, error_type=type(onwards_exc).__name__)
 
                 return True
             except Exception as e:
@@ -6246,7 +6610,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                         )
                         bk = current_book
                         ch = current_chapter
-                _start_onwards(bk, ch, vs)
+                _start_onwards(bk, ch, vs, reset_budget=True, controller=controller)
 
     try:
         _apply_book_context_if_mentioned(text)
@@ -7598,7 +7962,7 @@ def trigger_onwards_if_needed_standalone(ref_string: str, original_text: str):
                 if bk != current_book or ch != current_chapter:
                     bk = current_book
                     ch = current_chapter
-            _start_onwards(bk, ch, vs)
+            _start_onwards(bk, ch, vs, reset_budget=True, controller=controller)
 
 
 def _detect_from_translation(english_text: str, controller, *, sarvam_stream=False) -> bool:

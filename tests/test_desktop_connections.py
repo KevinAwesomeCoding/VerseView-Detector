@@ -34,6 +34,16 @@ class ConnectionsTests(unittest.TestCase):
         self.assertEqual(args['model'],'custom:verse');self.assertEqual(self.c.snapshot()['status'],'complete');self.assertNotIn('SECRET',str(self.c.snapshot()))
         self.c.run('local_warm',self.revision(),'watcher');self.c.worker.join(2)
         args=self.engine.warm_local_llm_model.call_args.kwargs;self.assertEqual(args['model'],'custom:verse');self.assertEqual(args['role'],'watcher');self.assertEqual(args['keep_alive'],'30m')
+    def test_onwards_provider_probe_is_synthetic_stopped_only_and_redacted(self):
+        self.values.update(onwards_provider='deepseek',onwards_deepseek_api_key='ONWARDS-PRIVATE',onwards_model='deepseek-flash')
+        self.path.write_text(json.dumps(self.values))
+        self.engine.test_onwards_provider_connection=Mock(return_value=(True,'Synthetic probe succeeded. No sermon transcript or verse content was sent.'))
+        self.c.run('onwards_test',self.revision());self.c.worker.join(2)
+        self.engine.test_onwards_provider_connection.assert_called_once()
+        self.assertEqual(self.engine.test_onwards_provider_connection.call_args.args[0],'deepseek')
+        self.assertEqual(self.engine.test_onwards_provider_connection.call_args.args[1]['onwards_deepseek_api_key'],'ONWARDS-PRIVATE')
+        self.assertNotIn('ONWARDS-PRIVATE',str(self.c.snapshot()))
+        self.assertIn('No sermon transcript',self.c.snapshot()['message'])
     def test_cancel_discards_late_result_and_busy_work_prevents_overlapping_actions(self):
         entered,release=threading.Event(),threading.Event();self.addCleanup(release.set)
         def probe(**_):entered.set();release.wait(1);return True,'private'

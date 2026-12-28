@@ -542,6 +542,10 @@ class EngineRuntime:
 
     def stop(self):
         self.stop_requested.set()
+        # Freepi readiness is bound to one configured sermon session. Stop
+        # invalidates it before any later session can reuse it.
+        self.engine.ONWARDS_FREEPI_PROBE_OK = False
+        self.engine._ONWARDS_PROBE_FINGERPRINT = ''
         if hasattr(self, 'verses'): self.verses.cancel()
         self.warmup.cancel()
         self.suggestions.cancel()

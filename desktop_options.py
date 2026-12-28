@@ -11,13 +11,20 @@ KEYS = ('atem_enabled','atem_ip','atem_key_duration','local_whisper_endpoint','l
         'local_llm_model','local_llm_timeout','local_llm_on_failure','local_llm_role_verse','local_llm_role_outline',
         'local_llm_role_summary','local_llm_model_verse','local_llm_model_outline','local_llm_model_summary',
         'local_llm_keep_alive_verse','local_llm_keep_alive_outline','local_llm_keep_alive_summary','local_llm_warm_at_start',
+        'onwards_mode','onwards_provider','onwards_model','onwards_endpoint','onwards_transcript_preference',
+        'onwards_interval','onwards_timeout','onwards_max_advances','onwards_requests_per_minute',
+        'onwards_max_requests','onwards_instructions','onwards_freepi_terms_reviewed',
+        'onwards_freepi_external_consent','onwards_freepi_use_basis',
         'live_points_llm_enabled','live_points_prompt','llm_enabled','rate','chunk','cooldown','dedup_window',
         'silence_timeout','aai_turn_cutoff','gcp_interim_flush','vv_guild_id')
 DEFAULTS = {k: settings.DEFAULTS.get(k, '') for k in KEYS}
 SECRETS = ('local_llm_auth_token','local_llm_extra_headers','mistral_api_key','cerebras_api_key',
+           'onwards_deepseek_api_key','onwards_freepi_api_key','onwards_custom_api_key',
            'discord_webhook_url','discord_log_webhook_url','discord_notes_webhook_url','discord_bot_token')
 BOUNDS = dict(atem_key_duration=(.1,120),local_llm_timeout=(5,180),chunk=(128,65536),cooldown=(.1,120),
-              dedup_window=(1,3600),silence_timeout=(1,3600),aai_turn_cutoff=(1,60),gcp_interim_flush=(1,60))
+              dedup_window=(1,3600),silence_timeout=(1,3600),aai_turn_cutoff=(1,60),gcp_interim_flush=(1,60),
+              onwards_interval=(1,60),onwards_timeout=(10,90),onwards_max_advances=(1,200),
+              onwards_requests_per_minute=(1,60),onwards_max_requests=(1,1000))
 
 
 def endpoint(v, blank=True):
@@ -30,9 +37,20 @@ def endpoint(v, blank=True):
 
 
 def valid(key, v):
+    if key == 'onwards_mode': return isinstance(v,str) and v in ('auto','explicit','off','suggest')
+    if key == 'onwards_provider': return isinstance(v,str) and v in ('inherit','groq','cerebras','mistral','local','deepseek','freepi','custom')
+    if key == 'onwards_transcript_preference': return isinstance(v,str) and v in ('english_preferred','primary_only','either')
+    if key in ('onwards_freepi_terms_reviewed','onwards_freepi_external_consent'): return type(v) is bool
+    if key == 'onwards_freepi_use_basis': return isinstance(v,str) and v in ('unset','personal','written_authorization')
+    if key == 'onwards_endpoint':
+        from onwards_ai import valid_endpoint
+        return isinstance(v,str) and (not v or valid_endpoint(v))
+    if key == 'onwards_model': return isinstance(v,str) and len(v)<=160 and not re.search(r'[\s\x00-\x1f\x7f]',v)
+    if key == 'onwards_instructions': return isinstance(v,str) and len(v)<=2000 and '\x00' not in v
     if key in ('atem_enabled','local_llm_enabled','local_llm_warm_at_start','live_points_llm_enabled','llm_enabled'): return type(v) is bool
     if key in BOUNDS:
-        return type(v) in (int,float) and math.isfinite(v) and BOUNDS[key][0]<=v<=BOUNDS[key][1] and (key not in ('chunk','aai_turn_cutoff','gcp_interim_flush') or type(v) is int)
+        integer_fields=('chunk','aai_turn_cutoff','gcp_interim_flush','onwards_timeout','onwards_max_advances','onwards_requests_per_minute','onwards_max_requests')
+        return type(v) in (int,float) and math.isfinite(v) and BOUNDS[key][0]<=v<=BOUNDS[key][1] and (key not in integer_fields or type(v) is int)
     if key=='rate': return type(v) is int and v in (8000,16000,22050,24000,32000,44100,48000)
     if key=='atem_ip':
         if v=='': return True

@@ -86,6 +86,38 @@ class SettingsTests(unittest.TestCase):
             with self.assertRaises(SettingsError):self.settings.save(self.settings.snapshot()['revision'],{'watcher_batch_interval':25.})
         self.assertEqual(self.gui.watcher_interval_entry.get(),before)
 
+    def test_onwards_defaults_modes_provider_limits_custom_host_and_freepi_gate(self):
+        values=self.settings.snapshot()['values']
+        self.assertEqual(values['onwards_mode'],'auto')
+        self.assertEqual(values['onwards_provider'],'inherit')
+        self.settings.save(self.settings.snapshot()['revision'],{'onwards_mode':'explicit',
+            'onwards_transcript_preference':'english_preferred','onwards_interval':4.,
+            'onwards_timeout':90,'onwards_max_advances':25,'onwards_requests_per_minute':8,
+            'onwards_max_requests':100})
+        saved=json.loads(self.path.read_text())
+        self.assertEqual(saved['onwards_mode'],'explicit')
+        self.assertEqual(saved['onwards_interval'],4.)
+        self.assertNotIn('onwards_deepseek_api_key',self.settings.snapshot()['values'])
+        for patch_value in ({'onwards_mode':'always'}, {'onwards_provider':'silent-fallback'},
+                            {'onwards_interval':.5}, {'onwards_timeout':9},
+                            {'onwards_max_advances':201}, {'onwards_requests_per_minute':0},
+                            {'onwards_max_requests':1001},
+                            {'onwards_endpoint':'http://untrusted.example/v1'}):
+            with self.assertRaises(SettingsError):
+                self.settings.save(self.settings.snapshot()['revision'],patch_value)
+        with self.assertRaises(SettingsError):
+            self.settings.save(self.settings.snapshot()['revision'],{'onwards_provider':'custom'})
+        self.settings.save(self.settings.snapshot()['revision'],{'onwards_provider':'custom',
+            'onwards_endpoint':'https://ai.example/v1','onwards_model':'approved-model'})
+        self.assertEqual(self.settings.snapshot()['values']['onwards_provider'],'custom')
+        with self.assertRaises(SettingsError):
+            self.settings.save(self.settings.snapshot()['revision'],{'onwards_provider':'freepi'})
+        self.settings.save(self.settings.snapshot()['revision'],{'onwards_provider':'freepi',
+            'onwards_freepi_terms_reviewed':True,'onwards_freepi_external_consent':True,
+            'onwards_freepi_use_basis':'written_authorization'})
+        self.assertEqual(self.settings.snapshot()['values']['onwards_provider'],'freepi')
+        self.assertNotIn('onwards_freepi_api_key',str(self.settings.snapshot()))
+
     def test_auto_clear_defaults_on_and_saves_delay(self):
         values=self.settings.snapshot()['values']
         self.assertTrue(values['auto_clear_verse'])

@@ -66,7 +66,7 @@ class EngineCommands {
       operatorPayload={[key]:v[key]};
     }
     if(action==='connection_action'){
-      const v=operatorChange,ops=['cancel','prepare_atem','prepare_export','import','local_test','local_warm','atem_discover','atem_on','atem_off'];
+      const v=operatorChange,ops=['cancel','prepare_atem','prepare_export','import','local_test','local_warm','onwards_test','atem_discover','atem_on','atem_off'];
       if(!v||typeof v!=='object'||Array.isArray(v)||!ops.includes(v.operation))throw new Error('Invalid connection action');
       const keys=v.operation==='cancel'?['operation']:['operation','settings_revision',...(['local_test','local_warm'].includes(v.operation)?['role']:['atem_on','atem_off'].includes(v.operation)?['review_id','isolated']:v.operation==='prepare_export'?['include_credentials']:v.operation==='import'?['attachment_id','include_credentials']:[])];
       if(Object.keys(v).some(k=>!keys.includes(k))||keys.some(k=>!Object.hasOwn(v,k)))throw new Error('Invalid connection fields');

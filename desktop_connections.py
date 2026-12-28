@@ -54,7 +54,7 @@ class Connections:
 
     def run(self, operation, revision, role='verse', review=None, isolated=False):
         raw,_=self.checked(revision)
-        if operation not in ('local_test','local_warm','atem_discover','atem_on','atem_off'): raise ConnectionError('Unsupported connection action.')
+        if operation not in ('local_test','local_warm','onwards_test','atem_discover','atem_on','atem_off'): raise ConnectionError('Unsupported connection action.')
         if role not in ('verse','outline','summary','watcher'): raise ConnectionError('Choose a supported model role.')
         target_config=self.target(raw,role);endpoint=target_config['endpoint'];model=target_config['model']
         if operation.startswith('local') and (not desktop_options.endpoint(endpoint,False) or not model): raise ConnectionError('Save a valid local endpoint and model first.')
@@ -75,6 +75,8 @@ class Connections:
                     if operation=='local_warm':args.update(role=role,keep_alive=target_config['keep_alive'])
                     ok,_private=(self.runtime.engine.warm_local_llm_model if operation=='local_warm' else self.runtime.engine.test_local_llm_connection)(**args)
                     message='Local model '+('warmup' if operation=='local_warm' else 'connection test')+(' succeeded.' if ok else ' failed. Check the endpoint, installed model and authentication; no retry was made.')
+                elif operation=='onwards_test':
+                    ok,message=self.runtime.engine.test_onwards_provider_connection(raw.get('onwards_provider'),raw)
                 elif operation=='atem_discover':
                     found=self.runtime.engine._discover_atem_ip();self.discovered=str(ipaddress.IPv4Address(found)) if found else '';ok=bool(found);message='Discovered '+self.discovered+'. Enter this address and save before reviewing a keyer command.' if found else 'No ATEM discovered. Enter its known address or check the network.'
                 else:

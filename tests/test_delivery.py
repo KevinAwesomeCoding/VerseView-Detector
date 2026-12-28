@@ -41,6 +41,22 @@ class DeliveryTests(unittest.TestCase):
         engine.DELIVERY_HOLD = False
         engine.VERSE_INTERRUPT_ENABLED = False
         engine.SCRIPTURE_READ_MODE = False
+        engine.ONWARDS_MODE = 'off'
+        engine.onwards_active = False
+        engine._onwards_semantic_in_flight = False
+        engine._onwards_last_excerpt = ''
+        engine._onwards_last_check_time = 0
+        engine._onwards_total_requests = 0
+        engine._onwards_accepted_count = 0
+        engine._onwards_pending_streams.clear()
+        for timer in engine._onwards_fallback_timers.values(): timer.cancel()
+        engine._onwards_fallback_timers.clear()
+        engine.DUAL_STT_ENABLED = False
+        engine.PRIMARY_LANGUAGE = 'en'
+        engine.SECONDARY_LANGUAGE = None
+        engine.ONWARDS_TRANSCRIPT_PREFERENCE = 'english_preferred'
+        engine.full_sermon_transcript = ''
+        engine.full_sermon_transcript_secondary = ''
         engine.COOLDOWN = 3
         engine.DEDUP_WINDOW = 60
         engine.groq_client = object()
@@ -67,6 +83,47 @@ class DeliveryTests(unittest.TestCase):
     def tearDown(self):
         self.join_workers()
         engine._cancel_vtc()
+
+    def test_onwards_inherited_sdk_route_uses_configured_request_timeout(self):
+        client = Mock()
+        engine._role_completion('verse', [{'role': 'user', 'content': 'synthetic'}],
+                                client, 'model', temperature=0, max_tokens=180,
+                                request_timeout=23)
+        client.chat.completions.create.assert_called_once_with(
+            model='model', messages=[{'role': 'user', 'content': 'synthetic'}],
+            temperature=0, max_tokens=180, timeout=23)
+
+    def test_freepi_requires_session_probe_and_disables_after_ambiguous_reply(self):
+        old = (engine.ONWARDS_PROVIDER, engine.ONWARDS_FREEPI_TERMS_REVIEWED,
+               engine.ONWARDS_FREEPI_EXTERNAL_CONSENT, engine.ONWARDS_FREEPI_USE_BASIS,
+               engine.ONWARDS_FREEPI_PROBE_OK, engine.ONWARDS_FREEPI_API_KEY,
+               engine.ONWARDS_MODEL, engine.ONWARDS_TIMEOUT, engine.ONWARDS_INSTRUCTIONS)
+        self.addCleanup(lambda: (
+            setattr(engine, 'ONWARDS_PROVIDER', old[0]),
+            setattr(engine, 'ONWARDS_FREEPI_TERMS_REVIEWED', old[1]),
+            setattr(engine, 'ONWARDS_FREEPI_EXTERNAL_CONSENT', old[2]),
+            setattr(engine, 'ONWARDS_FREEPI_USE_BASIS', old[3]),
+            setattr(engine, 'ONWARDS_FREEPI_PROBE_OK', old[4]),
+            setattr(engine, 'ONWARDS_FREEPI_API_KEY', old[5]),
+            setattr(engine, 'ONWARDS_MODEL', old[6]),
+            setattr(engine, 'ONWARDS_TIMEOUT', old[7]),
+            setattr(engine, 'ONWARDS_INSTRUCTIONS', old[8])))
+        engine.ONWARDS_PROVIDER = 'freepi'
+        engine.ONWARDS_FREEPI_TERMS_REVIEWED = True
+        engine.ONWARDS_FREEPI_EXTERNAL_CONSENT = True
+        engine.ONWARDS_FREEPI_USE_BASIS = 'personal'
+        engine.ONWARDS_FREEPI_API_KEY = 'synthetic-test-key'
+        engine.ONWARDS_MODEL = ''
+        engine.ONWARDS_TIMEOUT = 30
+        engine.ONWARDS_INSTRUCTIONS = ''
+        engine.ONWARDS_FREEPI_PROBE_OK = False
+        self.assertFalse(engine._onwards_freepi_ready())
+        engine.ONWARDS_FREEPI_PROBE_OK = True
+        self.assertTrue(engine._onwards_freepi_ready())
+        with patch('onwards_ai.openai_completion', return_value='Please agree to continue'):
+            self.assertIsNone(engine._onwards_model_result(
+                'John 3:16', 'current words', 'John 3:17', 'next words', 'fresh spoken words'))
+        self.assertFalse(engine._onwards_freepi_ready())
         engine._cancel_smart_amen_timer()
         self.ctrl.cancel_idle_clear()
 
@@ -1020,10 +1077,10 @@ class DeliveryTests(unittest.TestCase):
 
     def test_onwards_failure_does_not_advance(self):
         engine.onwards_active = True
+        engine.onwards_verse = 16
         engine.onwards_target_ref = 'John 3:17'
         engine.onwards_target_text = 'Isolated words'
         engine.onwards_trigger = 'isolated words'
-        engine.onwards_verse = 16
         engine._onwards_last_check_time = 0
         engine._onwards_semantic_in_flight = False
         self.ctrl.driver = None
@@ -1034,6 +1091,205 @@ class DeliveryTests(unittest.TestCase):
             timer.assert_not_called()
             fetch.assert_not_called()
         engine.onwards_active = False
+
+    def test_onwards_auto_starts_only_after_eligible_accepted_delivery(self):
+        starts = []
+        original = engine._start_onwards
+        try:
+            engine._start_onwards = lambda book, chapter, verse, **kwargs: starts.append((book, chapter, verse))
+            engine.ONWARDS_MODE = 'auto'
+            engine.verse_queue.clear()
+            engine._queue_fetching.clear()
+            engine.full_sermon_transcript = 'fresh base'
+            engine.full_sermon_transcript_secondary = ''
+            engine._on_verse_accepted('John 3:16', 'FAST-PATH', 'primary', self.ctrl)
+            self.assertEqual(starts, [('John', '3', '16')])
+            starts.clear()
+            engine._on_verse_accepted('John 3:17', 'DESKTOP-MANUAL', 'primary', self.ctrl)
+            engine.ONWARDS_MODE = 'explicit'
+            engine._on_verse_accepted('John 3:18', 'FAST-PATH', 'primary', self.ctrl)
+            self.assertEqual(starts, [])
+        finally:
+            engine._start_onwards = original
+
+    def test_onwards_acceptance_consumes_both_streams_before_next_verse(self):
+        engine.onwards_active = True
+        engine.onwards_verse = 16
+        engine.onwards_target_ref = 'John 3:17'
+        engine.full_sermon_transcript = 'primary consumed tail'
+        engine.full_sermon_transcript_secondary = 'english consumed tail'
+        engine._onwards_stream_offsets = {'primary': 0, 'secondary': 0}
+        with patch.object(engine, '_reset_onwards_timer'), patch.object(engine, '_fetch_next_onwards'):
+            engine._on_verse_accepted('John 3:17', 'ONWARDS', 'secondary', self.ctrl)
+        self.assertEqual(engine._onwards_stream_offsets,
+                         {'primary': len(engine.full_sermon_transcript),
+                          'secondary': len(engine.full_sermon_transcript_secondary)})
+
+    def test_accepted_browser_command_starts_auto_monitor_after_guards(self):
+        starts = []
+        engine.ONWARDS_MODE = 'auto'
+        original = engine._start_onwards
+        try:
+            engine._start_onwards = lambda book, chapter, verse, **kwargs: starts.append((book, chapter, verse))
+            self.assertTrue(self.ctrl.send_verse('John 3:16', source='FAST-PATH'))
+            self.assertEqual(starts, [('John', '3', '16')])
+            engine.WORSHIP_MODE = True
+            self.assertFalse(self.ctrl.send_verse('John 3:17', source='FAST-PATH'))
+            self.assertEqual(len(starts), 1)
+        finally:
+            engine._start_onwards = original
+
+    def test_onwards_strict_next_result_sends_only_immediate_next_verse(self):
+        done = threading.Event()
+        sent = []
+        ctrl = Mock()
+        ctrl.send_verse.side_effect = lambda ref, **kwargs: (sent.append(ref), done.set(), True)[-1]
+        engine.ONWARDS_MODE = 'auto'
+        engine.ONWARDS_INTERVAL = 1
+        engine.ONWARDS_MAX_REQUESTS = 100
+        engine.ONWARDS_REQUESTS_PER_MINUTE = 60
+        engine.onwards_active = True
+        engine.onwards_book, engine.onwards_chapter, engine.onwards_verse = 'John', '3', 16
+        engine.onwards_target_ref, engine.onwards_target_text = 'John 3:17', 'Next verse text'
+        engine._onwards_generation += 1
+        engine._onwards_stream_offsets['primary'] = max(0, len(engine.full_sermon_transcript) - 60)
+        engine._onwards_last_check_time = 0
+        engine._onwards_last_excerpt = ''
+        engine._onwards_semantic_in_flight = False
+        with patch.object(engine, 'fetch_verse_text', return_value='Current verse text'), \
+             patch.object(engine, '_onwards_model_result', return_value={'decision': 'NEXT', 'confidence': .99, 'evidence': 'current fresh words'}), \
+             patch.object(engine, '_reset_onwards_timer'):
+            engine.full_sermon_transcript += ' current fresh words'
+            self.assertEqual(engine._onwards_stream_excerpt('primary'), 'current fresh words')
+            engine._check_onwards_advance('current fresh words', ctrl)
+            self.assertTrue(done.wait(2), f'continuation worker did not send: calls={ctrl.send_verse.call_args_list}, events={engine.get_delivery_events()[-4:]}')
+        self.assertEqual(sent, ['John 3:17'])
+
+    def test_onwards_commentary_suspends_and_range_queue_cancels_monitor(self):
+        done = threading.Event()
+        ctrl = Mock()
+        engine.ONWARDS_MODE = 'auto'
+        engine.ONWARDS_INTERVAL = 1
+        engine.onwards_active = True
+        engine.onwards_book, engine.onwards_chapter, engine.onwards_verse = 'John', '3', 16
+        engine.onwards_target_ref, engine.onwards_target_text = 'John 3:17', 'Next verse text'
+        engine._onwards_generation += 1
+        engine._onwards_stream_offsets['primary'] = len(engine.full_sermon_transcript)
+        engine._onwards_last_check_time = 0
+        engine._onwards_last_excerpt = ''
+        engine._onwards_semantic_in_flight = False
+        with patch.object(engine, 'fetch_verse_text', return_value='Current verse text'), \
+             patch.object(engine, '_onwards_model_result', return_value={'decision': 'COMMENTARY', 'confidence': .99, 'evidence': ''}):
+            engine.full_sermon_transcript += ' the speaker explains the passage now'
+            engine._check_onwards_advance('the speaker explains the passage now', ctrl)
+            self.join_workers()
+        self.assertFalse(engine.onwards_active)
+        ctrl.send_verse.assert_not_called()
+        engine.onwards_active = True
+        with patch.object(engine, '_stop_onwards') as stop:
+            engine.queue_verse_range('John', '3', 17, 17, ctrl)
+        stop.assert_called_once()
+
+    def test_onwards_dual_stream_candidates_queue_once_in_both_arrival_orders(self):
+        engine.onwards_active = True
+        engine.onwards_target_ref, engine.onwards_target_text = 'John 3:17', 'Next verse text'
+        engine._onwards_semantic_in_flight = True
+        for order in (('primary', 'secondary'), ('secondary', 'primary')):
+            with self.subTest(order=order):
+                engine._onwards_pending_streams.clear()
+                for stream in order:
+                    engine._check_onwards_advance('fresh stream text', self.ctrl, stream=stream)
+                    engine._check_onwards_advance('duplicate stream text', self.ctrl, stream=stream)
+                self.assertEqual(engine._onwards_pending_streams, list(order))
+        engine._onwards_pending_streams.clear()
+        engine._onwards_semantic_in_flight = False
+
+    def test_onwards_english_preference_holds_non_english_for_two_seconds_then_releases(self):
+        timers=[]
+        class Timer:
+            def __init__(self, delay, callback): self.delay,self.callback=delay,callback;timers.append(self)
+            def start(self): pass
+            def cancel(self): pass
+        engine.DUAL_STT_ENABLED=True
+        engine.PRIMARY_LANGUAGE='ml';engine.SECONDARY_LANGUAGE='en'
+        engine.ONWARDS_TRANSCRIPT_PREFERENCE='english_preferred'
+        engine.ONWARDS_INTERVAL=1
+        engine.onwards_active=True
+        engine.onwards_book,engine.onwards_chapter,engine.onwards_verse='John','3',16
+        engine.onwards_target_ref,engine.onwards_target_text='John 3:17','Next verse text'
+        engine._onwards_generation+=1
+        engine._onwards_stream_offsets={'primary':0,'secondary':0}
+        engine.full_sermon_transcript='fresh Malayalam speech'
+        engine.full_sermon_transcript_secondary=''
+        engine._onwards_last_check_time=0;engine._onwards_last_excerpt=''
+        engine._onwards_semantic_in_flight=False
+        called=threading.Event()
+        def classify(*args): called.set();return {'decision':'CURRENT','confidence':.95,'evidence':''}
+        with patch.object(engine.threading,'Timer',Timer), \
+             patch.object(engine,'fetch_verse_text',return_value='Current verse text'), \
+             patch.object(engine,'_onwards_model_result',side_effect=classify) as model:
+            engine._check_onwards_advance('fresh Malayalam speech',self.ctrl,stream='primary')
+            self.assertEqual(len(timers),1);self.assertEqual(timers[0].delay,2.0)
+            self.assertFalse(engine._onwards_semantic_in_flight)
+            engine.full_sermon_transcript_secondary='fresh English speech'
+            engine._check_onwards_advance('fresh English speech',self.ctrl,stream='secondary')
+            self.assertTrue(called.wait(2));self.join_workers()
+            self.assertEqual(model.call_count,1)
+            engine._onwards_last_check_time=-100
+            timers[0].callback()
+            self.join_workers()
+            self.assertEqual(model.call_count,2)
+
+    def test_onwards_delivery_keeps_verse_interrupt_guard(self):
+        queued = threading.Event()
+        ctrl = Mock()
+        engine.VERSE_INTERRUPT_ENABLED = True
+        engine.ONWARDS_MODE = 'auto'
+        engine.ONWARDS_INTERVAL = 1
+        engine.onwards_active = True
+        engine.onwards_book, engine.onwards_chapter, engine.onwards_verse = 'John', '3', 16
+        engine.onwards_target_ref, engine.onwards_target_text = 'John 3:17', 'Next verse text'
+        engine._onwards_generation += 1
+        engine._onwards_stream_offsets['primary'] = len(engine.full_sermon_transcript)
+        engine._onwards_last_check_time = 0
+        engine._onwards_last_excerpt = ''
+        engine._onwards_semantic_in_flight = False
+        with patch.object(engine, 'fetch_verse_text', return_value='Current verse text'), \
+             patch.object(engine, '_onwards_model_result', return_value={'decision': 'NEXT', 'confidence': .99, 'evidence': 'current fresh words'}), \
+             patch.object(engine, '_start_vtc', side_effect=lambda *args, **kwargs: queued.set() or False):
+            engine.full_sermon_transcript += ' current fresh words'
+            engine._check_onwards_advance('current fresh words', ctrl)
+            self.assertTrue(queued.wait(2), 'guarded verse interrupt was not used')
+        ctrl.send_verse.assert_not_called()
+
+    def test_onwards_stale_model_result_is_discarded_after_stop(self):
+        started, release = threading.Event(), threading.Event()
+        ctrl = Mock()
+        engine.ONWARDS_MODE = 'auto'
+        engine.ONWARDS_INTERVAL = 1
+        engine.ONWARDS_MAX_REQUESTS = 100
+        engine.ONWARDS_REQUESTS_PER_MINUTE = 60
+        engine.onwards_active = True
+        engine.onwards_book, engine.onwards_chapter, engine.onwards_verse = 'John', '3', 16
+        engine.onwards_target_ref, engine.onwards_target_text = 'John 3:17', 'Next verse text'
+        engine._onwards_generation += 1
+        engine._onwards_stream_offsets['primary'] = max(0, len(engine.full_sermon_transcript) - 60)
+        engine._onwards_last_check_time = 0
+        engine._onwards_last_excerpt = ''
+        engine._onwards_semantic_in_flight = False
+        def classify(*args):
+            started.set()
+            release.wait(2)
+            return {'decision': 'NEXT', 'confidence': .99, 'evidence': 'current fresh words'}
+        with patch.object(engine, 'fetch_verse_text', return_value='Current verse text'), \
+             patch.object(engine, '_onwards_model_result', side_effect=classify):
+            engine.full_sermon_transcript += ' current fresh words'
+            engine._check_onwards_advance('current fresh words', ctrl)
+            self.assertTrue(started.wait(2))
+            engine._stop_onwards()
+            release.set()
+            self.join_workers()
+        ctrl.send_verse.assert_not_called()
 
     def test_version_and_legacy_selector_paths_with_fake_selenium(self):
         import sys

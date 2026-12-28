@@ -96,6 +96,21 @@ DEFAULTS = {
     "watcher_window_lines":       10,       # rolling window size (transcript lines)
     "watcher_window_seconds":     40,       # rolling window size (seconds of speech)
     "watcher_cooldown":           60,       # suppress a repeated suggestion within this window
+    # ── AI ONWARDS — independent continuation classifier ──
+    "onwards_mode":                    "auto",  # auto | explicit | off | suggest
+    "onwards_provider":                "inherit",  # saved verse-role route unless explicitly changed
+    "onwards_model":                   "",       # blank uses selected provider's current model
+    "onwards_endpoint":                "",       # explicit custom OpenAI-compatible base only
+    "onwards_transcript_preference":   "english_preferred",
+    "onwards_interval":                3.0,      # minimum seconds between semantic comparisons
+    "onwards_timeout":                 60,       # provider request timeout in seconds
+    "onwards_max_advances":            40,       # maximum chained verses after an accepted start
+    "onwards_requests_per_minute":     10,       # per-session request pacing ceiling
+    "onwards_max_requests":            180,      # per-session semantic request ceiling
+    "onwards_instructions":            "",       # operator guidance; never grants delivery authority
+    "onwards_freepi_terms_reviewed":   False,
+    "onwards_freepi_external_consent": False,
+    "onwards_freepi_use_basis":        "unset",  # unset | personal | written_authorization
     # ── Local LLM (Ollama) — opt-in, per-role; OFF by default ──
     # Master toggle OFF means the app behaves exactly as it always has: no local
     # client is built, no local endpoint is contacted, and every LLM role stays

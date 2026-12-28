@@ -65,6 +65,17 @@ LIVE_ENGINE_FIELDS = {
     'auto_clear_verse_seconds': 'AUTO_CLEAR_VERSE_SECONDS', 'cooldown': 'COOLDOWN',
     'dedup_window': 'DEDUP_WINDOW', 'bible_translation': 'BIBLE_TRANSLATION',
     'llm_enabled': 'LLM_ENABLED',
+    'onwards_mode': 'ONWARDS_MODE', 'onwards_provider': 'ONWARDS_PROVIDER',
+    'onwards_model': 'ONWARDS_MODEL', 'onwards_endpoint': 'ONWARDS_ENDPOINT',
+    'onwards_transcript_preference': 'ONWARDS_TRANSCRIPT_PREFERENCE',
+    'onwards_interval': 'ONWARDS_INTERVAL', 'onwards_timeout': 'ONWARDS_TIMEOUT',
+    'onwards_max_advances': 'ONWARDS_MAX_ADVANCES',
+    'onwards_requests_per_minute': 'ONWARDS_REQUESTS_PER_MINUTE',
+    'onwards_max_requests': 'ONWARDS_MAX_REQUESTS',
+    'onwards_instructions': 'ONWARDS_INSTRUCTIONS',
+    'onwards_freepi_terms_reviewed': 'ONWARDS_FREEPI_TERMS_REVIEWED',
+    'onwards_freepi_external_consent': 'ONWARDS_FREEPI_EXTERNAL_CONSENT',
+    'onwards_freepi_use_basis': 'ONWARDS_FREEPI_USE_BASIS',
 }
 
 
@@ -73,18 +84,27 @@ def apply_live_patch(engine, changes):
     immediate = {key: value for key, value in changes.items() if key in LIVE_ENGINE_FIELDS or key in ('spoken_numeral_mode', 'auto_save_notes')}
     previous = {key: getattr(engine, LIVE_ENGINE_FIELDS[key]) for key in immediate if key in LIVE_ENGINE_FIELDS}
     numeral_before = getattr(engine, 'SPOKEN_NUMERAL_MODE', False) if 'spoken_numeral_mode' in immediate else None
+    onwards_changed = any(key.startswith('onwards_') for key in immediate)
+    onwards_generation_before = getattr(engine, '_onwards_generation', None)
     try:
         for key, value in immediate.items():
             if key in LIVE_ENGINE_FIELDS: setattr(engine, LIVE_ENGINE_FIELDS[key], value)
             elif key == 'spoken_numeral_mode':
                 engine.SPOKEN_NUMERAL_MODE = value
                 engine.set_spoken_numeral_mode(value)
+        if onwards_changed:
+            engine._stop_onwards()
+            if getattr(engine, 'ONWARDS_PROVIDER', '') == 'freepi':
+                engine.ONWARDS_FREEPI_PROBE_OK = False
+                engine._ONWARDS_PROBE_FINGERPRINT = ''
     except Exception:
         for key, value in previous.items(): setattr(engine, LIVE_ENGINE_FIELDS[key], value)
         if numeral_before is not None:
             engine.SPOKEN_NUMERAL_MODE = numeral_before
             try: engine.set_spoken_numeral_mode(numeral_before)
             except Exception: pass
+        if onwards_generation_before is not None:
+            engine._onwards_generation = onwards_generation_before
         raise
     return {'immediate': sorted(immediate), 'next_start': sorted(set(changes) - set(immediate))}
 
@@ -192,6 +212,14 @@ def validate_changes(changes, current, devices):
         raise SettingsError('Use an HTTP or HTTPS VerseVIEW URL without credentials, query parameters, or a fragment.')
     if result['bible_translation'] not in BIBLES:
         raise SettingsError('Choose a supported Bible translation.')
+    if result.get('onwards_provider') == 'custom' and (
+            not result.get('onwards_endpoint') or not result.get('onwards_model')):
+        raise SettingsError('A custom ONWARDS provider needs a validated endpoint and model name.')
+    if result.get('onwards_provider') == 'freepi' and not (
+            result.get('onwards_freepi_terms_reviewed') is True
+            and result.get('onwards_freepi_external_consent') is True
+            and result.get('onwards_freepi_use_basis') in ('personal', 'written_authorization')):
+        raise SettingsError('Freepi stays unavailable until its terms are reviewed, consent is completed outside VerseView, and the API key use basis is confirmed.')
     returned = set(changes) | ({'mic_device_key'} if 'mic_index' in changes else set())
     if 'mic_device_key' in changes and result['mic_device_key'] == 'system-default': returned.add('mic_index')
     return {key: result[key] for key in returned}
