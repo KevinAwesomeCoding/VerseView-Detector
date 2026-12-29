@@ -41,7 +41,7 @@
   function showUpdate(value) {
     if (!updateTools || !updateButton || !updateStatus) return;
     lastUpdateState = value || { phase: 'idle' };
-    const supported = Boolean(environment.packaged && ['darwin', 'win32'].includes(environment.platform));
+    const supported = environment.packaged !== false && ['darwin', 'win32'].includes(environment.platform);
     updateTools.hidden = !supported;
     if (!supported) return;
     updateSerial++;
