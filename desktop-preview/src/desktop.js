@@ -30,6 +30,7 @@
   let promptedReleaseTag;
   try { promptedReleaseTag = localStorage.getItem(promptedReleaseKey); } catch { /* Session-only reminder. */ }
   let currentUpdate;
+  let lastUpdateState = { phase: 'idle' };
   let updateSerial = 0;
   function openUpdatePrompt() {
     if (!currentUpdate?.tag || !updatePrompt) return;
@@ -39,17 +40,22 @@
   }
   function showUpdate(value) {
     if (!updateTools || !updateButton || !updateStatus) return;
+    lastUpdateState = value || { phase: 'idle' };
+    const supported = Boolean(environment.packaged && ['darwin', 'win32'].includes(environment.platform));
+    updateTools.hidden = !supported;
+    if (!supported) return;
     updateSerial++;
     const phase = value?.phase;
     currentUpdate = phase === 'available' ? value : undefined;
-    updateTools.hidden = !['available', 'downloading', 'verified', 'installing', 'error'].includes(phase);
-    updateButton.disabled = phase !== 'available';
-    updateButton.textContent = phase === 'available' ? 'Update' : phase === 'downloading' ? `Downloading ${value.percent || 0}%…`
-      : phase === 'verified' ? 'Verifying…' : phase === 'installing' ? 'Installing…' : 'Check again';
+    const busy = ['checking', 'downloading', 'verified', 'installing'].includes(phase);
+    updateButton.disabled = busy;
+    updateButton.textContent = phase === 'available' ? 'Update' : phase === 'checking' ? 'Checking…'
+      : phase === 'downloading' ? `Downloading ${value.percent || 0}%…`
+        : phase === 'verified' ? 'Verifying…' : phase === 'installing' ? 'Installing…'
+          : phase === 'error' ? 'Check again' : 'Check for updates';
     updateStatus.textContent = phase === 'available' ? `${value.prerelease ? 'Beta ' : ''}${value.tag || ''} available`
-      : phase === 'error' ? value.message || 'Update failed' : '';
+      : phase === 'current' ? 'You’re up to date' : phase === 'error' ? value.message || 'Update failed' : '';
     updateStatus.title = updateStatus.textContent;
-    if (phase === 'error') updateButton.disabled = false;
     if (phase === 'available' && value.tag) {
       if (updatePromptMessage) updatePromptMessage.textContent = `${value.prerelease ? 'Beta' : 'Release'} ${value.tag} is ready. Would you like to update now?`;
       if (updatePromptNotes) updatePromptNotes.textContent = value.notes || 'A written change summary is unavailable for this release.';
@@ -58,17 +64,19 @@
       updatePrompt.close();
     }
   }
+  async function checkForUpdates() {
+    if (!window.verseviewDesktop) return;
+    showUpdate({ phase: 'checking' });
+    try { showUpdate(await window.verseviewDesktop.checkUpdate()); }
+    catch (error) { showUpdate({ phase: 'error', message: error?.message || 'Update check failed' }); }
+  }
   async function startUpdate() {
     if (!window.verseviewDesktop) return;
     updateButton.disabled = true;
     if (updatePrompt?.open) updatePrompt.close();
-    if (updateButton.textContent === 'Check again') await window.verseviewDesktop.checkUpdate();
-    else await window.verseviewDesktop.applyUpdate();
+    await window.verseviewDesktop.applyUpdate();
   }
-  updateButton?.addEventListener('click', () => {
-    if (updateButton.textContent === 'Check again') startUpdate();
-    else openUpdatePrompt();
-  });
+  updateButton?.addEventListener('click', () => currentUpdate ? openUpdatePrompt() : checkForUpdates());
   updatePromptApply?.addEventListener('click', startUpdate);
   updatePromptLater?.addEventListener('click', () => updatePrompt.close());
   let observer = { connection: 'waiting', message: 'Waiting for an observer-enabled detector', sources: [], session: null };
@@ -168,6 +176,7 @@
     window.verseviewDesktop.environment().then(value => {
       environment = value;
       root.dataset.platform = value.platform;
+      showUpdate(lastUpdateState);
       if (value.appearance?.theme === preferences.theme) applyAppearance(value.appearance);
       root.dispatchEvent(new CustomEvent('preview:environment', { detail: environment }));
     }).catch(() => {});
