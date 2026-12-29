@@ -43,10 +43,15 @@ def download_json(url,cancelled=lambda:False):
 
 def collect(remote,config,fetch,cancelled):
     if not isinstance(remote,dict):raise SyncError('Downloaded settings are not a JSON object.')
+    nested=remote.get('credentials',{})
+    if not isinstance(nested,dict):raise SyncError('Downloaded credential fields are invalid.')
+    # VerseView settings exports store secrets under `credentials`; older
+    # flat sync files keep supported credential fields at the document root.
+    source={**nested,**remote}
     changes={}
     for key in config.SYNC_ALLOWED_KEYS:
-        if key in remote:
-            value=remote[key]
+        if key in source:
+            value=source[key]
             if not isinstance(value,str) or len(value)>16384 or '\0' in value:raise SyncError('Downloaded credential values are invalid.')
             changes[key]=value
     def credential(value):

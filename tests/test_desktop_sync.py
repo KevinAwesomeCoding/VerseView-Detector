@@ -37,16 +37,35 @@ class SyncTests(unittest.TestCase):
         sync.thread.join(3);self.assertFalse(sync.thread.is_alive());sync.tick();return sync.snapshot()
 
     def test_allowed_credentials_only_and_unchanged_pulls_do_not_rewrite(self):
-        remote=dict(deepgram_api_key='SECRET-NEW-STT',discord_bot_token='SECRET-NEW-BOT',language='Hindi',
+        remote=dict(deepgram_api_key='SECRET-NEW-STT',discord_bot_token='SECRET-NEW-BOT',
+                    onwards_freepi_api_key='SYNTHETIC-FREEPI-KEY',onwards_deepseek_api_key='SYNTHETIC-DEEPSEEK-KEY',language='Hindi',
                     remote_url='https://wrong.invalid',dedup_window=0,future={'erase':True},gcp_credentials_path='/arbitrary/path')
         sync,fetch=self.sync(remote);sync.start();snapshot=self.finish(sync)
-        self.assertEqual(snapshot['status'],'applied');self.assertEqual(snapshot['updated_count'],2)
+        self.assertEqual(snapshot['status'],'applied');self.assertEqual(snapshot['updated_count'],4)
         saved=json.loads(self.path.read_text());self.assertEqual(saved['deepgram_api_key'],'SECRET-NEW-STT')
+        self.assertEqual(saved['onwards_freepi_api_key'],remote['onwards_freepi_api_key'])
+        self.assertEqual(saved['onwards_deepseek_api_key'],remote['onwards_deepseek_api_key'])
         for key in ('language','remote_url','dedup_window','future'):self.assertEqual(saved[key],self.original[key])
-        self.assertNotIn('SECRET',str(snapshot));self.assertNotIn('https',str(snapshot))
+        self.assertNotIn('SECRET',str(snapshot));self.assertNotIn('https',str(snapshot));self.assertNotIn('SYNTHETIC',str(snapshot))
         written=self.path.read_bytes();mtime=self.path.stat().st_mtime_ns
         sync.start();self.assertEqual(self.finish(sync)['status'],'unchanged')
         self.assertEqual(self.path.read_bytes(),written);self.assertEqual(self.path.stat().st_mtime_ns,mtime)
+
+    def test_nested_verseview_export_credentials_are_pulled_without_settings_values(self):
+        remote={'schema':1,'kind':'verseview-settings','values':{'language':'Hindi'},
+                'credentials':{'onwards_freepi_api_key':'SYNTHETIC-FREEPI-KEY',
+                               'onwards_deepseek_api_key':'SYNTHETIC-DEEPSEEK-KEY',
+                               'deepgram_api_key':'SYNTHETIC-STT-KEY',
+                               'unapproved_secret':'DO-NOT-SYNC'}}
+        sync,_=self.sync(remote);sync.start();snapshot=self.finish(sync)
+        saved=json.loads(self.path.read_text())
+        self.assertEqual(snapshot['status'],'applied');self.assertEqual(snapshot['updated_count'],3)
+        self.assertEqual(saved['onwards_freepi_api_key'],remote['credentials']['onwards_freepi_api_key'])
+        self.assertEqual(saved['onwards_deepseek_api_key'],remote['credentials']['onwards_deepseek_api_key'])
+        self.assertEqual(saved['deepgram_api_key'],remote['credentials']['deepgram_api_key'])
+        self.assertEqual(saved['language'],'English')
+        self.assertNotIn('unapproved_secret',saved)
+        self.assertNotIn('SYNTHETIC',str(snapshot))
 
     def test_cloudflare_credentials_sync_without_activating_or_changing_routes(self):
         initial={**self.original,'free_cloud_enabled':False,
