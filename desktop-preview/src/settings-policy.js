@@ -11,6 +11,9 @@
   const detectionDefaults = {confidence: .75, manual_confirm: true, verify: true, verse_interrupt: false, spoken_numeral_mode: false, smart_amen: true, auto_clear_verse: true, auto_clear_verse_seconds: 60, auto_save_notes: true};
   const watcherDefaults = {watcher_enabled:false,watcher_provider:'groq',watcher_batch_interval:5,watcher_auto_confidence:.85,watcher_passive_confidence:.60,watcher_window_lines:10,watcher_window_seconds:40,watcher_cooldown:60};
   const watcherProviders={groq:'Groq',cerebras:'Cerebras',mistral:'Mistral',local:'Local LLM',freepi:'FreePI (separate opt-in)'};
+  const freepiRoleAcks=[['watcher_provider','freepi_watcher_data_ack'],['outline_provider','freepi_outline_data_ack'],['summary_provider','freepi_summary_data_ack']];
+  const freepiActive=values=>['onwards_provider','watcher_provider','outline_provider','summary_provider'].some(key=>values?.[key]==='freepi');
+  const freepiAckComplete=values=>freepiRoleAcks.every(([route,ack])=>values?.[route]!=='freepi'||values?.[ack]===true);
   const defaults={...detectionDefaults,...watcherDefaults,...session.defaults,...options.defaults};
   const fields = ['language', 'stt_engine', 'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine', 'mic_index', 'mic_device_key', 'remote_url', 'bible_translation', ...Object.keys(defaults)];
   function providersFor(language) {
@@ -96,7 +99,7 @@
       .filter(item => item && Number.isSafeInteger(item.id) && item.id >= 0 && typeof item.label === 'string')
       .map(item => ({ id: item.id, stable_id: typeof item.stable_id === 'string' && /^[a-f0-9]{32}$/.test(item.stable_id) ? item.stable_id : '', label: item.label.slice(0, 160), is_default: item.is_default === true })) };
   }
-  const api = Object.freeze({ languages, providers, bibles, fields, watcherProviders, providersFor, validatePatch, decode });
+  const api = Object.freeze({ languages, providers, bibles, fields, watcherProviders, freepiRoleAcks, freepiActive, freepiAckComplete, providersFor, validatePatch, decode });
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.settingsPolicy = api;
 })(globalThis);

@@ -95,3 +95,21 @@ test('AI ONWARDS continuation fields are typed, bounded and keep credentials out
  const packet=policy.decode({revision:'a'.repeat(32),devices:[],values:{...values,onwards_mode:'auto',onwards_provider:'deepseek',onwards_deepseek_api_key:'PRIVATE'}});
  assert.equal(packet.values.onwards_provider,'deepseek');assert.equal(packet.values.onwards_freepi_authorization_ref,'');assert.equal(JSON.stringify(packet).includes('PRIVATE'),false);
 });
+test('FreePI role acknowledgment rolls up the selected roles',()=>{
+ assert.equal(policy.freepiActive({outline_provider:'freepi'}),true);
+ assert.equal(policy.freepiActive({outline_provider:'inherit',onwards_provider:'inherit'}),false);
+ assert.equal(policy.freepiAckComplete({watcher_provider:'freepi',freepi_watcher_data_ack:true}),true);
+ assert.equal(policy.freepiAckComplete({watcher_provider:'freepi',freepi_watcher_data_ack:false}),false);
+ assert.equal(policy.freepiAckComplete({watcher_provider:'groq',freepi_watcher_data_ack:false}),true);
+ assert.equal(policy.freepiAckComplete({outline_provider:'freepi',freepi_outline_data_ack:true,summary_provider:'freepi',freepi_summary_data_ack:false}),false);
+});
+test('FreePI access UI keeps one consent control, one role acknowledgment and hides the authorization reference for personal use',()=>{
+ const source=fs.readFileSync(path.join(__dirname,'..','src','settings.js'),'utf8');
+ assert.match(source,/data-freepi-consent/);
+ assert.match(source,/data-freepi-role-ack/);
+ assert.equal(source.includes("toggle('onwards_freepi_terms_reviewed'"),false);
+ assert.equal(source.includes("toggle('onwards_freepi_external_consent'"),false);
+ assert.equal(source.includes("toggle('freepi_watcher_data_ack'"),false);
+ assert.equal(source.includes('data-detector-setting="onwards_freepi_terms_reviewed"'),false);
+ assert.match(source,/values\.onwards_freepi_use_basis==='written_authorization'\?text\('onwards_freepi_authorization_ref'/);
+});
