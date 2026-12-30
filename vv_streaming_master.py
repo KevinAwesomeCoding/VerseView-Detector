@@ -6324,10 +6324,20 @@ class VerseController:
                     )
                     if _is_xref:
                         # A later accepted full cross-reference supersedes any
-                        # older chapter-only navigation target.
-                        _explicit_chapter_anchor_book = None
-                        _explicit_chapter_anchor_chapter = None
-                        _explicit_chapter_anchor_time = 0.0
+                        # older chapter-only navigation target. If it confirms
+                        # the active explicit chapter itself, preserve that
+                        # target so Scripture-Read and contextual verses stay
+                        # on the chapter the operator just selected.
+                        _confirms_explicit_chapter = (
+                            _explicit_chapter_anchor_book is not None
+                            and _explicit_chapter_anchor_chapter is not None
+                            and new_book.casefold() == _explicit_chapter_anchor_book.casefold()
+                            and str(new_chapter) == str(_explicit_chapter_anchor_chapter)
+                        )
+                        if not _confirms_explicit_chapter:
+                            _explicit_chapter_anchor_book = None
+                            _explicit_chapter_anchor_chapter = None
+                            _explicit_chapter_anchor_time = 0.0
                         _xref_anchor_book    = new_book
                         _xref_anchor_chapter = new_chapter
                         _xref_anchor_verse   = new_verse_str

@@ -2779,6 +2779,42 @@ class DeliveryTests(unittest.TestCase):
             engine.restore_session_snapshot(previous)
             engine._manual_context_set_time, engine._quarantine_transcript_offset = quarantine
 
+    def test_confirming_explicit_chapter_cross_reference_preserves_scripture_read_lock(self):
+        previous = engine.get_session_snapshot()
+        quarantine = (engine._manual_context_set_time, engine._quarantine_transcript_offset)
+        try:
+            engine.restore_session_snapshot({
+                'transcript': 'old synthetic Luke 4:2 material',
+                'sermon_anchor': {'book': 'Luke', 'chapter': 4, 'verse': 2},
+                'current_book': 'Luke', 'current_chapter': 4, 'current_verse': 2,
+            })
+            engine.REQUIRE_VERIFY = False
+            engine.REQUIRE_MANUAL_CONFIRM = False
+            engine.COOLDOWN = 0
+            self.assertTrue(engine.detect_verse_hybrid(
+                '1 Kings chapter seventeen', self.ctrl, confidence=1.0, parser=engine.parse_eng,
+            ))
+            token = engine.STT_STREAM_ROLE.set('secondary')
+            try:
+                self.assertTrue(engine.deliver_verse(
+                    '1 Kings 17:24', self.ctrl, source='FAST-PATH', stream='secondary',
+                    explicit_reference=True,
+                ))
+            finally:
+                engine.STT_STREAM_ROLE.reset(token)
+
+            partial = ['']
+            engine._process_transcript_blob("Let's read the passage now.", partial, self.ctrl,
+                                             parser=engine.parse_eng)
+            self.assertTrue(engine.SCRIPTURE_READ_MODE)
+            self.assertEqual((engine._sr_locked_book, engine._sr_locked_chapter), ('1 Kings', '17'))
+            self.assertIsNone(engine._sr_expected_verse)
+            self.assertFalse(any(row.get('reference') == 'Luke 4:2'
+                                 for row in self.events('COMMAND_ACCEPTED')))
+        finally:
+            engine.restore_session_snapshot(previous)
+            engine._manual_context_set_time, engine._quarantine_transcript_offset = quarantine
+
     def test_compact_layout_keeps_transcript_and_history_room(self):
         # Exercise Tk's geometry allocation with the actual row configuration.
         # The old weighted rows shrink the transcript below both history headers
