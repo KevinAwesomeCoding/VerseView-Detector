@@ -285,13 +285,17 @@ class EngineFeedReader {
         .filter(entry => entry.isFile() && /^engine-[0-9]+\.json$/.test(entry.name));
       // Old process snapshots must not prevent a later detector launch from connecting.
       const dated = await Promise.allSettled(entries.map(async entry => ({ name: entry.name,
-        stat: await fs.promises.stat(path.join(this.directory, entry.name)) })));
+        stat: await fs.promises.stat(path.join(this.directory, entry.name), { bigint: true }) })));
       const recent = dated.filter(result => result.status === 'fulfilled').map(result => result.value)
-        .sort((left, right) => right.stat.mtimeMs - left.stat.mtimeMs).slice(0, 32);
+        .sort((left, right) => left.stat.mtimeNs === right.stat.mtimeNs
+          ? (left.stat.ctimeNs === right.stat.ctimeNs ? 0 : left.stat.ctimeNs > right.stat.ctimeNs ? -1 : 1)
+          : left.stat.mtimeNs > right.stat.mtimeNs ? -1 : 1).slice(0, 32);
       const names = new Set(recent.map(entry => entry.name));
       for (const name of this.cache.keys()) if (!names.has(name)) this.cache.delete(name);
       const results = await Promise.allSettled(recent.map(async entry => {
-        const key = `${entry.stat.mtimeMs}:${entry.stat.size}:${entry.stat.ino}`;
+        // High-resolution change times prevent same-size snapshot replacements
+        // from hitting the cache on filesystems with coarse mtime granularity.
+        const key = `${entry.stat.mtimeNs}:${entry.stat.ctimeNs}:${entry.stat.size}:${entry.stat.ino}`;
         const cached = this.cache.get(entry.name);
         if (cached?.key === key) return cached.snapshot;
         const snapshot = await this.readFile(entry.name);
