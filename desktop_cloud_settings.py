@@ -3,11 +3,12 @@ import copy
 import re
 from urllib.parse import urlsplit, parse_qs
 
-from free_cloud import DEFAULT_ROUTES, GROQ_MODEL
+from free_cloud import DEFAULT_ROUTES, GROQ_MODEL, CF_WATCHER_MODEL, RETIRED_MODELS
 
 ROUTES = {
     'verse': [('groq', GROQ_MODEL)],
-    'watcher': [('cloudflare', '@cf/qwen/qwen3-30b-a3b-fp8'), ('groq', GROQ_MODEL)],
+    'watcher': [('cloudflare', CF_WATCHER_MODEL), ('groq', GROQ_MODEL),
+                *RETIRED_MODELS.keys()],
     'watcher_malayalam': [('groq', GROQ_MODEL)],
     'outline': [('gemini', 'gemini-3.5-flash-lite'), ('gemini', 'gemini-3.8-flash')],
     'summary': [('gemini', 'gemini-3.5-flash-lite'), ('gemini', 'gemini-3.8-flash')],
@@ -75,6 +76,10 @@ def validate_cloud(change, raw):
         if not isinstance(value, str) or value not in ['|'.join(pair) for pair in ROUTES[role]]:
             reject()
         provider, model = value.split('|')
+        current_route = (raw.get('free_cloud_config') or {}).get('routes', {}).get(role, {})
+        current_pair = (current_route.get('provider'), current_route.get('model'))
+        if (provider, model) in RETIRED_MODELS and (provider, model) != current_pair:
+            reject()
         if merged['enabled'] and provider not in merged['confirmed']:
             reject()
         routes[role] = {'provider': provider, 'model': model}

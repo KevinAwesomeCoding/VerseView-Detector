@@ -9,7 +9,8 @@ from unittest.mock import Mock, patch
 import sqlite3
 
 import requests
-from free_cloud import CloudError, FreeCloudRouter, GROQ_MODEL, Limits, UsageLedger, input_bound
+from free_cloud import (CF_WATCHER_MODEL, CloudError, FreeCloudRouter, GROQ_MODEL,
+                        Limits, RETIRED_MODELS, UsageLedger, input_bound)
 from contextual_watcher import ContextualVerseWatcher, WatcherConfig
 
 
@@ -112,6 +113,23 @@ class FreeCloudTests(unittest.TestCase):
         with self.assertRaises(CloudError) as caught: self.router.complete('verse', self.messages)
         self.assertEqual(caught.exception.kind, 'incomplete')
 
+    def test_retired_cloudflare_models_are_actionable_and_never_dispatched(self):
+        self.assertEqual(self.router.route('watcher', 'en'), ('cloudflare', CF_WATCHER_MODEL))
+        for provider, model in RETIRED_MODELS:
+            self.config['routes'] = {'watcher': {'provider':provider, 'model':model}}
+            with self.subTest(model=model), self.assertRaises(CloudError) as caught:
+                self.router.complete('watcher', self.messages)
+            self.assertEqual(caught.exception.kind, 'retired')
+            self.assertIn('choose a current model', str(caught.exception).lower())
+        self.post.assert_not_called()
+
+    def test_cloudflare_410_is_retired_not_transient(self):
+        self.post.return_value = self.reply(code=410)
+        with self.assertRaises(CloudError) as caught:
+            self.router.complete('watcher', self.messages)
+        self.assertEqual(caught.exception.kind, 'retired')
+        self.assertEqual(self.post.call_count, 1)
+
     def test_provider_hold_prevents_subsequent_dispatch(self):
         self.post.return_value = self.reply(code=429)
         for _ in range(2):
@@ -129,7 +147,7 @@ class FreeCloudTests(unittest.TestCase):
     def test_language_routing_is_explicit_and_keeps_shared_watcher_budget(self):
         en = self.router.route('watcher','en')
         ml = self.router.route('watcher','ml')
-        self.assertEqual(en,('cloudflare','@cf/qwen/qwen3-30b-a3b-fp8'))
+        self.assertEqual(en,('cloudflare',CF_WATCHER_MODEL))
         self.assertEqual(ml,('groq',GROQ_MODEL))
         self.ledger.reserve(*en,'watcher',100,50,1,Limits(30,2000,10000,100000))
         with self.assertRaises(CloudError):

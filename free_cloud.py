@@ -24,9 +24,16 @@ import requests
 
 log = logging.getLogger(__name__)
 GROQ_MODEL = 'qwen/qwen3.8-27b'
+CF_WATCHER_MODEL = '@cf/ibm-granite/granite-4.0-h-micro'
+RETIRED_MODELS = {
+    ('cloudflare', '@cf/qwen/qwen3-30b-a3b-fp8'):
+        'Cloudflare retired this model (HTTP 410). Choose a current model in Cloud providers.',
+    ('cloudflare', '@cf/meta/llama-3.1-8b-instruct-fp8-fast'):
+        'Cloudflare retired this model (HTTP 410). Choose a current model in Cloud providers.',
+}
 DEFAULT_ROUTES = {
     'verse': ('groq', GROQ_MODEL),
-    'watcher': ('cloudflare', '@cf/qwen/qwen3-30b-a3b-fp8'),
+    'watcher': ('cloudflare', CF_WATCHER_MODEL),
     'outline': ('gemini', 'gemini-3.5-flash-lite'),
     'summary': ('gemini', 'gemini-3.5-flash-lite'),
     'translation': ('groq', GROQ_MODEL),
@@ -35,10 +42,10 @@ DEFAULT_ROUTES = {
 # (context, RPM, RPD, TPM, TPD, input/output neurons per million tokens)
 MODELS = {
     ('groq', GROQ_MODEL): (131072, 30, 1000, 8000, 200000, 0, 0),
-    ('cloudflare', '@cf/meta/llama-3.1-8b-instruct-fp8-fast'):
-        (8192, 30, 2000, 100000, 1000000, 4119, 34868),
-    ('cloudflare', '@cf/qwen/qwen3-30b-a3b-fp8'):
-        (32768, 30, 2000, 100000, 1000000, 4625, 30475),
+    # Cloudflare retired both prior default watcher candidates on 2026-11-20.
+    # Granite 4.0 H Micro is currently listed and has a 131K context window.
+    # Its neuron cost is used for the shared 10K/day free allocation estimate.
+    ('cloudflare', CF_WATCHER_MODEL): (131000, 30, 2000, 100000, 1000000, 1542, 10158),
     ('gemini', 'gemini-3.5-flash-lite'): (1048576, 15, 500, 250000, 2000000, 0, 0),
     ('gemini', 'gemini-3.8-flash'): (1048576, 5, 20, 250000, 2000000, 0, 0),
 }
@@ -181,6 +188,8 @@ class FreeCloudRouter:
         route = self.config.get('routes', {}).get(route_key, {})
         provider, model = ('groq', GROQ_MODEL) if malayalam_watcher else DEFAULT_ROUTES[role]
         provider, model = route.get('provider', provider), route.get('model', model)
+        if (provider, model) in RETIRED_MODELS:
+            raise CloudError('retired', RETIRED_MODELS[(provider, model)])
         if (provider, model) not in MODELS:
             raise CloudError('model', 'This provider/model is outside the reviewed recurring-free allowlist.')
         if provider not in self.config.get('verified_free_providers', []):
@@ -223,7 +232,7 @@ class FreeCloudRouter:
         if result.status_code != 200:
             code = result.status_code
             kind = {401: 'auth', 403: 'permission', 402: 'quota', 404: 'model',
-                    429: 'rate'}.get(code, 'transport')
+                    410: 'retired', 429: 'rate'}.get(code, 'transport')
             # Only inspect provider text for classification; never include it in logs.
             if code == 429 and any(t in result.text.lower() for t in ('quota', 'daily', 'per day', 'exhausted')):
                 kind = 'quota'
@@ -231,11 +240,12 @@ class FreeCloudRouter:
                 delay = max(60, min(86400, float(result.headers.get('retry-after', '60'))))
             except (ValueError, TypeError):
                 delay = 60
-            if kind in ('auth', 'permission', 'model', 'quota'):
+            if kind in ('auth', 'permission', 'model', 'retired', 'quota'):
                 delay = 86400
             self.ledger.hold(provider, model, delay, kind)
             hint = {'auth': 'check the credential', 'permission': 'check project/model permissions',
-                    'model': 'check current model availability', 'quota': 'wait for the free quota reset',
+                    'model': 'check current model availability', 'retired': 'choose a current model in Cloud providers',
+                    'quota': 'wait for the free quota reset',
                     'rate': 'wait for the rate limit reset'}.get(kind, 'check provider/network status')
             raise CloudError(kind, f'{provider} {operation}: HTTP {code}; {hint}. No retry or provider switch was made.')
         if provider == 'groq':

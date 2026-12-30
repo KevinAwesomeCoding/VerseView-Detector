@@ -86,3 +86,18 @@ class CloudSettingsTests(unittest.TestCase):
         self.assertNotIn('groq_api_key',checked)
         self.assertEqual(checked['free_cloud_config']['routes']['translation'],before['routes']['translation'])
         self.assertEqual(project_cloud({**raw,**checked})['sync_url'],url)
+
+    def test_retired_watcher_route_is_visible_and_requires_explicit_replacement(self):
+        raw=json.loads(self.path.read_text())
+        raw['free_cloud_enabled']=True
+        raw['free_cloud_config']={'verified_free_providers':['cloudflare','groq','gemini'], 'routes':{
+            'watcher':{'provider':'cloudflare','model':'@cf/qwen/qwen3-30b-a3b-fp8'}}}
+        view=project_cloud(raw)
+        self.assertEqual(view['routes']['watcher'],'cloudflare|@cf/qwen/qwen3-30b-a3b-fp8')
+        unchanged=validate_cloud({'routes':view['routes'],'confirmed':['cloudflare','groq','gemini']},raw)
+        self.assertEqual(unchanged['free_cloud_config']['routes']['watcher'],
+                         {'provider':'cloudflare','model':'@cf/qwen/qwen3-30b-a3b-fp8'})
+        routes=dict(view['routes']);routes['watcher']='cloudflare|@cf/ibm-granite/granite-4.0-h-micro'
+        updated=validate_cloud({'routes':routes,'confirmed':['cloudflare','groq','gemini']},raw)
+        self.assertEqual(updated['free_cloud_config']['routes']['watcher'],
+                         {'provider':'cloudflare','model':'@cf/ibm-granite/granite-4.0-h-micro'})
