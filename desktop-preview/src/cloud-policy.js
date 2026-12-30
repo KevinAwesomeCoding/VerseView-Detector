@@ -5,7 +5,7 @@
   const retired=['cloudflare|@cf/qwen/qwen3-30b-a3b-fp8','cloudflare|@cf/meta/llama-3.1-8b-instruct-fp8-fast'];
   const routes={verse:[groq],watcher:['cloudflare|@cf/ibm-granite/granite-4.0-h-micro',groq,...retired],watcher_malayalam:[groq],outline:gemini,summary:gemini};
   const credentials=['groq_api_key','gemini_api_key','cloudflare_api_token','cloudflare_account_id','deepgram_api_key','sarvam_api_key','sarvam_api_key_backup','assemblyai_api_key','gladia_api_key'];
-  const ceilings={groq:{rpd:1000,tpd:200000},cloudflare:{rpd:2000,tpd:1000000},gemini:{rpd:500,tpd:2000000}};
+  const ceilings={groq:{rpd:100,tpd:200000},cloudflare:{rpd:2000,tpd:1000000},gemini:{rpd:500,tpd:2000000}};
   const object=v=>v&&typeof v==='object'&&!Array.isArray(v);
   function syncURL(v){
     if(typeof v!=='string'||v.length>2048||/[\s\x00-\x1f\x7f]/.test(v))return false;

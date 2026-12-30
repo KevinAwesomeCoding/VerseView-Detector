@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import sqlite3
 
 import requests
-from free_cloud import (CF_WATCHER_MODEL, CloudError, FreeCloudRouter, GROQ_MODEL,
+from free_cloud import (CF_WATCHER_MODEL, CloudError, FreeCloudRouter, GROQ_MODEL, MODELS,
                         Limits, RETIRED_MODELS, UsageLedger, input_bound)
 from contextual_watcher import ContextualVerseWatcher, WatcherConfig
 
@@ -61,13 +61,39 @@ class FreeCloudTests(unittest.TestCase):
         self.assertEqual(self.rows()[0][1:3], (100, 5))
         self.assertNotIn('TEST-ONLY', str(self.router.snapshot()))
 
+    def test_groq_free_limits_and_proportional_live_priority_reserve(self):
+        self.assertEqual(MODELS['groq', GROQ_MODEL][1:5], (10, 100, 8000, 200000))
+        limits = Limits(10, 100, 8000, 200000)
+        for _ in range(9):
+            self.ledger.reserve('groq', GROQ_MODEL, 'translation', 1, 1, 0, limits)
+        with self.assertRaises(CloudError):
+            self.ledger.reserve('groq', GROQ_MODEL, 'translation', 1, 1, 0, limits)
+        for _ in range(9):
+            self.now += 61
+            for _ in range(9):
+                self.ledger.reserve('groq', GROQ_MODEL, 'translation', 1, 1, 0, limits)
+        with self.assertRaises(CloudError):
+            self.ledger.reserve('groq', GROQ_MODEL, 'translation', 1, 1, 0, limits)
+        self.now += 61
+        for _ in range(10):
+            self.ledger.reserve('groq', GROQ_MODEL, 'verse', 1, 1, 0, limits)
+        with self.assertRaises(CloudError):
+            self.ledger.reserve('groq', GROQ_MODEL, 'onwards', 1, 1, 0, limits)
+
+    def test_onwards_uses_its_own_output_reservation(self):
+        self.post.return_value = self.reply(usage=False)
+        self.router.complete('onwards', self.messages, max_tokens=180)
+        self.assertEqual(self.post.call_args.kwargs['json']['max_tokens'], 180)
+        self.assertEqual(self.rows()[0][2], 180)
+
     def test_shared_atomic_budget_survives_new_router_and_reserves_verse(self):
-        limits = Limits(30, 1000, 8000, 200000)
-        for _ in range(20):
+        limits = Limits(10, 100, 8000, 200000)
+        for _ in range(9):
             self.ledger.reserve('groq', GROQ_MODEL, 'translation', 1, 1, 0, limits)
         with self.assertRaises(CloudError):
             self.ledger.reserve('groq', GROQ_MODEL, 'translation', 1, 1, 0, limits)
         other = UsageLedger(self.ledger.path, self.clock)
+        self.now += 61
         for _ in range(10): other.reserve('groq', GROQ_MODEL, 'verse', 1, 1, 0, limits)
         with self.assertRaises(CloudError): other.reserve('groq', GROQ_MODEL, 'verse', 1, 1, 0, limits)
         self.now += 61
@@ -137,9 +163,9 @@ class FreeCloudTests(unittest.TestCase):
         self.post.assert_called_once()
 
     def test_server_remaining_headers_preserve_verse_reserve(self):
-        self.ledger.observe_groq({'x-ratelimit-remaining-requests':'199',
-                                  'x-ratelimit-remaining-tokens':'4000'})
-        limit = Limits(30,1000,8000,200000)
+        self.ledger.observe_groq({'x-ratelimit-remaining-requests':'90',
+                                  'x-ratelimit-remaining-tokens':'900'})
+        limit = Limits(10,100,8000,200000)
         with self.assertRaises(CloudError):
             self.ledger.reserve('groq',GROQ_MODEL,'translation',100,48,0,limit)
         self.ledger.reserve('groq',GROQ_MODEL,'verse',100,48,0,limit)

@@ -44,7 +44,7 @@
           <div class="vv-settings-grid">${policy.credentials.map(k=>`<label>${credentialLabels[k]} · ${v.credentials[k]?'Configured':'Missing'}<input type="password" autocomplete="new-password" spellcheck="false" maxlength="512" data-cloud-credential="${k}" placeholder="Enter replacement to update" ${locked?'disabled':''}></label>`).join('')}</div>
         </details>
         <details><summary>Free usage limits</summary>
-          <p class="vv-caption">These are local safety ceilings, not extra provider quota. Requests and tokens are shared across features and streams. Groq reserves 200 daily requests and 40,000 tokens for verse checks; Cloudflare has a 9,000-neuron daily ceiling. Watcher maximum: 1,200 calls/day; summaries: 20 attempts/day. Actual account limits can be lower.</p>
+          <p class="vv-caption">These are local safety ceilings, not extra provider quota. Requests and tokens are shared across features and streams. The router keeps a proportional 10% reserve of configured capacity for live verse checks and ONWARDS before optional tasks. Cloudflare's shared free allocation is 10,000 neurons/day; this app leaves 1,000 unspent. Exact provider account limits can be lower.</p>
           <div class="vv-settings-grid"><label>Minimum watcher interval across both streams (seconds)<input type="number" min="10" max="300" data-cloud-gap value="${v.watcher_min_gap}" ${locked?'disabled':''}></label>
           ${Object.entries(policy.ceilings).map(([p,caps])=>Object.entries(caps).map(([k,cap])=>`<label>${esc(p)} · ${k==='rpd'?'requests':'tokens'} per rolling 24 hours<input type="number" min="1" max="${cap}" data-cloud-limit="${p}.${k}" value="${v.limits[p][k]}" ${locked?'disabled':''}></label>`).join('')).join('')}</div>
         </details>

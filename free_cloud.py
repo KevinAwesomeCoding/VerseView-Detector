@@ -33,6 +33,7 @@ RETIRED_MODELS = {
 }
 DEFAULT_ROUTES = {
     'verse': ('groq', GROQ_MODEL),
+    'onwards': ('groq', GROQ_MODEL),
     'watcher': ('cloudflare', CF_WATCHER_MODEL),
     'outline': ('gemini', 'gemini-3.5-flash-lite'),
     'summary': ('gemini', 'gemini-3.5-flash-lite'),
@@ -41,7 +42,9 @@ DEFAULT_ROUTES = {
 # Source links and account observations: docs/FREE_CLOUD_API_AUDIT.md.
 # (context, RPM, RPD, TPM, TPD, input/output neurons per million tokens)
 MODELS = {
-    ('groq', GROQ_MODEL): (131072, 30, 1000, 8000, 200000, 0, 0),
+    # Groq's public free-plan ceiling; account-specific limits may be lower and
+    # are therefore constrained further by user settings/response headers.
+    ('groq', GROQ_MODEL): (131072, 10, 100, 8000, 200000, 0, 0),
     # Cloudflare retired both prior default watcher candidates on 2026-11-20.
     # Granite 4.0 H Micro is currently listed and has a 131K context window.
     # Its neuron cost is used for the shared 10K/day free allocation estimate.
@@ -49,10 +52,12 @@ MODELS = {
     ('gemini', 'gemini-3.5-flash-lite'): (1048576, 15, 500, 250000, 2000000, 0, 0),
     ('gemini', 'gemini-3.8-flash'): (1048576, 5, 20, 250000, 2000000, 0, 0),
 }
-OUTPUT_CAPS = {'verse': 48, 'watcher': 220, 'translation': 256,
+OUTPUT_CAPS = {'verse': 48, 'onwards': 180, 'watcher': 220, 'translation': 256,
                'outline': 1500, 'summary': 6000}
-ROLE_DAILY_CAPS = {'verse': 1000, 'watcher': 1200, 'translation': 300,
+ROLE_DAILY_CAPS = {'verse': 1000, 'onwards': 1000, 'watcher': 1200, 'translation': 300,
                    'outline': 120, 'summary': 20}
+LIVE_PRIORITY_ROLES = frozenset({'verse', 'onwards'})
+LIVE_RESERVE_FRACTION = 0.10
 
 
 class CloudError(RuntimeError):
@@ -83,6 +88,15 @@ class Limits:
     tpm: int
     tpd: int
     neurons: float = 9000  # leave 10% of Cloudflare's 10K allocation unused
+
+
+def reserved_capacity(limits, role):
+    """Return (requests/day, tokens/day, requests/minute, tokens/minute) held for live work."""
+    if role in LIVE_PRIORITY_ROLES:
+        return (0, 0, 0, 0)
+    fraction = LIVE_RESERVE_FRACTION
+    return (math.ceil(limits.rpd * fraction), math.ceil(limits.tpd * fraction),
+            math.ceil(limits.rpm * fraction), math.ceil(limits.tpm * fraction))
 
 
 class UsageLedger:
@@ -119,10 +133,7 @@ class UsageLedger:
             minute = [r for r in pool if r[0] > now - 60]
             # These are rolling 24h caps, intentionally conservative across each
             # provider's differing calendar reset time. Stops/starts don't refill.
-            reserve_req = 200 if provider == 'groq' and role != 'verse' else 0
-            reserve_tok = 40000 if reserve_req else 0
-            reserve_rpm = 10 if reserve_req else 0
-            reserve_tpm = 3000 if reserve_req else 0
+            reserve_req, reserve_tok, reserve_rpm, reserve_tpm = reserved_capacity(limits, role)
             remote = db.execute('SELECT ts,requests,tokens FROM remaining WHERE provider=?', (provider,)).fetchone()
             if remote:
                 # Groq headers report RPD remaining and TPM remaining. Keep the
@@ -301,7 +312,8 @@ class FreeCloudRouter:
             # Reserve the entire permissible input budget while countTokens is
             # in flight. An actual token count can admit a long bilingual input
             # that the UTF-8 byte bound alone would conservatively reject.
-            inp = min(inp, min(context, limit.tpm) - cap)
+            reserve_tpm = reserved_capacity(limit, role)[3]
+            inp = min(inp, max(0, min(context, limit.tpm - reserve_tpm) - cap))
         neurons = (inp * ni + cap * no) / 1000000
         reservation = self.ledger.reserve(provider, model, role, inp, cap, neurons, limit,
                                          max(10, float(self.config.get('watcher_min_gap', 20))))
