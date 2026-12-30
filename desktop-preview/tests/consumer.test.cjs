@@ -120,7 +120,7 @@ function flowHarness(){
  const calls=[];let backend={status:'idle',owned:false};
  const window={previewShell:{getObserver:()=>s,getBackend:()=>backend,getMode:()=> 'observer'},verseviewDesktop:{launchBackend:async()=>{calls.push('launch');backend={status:'ready',owned:true};return {status:'ready',pid:123};}},observerView:{start:async()=>calls.push('start')}};
  vm.runInNewContext(source('consumer.js'),{window,document:{getElementById:()=>root},Event,setTimeout,clearTimeout});
- return {s,calls,root,flow:window.consumerFlow,backend:v=>backend=v};
+ return {s,calls,root,window,flow:window.consumerFlow,backend:v=>backend=v};
 }
 test('Start prepares once and waits for a fresh matching observer and completed sync before one guarded start',async()=>{
  const h=flowHarness();h.s.connection='waiting';h.s.session.control.sync={status:'pulling'};
@@ -136,6 +136,11 @@ test('early Start joins launch-time settings preparation and starts once after s
  const start=h.flow.prepare(true);h.s.connection='connected';h.root.dispatchEvent(new Event('preview:observer'));
  h.s.session.control.sync.status='complete';h.root.dispatchEvent(new Event('preview:observer'));
  assert.equal(await preparation,true);assert.equal(await start,true);assert.deepEqual(h.calls,['launch','start']);
+});
+test('manual Start opens Sessions after readiness and never starts from chooser entry',async()=>{
+ const h=flowHarness();let opened=0;h.window.operatorTools={openSessions:()=>opened++};
+ assert.equal(await h.flow.prepare(true,{manual:true}),true);
+ assert.equal(opened,1);assert.deepEqual(h.calls,[]);
 });
 test('recovery, failed sync, missing start permission and disconnected owned backend never start',async()=>{
  for(const scenario of ['recovery','sync','actions','stale']){

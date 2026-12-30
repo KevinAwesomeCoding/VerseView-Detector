@@ -16,7 +16,7 @@
       for(const type of ['preview:observer','preview:backend','preview:prepare-cancel'])root.addEventListener(type,check);
     });
   }
-  async function execute(start){
+  async function execute(start,manual=false){
     cancelled=false;busy=true;notice=start?'Preparing to listen…':'Preparing settings…';refresh();
     try{
       if(window.previewShell.getMode()!=='observer')throw new Error('Live preparation is available in observer mode.');
@@ -41,6 +41,7 @@
       if(cancelled||window.previewShell.getMode()!=='observer')throw new Error('Preparation cancelled. Listening stays stopped.');
       const control=snapshot.session.control;
       if(['failed','conflict'].includes(control.sync?.status))throw new Error('Credential sync needs attention. Review Connections in Settings before starting.');
+      if(manual){window.operatorTools?.openSessions();notice='Choose Resume & listen or New session & listen. Browsing sessions never starts listening.';return true;}
       if(['available','invalid'].includes(control.recovery?.status)){notice='Open Saved sessions on Live to choose Resume or Start new, then press Start listening.';return;}
       if(snapshot.connection!=='connected'||!control.actions.includes('start'))throw new Error('Not ready to listen. Review your speech and connection settings.');
       await window.observerView.start(snapshot);
@@ -49,17 +50,17 @@
     }catch(error){notice=error.message;return false;}
     finally{busy=false;refresh();}
   }
-  function prepare(start){
+  function prepare(start,options={}){
     if(operation){
       if(!start||operationStarts)return operation;
       operationStarts=true;
       const pending=operation;
-      operation=pending.then(ready=>ready?execute(true):false).finally(()=>{if(operation===wrapped){operation=null;operationStarts=false;}});
+      operation=pending.then(ready=>ready?execute(true,options.manual===true):false).finally(()=>{if(operation===wrapped){operation=null;operationStarts=false;}});
       const wrapped=operation;
       return wrapped;
     }
     operationStarts=Boolean(start);
-    const pending=execute(Boolean(start));
+    const pending=execute(Boolean(start),options.manual===true);
     const wrapped=pending.finally(()=>{if(operation===wrapped){operation=null;operationStarts=false;}});
     operation=wrapped;
     return wrapped;
@@ -67,7 +68,7 @@
   root.addEventListener('click',event=>{
     if(event.target.closest('[data-consumer-cancel]')){cancel();return;}
     const button=event.target.closest('[data-consumer-prepare]');
-    if(button&&!button.disabled&&window.previewShell.getMode()==='observer')prepare(button.dataset.consumerPrepare==='start');
+    if(button&&!button.disabled&&window.previewShell.getMode()==='observer')prepare(button.dataset.consumerPrepare==='start',{manual:button.dataset.consumerPrepare==='start'});
   });
   root.addEventListener('preview:mode',()=>{if(window.previewShell.getMode()!=='observer')cancel();});
   window.consumerFlow=Object.freeze({state:()=>({busy,notice}),prepare,cancel});
