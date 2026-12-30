@@ -34,7 +34,7 @@ function harness({permission='granted',recovery='none',enabled=true}={}){
 test('automatic startup respects permission, legacy opt-out, recovery, cancel and one-shot Stop semantics',async()=>{
  for(const config of [{enabled:false},{permission:'denied'},{permission:'not-determined'},{recovery:'available'},{recovery:'staged'}]){const h=harness(config);await h.init();for(let i=0;i<10;i++)await h.tick();assert.equal(h.calls.includes('start'),false);}
  const cancelled=harness();await cancelled.init();cancelled.window.sessionSetup.cancel();for(let i=0;i<10;i++)await cancelled.tick();assert.equal(cancelled.calls.includes('start'),false);
- const h=harness();await h.init();for(let i=0;i<12;i++)await h.tick();assert.deepEqual(h.calls,['prepare','start']);for(let i=0;i<10;i++)await h.tick();assert.equal(h.calls.filter(c=>c==='start').length,1);
+ const h=harness();await h.init();for(let i=0;i<12;i++)await h.tick();assert.deepEqual(h.calls,['prepare','prepare','start']);for(let i=0;i<10;i++)await h.tick();assert.equal(h.calls.filter(c=>c==='start').length,1);
 });
 test('settings explain the global panic shortcut',()=>{
  const h=harness();const html=h.window.sessionSetup.settings({language:'English',stt_engine:'deepgram',dual_stt_enabled:false,secondary_language:null,secondary_stt_engine:'sarvam',service_schedule:[],schedule_timezone:'system',desktop_panic_shortcut:'Shift+Escape'},false,h.s);

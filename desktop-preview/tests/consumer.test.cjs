@@ -126,9 +126,16 @@ test('Start prepares once and waits for a fresh matching observer and completed 
  const h=flowHarness();h.s.connection='waiting';h.s.session.control.sync={status:'pulling'};
  const pending=h.flow.prepare(true);await new Promise(setImmediate);assert.deepEqual(h.calls,['launch']);
  h.s.connection='connected';h.root.dispatchEvent(new Event('preview:observer'));await new Promise(setImmediate);assert.deepEqual(h.calls,['launch']);
- await h.flow.prepare(true);assert.deepEqual(h.calls,['launch'],'another click while preparing does not retry');
+ h.flow.prepare(true);assert.deepEqual(h.calls,['launch'],'another click while preparing does not retry');
  h.s.session.control.sync.status='complete';h.root.dispatchEvent(new Event('preview:observer'));await pending;
  assert.deepEqual(h.calls,['launch','start']);assert.equal(h.flow.state().busy,false);
+});
+test('early Start joins launch-time settings preparation and starts once after sync is ready',async()=>{
+ const h=flowHarness();h.s.connection='waiting';h.s.session.control.sync={status:'pulling'};
+ const preparation=h.flow.prepare(false);await new Promise(setImmediate);assert.deepEqual(h.calls,['launch']);
+ const start=h.flow.prepare(true);h.s.connection='connected';h.root.dispatchEvent(new Event('preview:observer'));
+ h.s.session.control.sync.status='complete';h.root.dispatchEvent(new Event('preview:observer'));
+ assert.equal(await preparation,true);assert.equal(await start,true);assert.deepEqual(h.calls,['launch','start']);
 });
 test('recovery, failed sync, missing start permission and disconnected owned backend never start',async()=>{
  for(const scenario of ['recovery','sync','actions','stale']){

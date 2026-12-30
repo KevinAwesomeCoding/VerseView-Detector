@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const root=document.getElementById('verseview-prototype');
-  let busy=false,notice='',cancelled=false;
+  let busy=false,notice='',cancelled=false,operation=null,operationStarts=false;
   const cancel=()=>{if(busy){cancelled=true;notice='Preparation cancelled. Listening stays stopped.';root.dispatchEvent(new Event('preview:prepare-cancel'));refresh();}};
   const refresh=()=>root.dispatchEvent(new Event('preview:observer'));
   // One user gesture, one launch and one guarded Start. Events wait for readiness;
@@ -16,10 +16,10 @@
       for(const type of ['preview:observer','preview:backend','preview:prepare-cancel'])root.addEventListener(type,check);
     });
   }
-  async function prepare(start){
-    if(busy)return;
+  async function execute(start){
     cancelled=false;busy=true;notice=start?'Preparing to listen…':'Preparing settings…';refresh();
     try{
+      if(window.previewShell.getMode()!=='observer')throw new Error('Live preparation is available in observer mode.');
       let snapshot=window.previewShell.getObserver();
       if(snapshot.connection!=='connected'||!snapshot.session?.control||snapshot.session.control.state==='closed'){
         const backend=window.previewShell.getBackend();
@@ -31,7 +31,7 @@
       }
       snapshot=window.previewShell.getObserver();
       if(snapshot.connection!=='connected'||!snapshot.session?.control)throw new Error('The engine connection was lost. Reconnect before trying again.');
-      if(!start){notice='Ready. You can configure speech and connections.';return;}
+      if(!start){notice='Ready. You can configure speech and connections.';return true;}
       if(snapshot.session.control.sync?.status==='pulling'){
         notice='Syncing credentials…';refresh();
         const sessionId=snapshot.session.session_id;
@@ -45,8 +45,24 @@
       if(snapshot.connection!=='connected'||!control.actions.includes('start'))throw new Error('Not ready to listen. Review your speech and connection settings.');
       await window.observerView.start(snapshot);
       notice='Start requested. Waiting for speech readiness.';
-    }catch(error){notice=error.message;}
+      return true;
+    }catch(error){notice=error.message;return false;}
     finally{busy=false;refresh();}
+  }
+  function prepare(start){
+    if(operation){
+      if(!start||operationStarts)return operation;
+      operationStarts=true;
+      const pending=operation;
+      operation=pending.then(ready=>ready?execute(true):false).finally(()=>{if(operation===wrapped){operation=null;operationStarts=false;}});
+      const wrapped=operation;
+      return wrapped;
+    }
+    operationStarts=Boolean(start);
+    const pending=execute(Boolean(start));
+    const wrapped=pending.finally(()=>{if(operation===wrapped){operation=null;operationStarts=false;}});
+    operation=wrapped;
+    return wrapped;
   }
   root.addEventListener('click',event=>{
     if(event.target.closest('[data-consumer-cancel]')){cancel();return;}
