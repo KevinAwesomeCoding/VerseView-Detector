@@ -115,8 +115,9 @@ test('approval dialog stays inside the themed app and sends an explicit decision
  await click({target:{closest:()=>({dataset:{approvalDecision:'reject',candidate:'next-candidate'}})}});
  assert.deepEqual(calls[1],[s.session.session_id,'next-candidate',false]);
 });
-function flowHarness(){
+function flowHarness(initialConnection='connected'){
  const root=events(),s=snapshot();s.session.control.state='stopped';s.session.control.pending=[];s.session.control.actions=['start'];
+ s.connection=initialConnection;
  const calls=[];let backend={status:'idle',owned:false};
  const window={previewShell:{getObserver:()=>s,getBackend:()=>backend,getMode:()=> 'observer'},verseviewDesktop:{launchBackend:async()=>{calls.push('launch');backend={status:'ready',owned:true};return {status:'ready',pid:123};}},observerView:{start:async()=>calls.push('start')}};
  vm.runInNewContext(source('consumer.js'),{window,document:{getElementById:()=>root},Event,setTimeout,clearTimeout});
@@ -136,6 +137,18 @@ test('early Start joins launch-time settings preparation and starts once after s
  const start=h.flow.prepare(true);h.s.connection='connected';h.root.dispatchEvent(new Event('preview:observer'));
  h.s.session.control.sync.status='complete';h.root.dispatchEvent(new Event('preview:observer'));
  assert.equal(await preparation,true);assert.equal(await start,true);assert.deepEqual(h.calls,['launch','start']);
+});
+test('launch preparation waits for the first observer snapshot and never replaces an existing observer',async()=>{
+ const h=flowHarness('waiting'),preparation=h.flow.prepare(false);await new Promise(setImmediate);
+ assert.deepEqual(h.calls,[],'do not launch a managed backend before the initial observer read');
+ h.s.connection='connected';h.root.dispatchEvent(new Event('preview:observer'));h.root.dispatchEvent(new Event('preview:observer-initialized'));
+ assert.equal(await preparation,true);assert.deepEqual(h.calls,[],'reuse the connected external observer without starting another host');
+});
+test('early Start waits for initial observer readiness before deciding whether to launch',async()=>{
+ const h=flowHarness('waiting'),start=h.flow.prepare(true);await new Promise(setImmediate);
+ assert.deepEqual(h.calls,[]);
+ h.s.connection='connected';h.root.dispatchEvent(new Event('preview:observer'));h.root.dispatchEvent(new Event('preview:observer-initialized'));
+ assert.equal(await start,true);assert.deepEqual(h.calls,['start'],'a connected external session starts once after readiness');
 });
 test('manual Start opens Sessions after readiness and never starts from chooser entry',async()=>{
  const h=flowHarness();let opened=0;h.window.operatorTools={openSessions:()=>opened++};

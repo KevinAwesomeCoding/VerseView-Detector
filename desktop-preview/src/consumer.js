@@ -2,6 +2,7 @@
   'use strict';
   const root=document.getElementById('verseview-prototype');
   let busy=false,notice='',cancelled=false,operation=null,operationStarts=false;
+  let observerInitialized=window.previewShell.getObserver().connection!=='waiting';
   const cancel=()=>{if(busy){cancelled=true;notice='Preparation cancelled. Listening stays stopped.';root.dispatchEvent(new Event('preview:prepare-cancel'));refresh();}};
   const refresh=()=>root.dispatchEvent(new Event('preview:observer'));
   // One user gesture, one launch and one guarded Start. Events wait for readiness;
@@ -10,16 +11,20 @@
     if(cancelled)return Promise.reject(new Error('Preparation cancelled. Listening stays stopped.'));
     if(predicate())return Promise.resolve();
     return new Promise((resolve,reject)=>{
-      const finish=error=>{clearTimeout(timer);for(const type of ['preview:observer','preview:backend','preview:prepare-cancel'])root.removeEventListener(type,check);error?reject(error):resolve();};
+      const finish=error=>{clearTimeout(timer);for(const type of ['preview:observer','preview:backend','preview:observer-initialized','preview:prepare-cancel'])root.removeEventListener(type,check);error?reject(error):resolve();};
       const check=()=>{if(cancelled)finish(new Error('Preparation cancelled. Listening stays stopped.'));else if(predicate())finish();};
       const timer=setTimeout(()=>finish(new Error('The connection is not ready. Open Settings or try again.')),timeout);
-      for(const type of ['preview:observer','preview:backend','preview:prepare-cancel'])root.addEventListener(type,check);
+      for(const type of ['preview:observer','preview:backend','preview:observer-initialized','preview:prepare-cancel'])root.addEventListener(type,check);
     });
   }
   async function execute(start,manual=false){
     cancelled=false;busy=true;notice=start?'Preparing to listen…':'Preparing settings…';refresh();
     try{
       if(window.previewShell.getMode()!=='observer')throw new Error('Live preparation is available in observer mode.');
+      if(!observerInitialized){
+        notice=start?'Checking the detector connection…':'Checking the detector connection…';refresh();
+        await waitFor(()=>observerInitialized,5000);
+      }
       let snapshot=window.previewShell.getObserver();
       if(snapshot.connection!=='connected'||!snapshot.session?.control||snapshot.session.control.state==='closed'){
         const backend=window.previewShell.getBackend();
@@ -71,5 +76,10 @@
     if(button&&!button.disabled&&window.previewShell.getMode()==='observer')prepare(button.dataset.consumerPrepare==='start',{manual:button.dataset.consumerPrepare==='start'});
   });
   root.addEventListener('preview:mode',()=>{if(window.previewShell.getMode()!=='observer')cancel();});
+  root.addEventListener('preview:observer-initialized',()=>{
+    observerInitialized=true;
+    if(window.previewShell.getMode()==='observer')prepare(false);
+  });
   window.consumerFlow=Object.freeze({state:()=>({busy,notice}),prepare,cancel});
+  if(observerInitialized&&window.previewShell.getMode()==='observer')setTimeout(()=>prepare(false),0);
 })();
