@@ -56,7 +56,7 @@ Packaged accepted commands (synthetic bot input, UTC; no spoken input or real Di
 
 The packaged child uses the existing bundled bot script through the backend
 executable's bot dispatch; it never invokes system Python. Normal Start bot
-uses private `discord_bot_token` and optional `vv_guild_id`. Legacy `vv_host`
+uses private `discord_bot_token` and required numeric `vv_guild_id`. Legacy `vv_host`
 and `vv_port` values remain stored, while this preview's bot controls its owned
 local backend through the private ephemeral bridge. Bot connection is opt-in.
 Existing Discord SDK reconnect behavior remains; delivery commands are not
@@ -132,3 +132,15 @@ removed by the harnesses. The installed application,
 production profile, main branch, security settings and display timeouts remain
 unchanged. Final artifacts/build inputs and the approved environment are retained
 for reproducibility; this report does not authorize replacing the installed app.
+
+## Current guild authorization checks
+
+The bot synchronizes commands only to the configured numeric server. Every
+slash command and persistent panel button verifies the interaction's guild ID
+before calling the local bridge. DMs, another server, and missing or invalid
+configuration are rejected ephemerally. Offline tests exercise every registered
+slash command's deny path, allowed and denied slash interactions, allowed panel
+navigation, denied restored-panel interactions, and malformed configuration.
+The real Discord connection and live operator permissions remain unverified.
+Server membership alone does not identify an operator; restrict bot command and
+panel channels to trusted operators.

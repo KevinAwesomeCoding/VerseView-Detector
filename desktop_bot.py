@@ -112,12 +112,14 @@ class DesktopBot:
                     if self.stopping.is_set():continue
                     if event.get('bot_event')=='phase':
                         phase=event.get('phase')
-                        if phase in {'discord_connecting','commands_syncing','commands_sync_failed','gateway_disconnected','gateway_resumed','reconnecting'}:
+                        if phase in {'discord_connecting','commands_syncing','commands_sync_failed','guild_configuration_required','gateway_disconnected','gateway_resumed','reconnecting'}:
                             self.phase=phase
                             self.logger.info('Bot lifecycle phase: %s',phase)
                             if phase=='commands_syncing':self.message='Discord connected; syncing slash commands.'
                             elif phase=='commands_sync_failed':
                                 self.status='degraded';self.message='Discord connected, but slash command sync failed. Check guild configuration and bot command permissions.'
+                            elif phase=='guild_configuration_required':
+                                self.status='degraded';self.message='Bot controls are disabled. Enter a valid Discord server ID in Settings, then restart the bot.'
                             elif phase=='gateway_disconnected':
                                 self.status='reconnecting';self.message='Discord gateway disconnected; waiting for the SDK to resume or reconnect.'
                             elif phase=='gateway_resumed':self.message='Discord gateway resumed; checking command readiness.'
@@ -132,8 +134,13 @@ class DesktopBot:
                         self.proof=dict(frozen=event.get('frozen') is True,guiImported=event.get('guiImported') is True)
                         if self.startup_timer:self.startup_timer.cancel();self.startup_timer=None
                     elif event.get('bot_event')=='degraded':
-                        self.status='degraded';self.phase='commands_sync_failed'
-                        self.message='Discord is connected, but slash commands are not ready. Check guild configuration and bot command permissions.'
+                        self.status='degraded'
+                        if event.get('reason')=='guild_configuration':
+                            self.phase='guild_configuration_required'
+                            self.message='Bot controls are disabled. Enter a valid Discord server ID in Settings, then restart the bot.'
+                        else:
+                            self.phase='commands_sync_failed'
+                            self.message='Discord is connected, but slash commands are not ready. Check guild configuration and bot command permissions.'
                     elif event.get('bot_event')=='error':
                         reason=event.get('reason')
                         self.status='failed';self.phase='authentication_failed' if reason=='authentication' else 'startup_failed'

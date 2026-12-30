@@ -69,8 +69,7 @@ logger = logging.getLogger(__name__)
 TOKEN    = os.environ.get("VV_BOT_TOKEN", "").strip()
 HOST     = os.environ.get("VV_HOST", "127.0.0.1").strip()
 PORT     = int(os.environ.get("VV_PORT", "50011"))
-# VV_GUILD_ID: set this to your Discord Server ID for INSTANT slash command sync.
-# Without it, commands use global sync which can take up to 1 hour to appear.
+# VV_GUILD_ID: required Discord server ID for scoped slash command sync and authorization.
 # Get your server ID: Discord → Server Settings → enable Developer Mode → right-click server → Copy ID
 GUILD_ID = os.environ.get("VV_GUILD_ID", "").strip()
 
@@ -79,7 +78,18 @@ if not TOKEN:
     sys.exit(1)
 
 BRIDGE_BASE = f"http://{HOST}:{PORT}"
-_GUILD_OBJ  = discord.Object(id=int(GUILD_ID)) if GUILD_ID else None
+
+
+def _guild_configuration(value: str):
+    value = (value or '').strip()
+    if not value:
+        return None, 'Set the Discord server ID in Settings before using bot controls.'
+    if not value.isdecimal() or not 0 < int(value) < 2**64:
+        return None, 'The Discord server ID in Settings is invalid. Enter the numeric ID of the intended server.'
+    return discord.Object(id=int(value)), ''
+
+
+_GUILD_OBJ, _GUILD_CONFIG_ERROR = _guild_configuration(GUILD_ID)
 
 
 # ── Bridge helpers ─────────────────────────────────────────────────────────────
@@ -97,6 +107,20 @@ async def _call(endpoint: str, params: Optional[dict] = None, timeout: int = 8) 
     """Async wrapper so bridge calls never block the Discord event loop."""
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, lambda: _bridge(endpoint, params, timeout))
+
+
+async def _require_configured_guild(interaction: discord.Interaction) -> bool:
+    """Fail closed before any bot action outside the configured Discord server."""
+    if _GUILD_CONFIG_ERROR:
+        reason = _GUILD_CONFIG_ERROR
+    elif interaction.guild_id is None:
+        reason = 'Discord bot controls cannot be used in direct messages. Use the configured server.'
+    elif not _GUILD_OBJ or interaction.guild_id != _GUILD_OBJ.id:
+        reason = 'This bot is restricted to its configured Discord server.'
+    else:
+        return True
+    await interaction.response.send_message(f'⛔ {reason}', ephemeral=True)
+    return False
 
 
 def _reply(status: int, body: str) -> str:
@@ -155,6 +179,9 @@ class VerseControlView(discord.ui.View):
         super().__init__(timeout=None)
         self.ref = ref
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await _require_configured_guild(interaction)
+
     @discord.ui.button(label="Re-send", emoji="🔁", style=discord.ButtonStyle.success, custom_id="verseview:panel:resend")
     async def resend(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
@@ -195,11 +222,13 @@ def build_client() -> discord.Client:
     intents = discord.Intents.default()
     client  = discord.Client(intents=intents)
     tree    = app_commands.CommandTree(client)
+    client.tree = tree
     client.add_view(VerseControlView())
 
     # ── Engine power ──────────────────────────────────────────────────────────
     @tree.command(name="start", description="Power on the VerseView engine on the host machine")
     async def cmd_start(interaction: discord.Interaction):
+        if not await _require_configured_guild(interaction): return
         await interaction.response.defer(ephemeral=False)
         status, body = await _call("/start", timeout=12)
         await interaction.followup.send(_reply(status, body or "Starting…"))
@@ -212,6 +241,7 @@ def build_client() -> discord.Client:
 
     @tree.command(name="stop", description="Power off the VerseView engine")
     async def cmd_stop(interaction: discord.Interaction):
+        if not await _require_configured_guild(interaction): return
         await interaction.response.defer(ephemeral=False)
         status, body = await _call("/stop")
         await interaction.followup.send(_reply(status, body or "Stopping…"))
@@ -220,6 +250,7 @@ def build_client() -> discord.Client:
     @tree.command(name="verse", description="Present a Bible verse  (e.g. John 3:16)")
     @app_commands.describe(ref="Bible reference, e.g. John 3:16 or 1 Cor 13:4")
     async def cmd_verse(interaction: discord.Interaction, ref: str):
+        if not await _require_configured_guild(interaction): return
         await interaction.response.defer(ephemeral=False)
         status, body = await _call("/goto", {"ref": ref})
         note = _reply(status, body or f"Presented {ref}")
@@ -233,6 +264,7 @@ def build_client() -> discord.Client:
 
     @tree.command(name="clear", description="Clear the verse off the screen (panic / blank)")
     async def cmd_clear(interaction: discord.Interaction):
+        if not await _require_configured_guild(interaction): return
         await interaction.response.defer(ephemeral=False)
         status, body = await _call("/clear")
         await interaction.followup.send(_reply(status, body or "Cleared"))
@@ -240,30 +272,35 @@ def build_client() -> discord.Client:
     # ── Navigation ────────────────────────────────────────────────────────────
     @tree.command(name="present", description="Re-present the current verse")
     async def cmd_present(interaction: discord.Interaction):
+        if not await _require_configured_guild(interaction): return
         await interaction.response.defer(ephemeral=False)
         status, body = await _call("/present")
         await interaction.followup.send(_reply(status, body or "Presented"))
 
     @tree.command(name="next", description="Go to the next verse")
     async def cmd_next(interaction: discord.Interaction):
+        if not await _require_configured_guild(interaction): return
         await interaction.response.defer(ephemeral=False)
         status, body = await _call("/next")
         await interaction.followup.send(_reply(status, body or "Next"))
 
     @tree.command(name="prev", description="Go to the previous verse")
     async def cmd_prev(interaction: discord.Interaction):
+        if not await _require_configured_guild(interaction): return
         await interaction.response.defer(ephemeral=False)
         status, body = await _call("/prev")
         await interaction.followup.send(_reply(status, body or "Previous"))
 
     @tree.command(name="close", description="Close the current presentation")
     async def cmd_close(interaction: discord.Interaction):
+        if not await _require_configured_guild(interaction): return
         await interaction.response.defer(ephemeral=False)
         status, body = await _call("/close")
         await interaction.followup.send(_reply(status, body or "Closed"))
 
     @tree.command(name="status", description="Show VerseView engine / connection state")
     async def cmd_status(interaction: discord.Interaction):
+        if not await _require_configured_guild(interaction): return
         await interaction.response.defer(ephemeral=True)
         status, body = await _call("/status")
         if status == 200:
@@ -288,6 +325,11 @@ def build_client() -> discord.Client:
     async def on_ready():
         nonlocal commands_synced
         if not commands_synced:
+            if not _GUILD_OBJ:
+                logger.error('Bot controls are disabled because VV_GUILD_ID is missing or invalid.')
+                emit('phase',phase='guild_configuration_required')
+                emit('degraded',reason='guild_configuration')
+                return
             emit('phase',phase='commands_syncing')
             for attempt in range(3):
                 try:
@@ -296,8 +338,7 @@ def build_client() -> discord.Client:
                         await tree.sync(guild=_GUILD_OBJ)
                         logger.info('Slash commands synced to the configured guild (instant)')
                     else:
-                        await tree.sync()
-                        logger.warning('Slash commands synced globally; appearance may take up to one hour. Configure the guild ID for fast guild-scoped sync.')
+                        raise RuntimeError('Configured guild is unavailable')
                     commands_synced = True
                     break
                 except asyncio.CancelledError:

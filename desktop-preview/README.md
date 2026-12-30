@@ -84,7 +84,7 @@ See [outline verification](OUTLINE_VERIFICATION.md) for exact builds and limits.
 
 Settings now includes explicit Discord bot Start/Stop, lifecycle status and
 bounded recent command history. The bot runs through the bundled executable,
-using private `discord_bot_token` and optional `vv_guild_id`; it connects only
+using private `discord_bot_token` and required numeric `vv_guild_id`; it connects only
 when started. It controls this preview's owned backend through an authenticated
 ephemeral loopback bridge, while retaining legacy host/port settings untouched.
 Stopping the bot leaves recognition running. Bot Start/Stop uses current engine
@@ -99,6 +99,12 @@ delivery guard. Navigation updates the same panel in place; if Discord refuses
 the edit, the existing panel stays available and the bot gives an explicit
 recovery instruction. Stable button IDs let panels opened before a bot restart
 resume through the newly registered view.
+
+Every slash command and panel button checks the configured server before it
+contacts the local engine. Direct messages, other servers and missing or
+invalid server IDs are rejected with an ephemeral explanation. Guild membership
+alone does not establish operator identity; limit channels containing commands
+and control panels to trusted operators.
 
 Smart Schedule now shares the legacy local timetable: Saturday Malayalam;
 Sunday English from 09:10, Malayalam from 10:40 and Hindi from 16:40. In the
