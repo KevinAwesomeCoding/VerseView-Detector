@@ -260,26 +260,49 @@ def build_client() -> discord.Client:
         else:
             await interaction.followup.send(_reply(status, body), ephemeral=True)
 
+    commands_synced = False
+
+    @client.event
+    async def on_disconnect():
+        emit('phase',phase='gateway_disconnected')
+
+    @client.event
+    async def on_resumed():
+        emit('phase',phase='gateway_resumed')
+        if commands_synced:
+            emit('ready',verification=False,frozen=bool(getattr(sys,'frozen',False)),
+                 guiImported='vv_gui' in sys.modules or 'tkinter' in sys.modules)
+
     @client.event
     async def on_ready():
-        if _GUILD_OBJ:
-            tree.copy_global_to(guild=_GUILD_OBJ)
-            await tree.sync(guild=_GUILD_OBJ)
-            logger.info(f"Slash commands synced to guild {GUILD_ID} (instant)")
-            print(f"[OK] Slash commands synced instantly to guild {GUILD_ID}", flush=True)
-        else:
-            await tree.sync()
-            logger.warning(
-                "Slash commands synced GLOBALLY — may take up to 1 hour to appear in Discord. "
-                "Set VV_GUILD_ID env var for instant sync."
-            )
-            print("[OK] Slash commands synced globally (may take up to 60 min to appear -- set VV_GUILD_ID for instant sync)", flush=True)
-
-        logger.info(f"Discord bot ready -- logged in as {client.user} (id={client.user.id})")
-        logger.info(f"Bridge target: {BRIDGE_BASE}")
-        print("[OK] Discord bot online as " + str(client.user), flush=True)
+        nonlocal commands_synced
+        if not commands_synced:
+            emit('phase',phase='commands_syncing')
+            for attempt in range(3):
+                try:
+                    if _GUILD_OBJ:
+                        tree.copy_global_to(guild=_GUILD_OBJ)
+                        await tree.sync(guild=_GUILD_OBJ)
+                        logger.info('Slash commands synced to the configured guild (instant)')
+                    else:
+                        await tree.sync()
+                        logger.warning('Slash commands synced globally; appearance may take up to one hour. Configure the guild ID for fast guild-scoped sync.')
+                    commands_synced = True
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning('Slash command sync attempt %s failed (%s)',attempt+1,type(exc).__name__)
+                    if attempt < 2:
+                        await asyncio.sleep(1 << attempt)
+            if not commands_synced:
+                emit('phase',phase='commands_sync_failed')
+                emit('degraded',reason='command_sync')
+                return
         emit('ready',verification=False,frozen=bool(getattr(sys,'frozen',False)),
              guiImported='vv_gui' in sys.modules or 'tkinter' in sys.modules)
+        logger.info('Discord bot and slash commands are ready; guild scope configured=%s',bool(_GUILD_OBJ))
+        emit('phase',phase='ready')
 
     return client
 
@@ -299,15 +322,16 @@ async def _run_forever():
     while True:
         client = build_client()
         try:
+            emit('phase',phase='discord_connecting')
             await client.start(TOKEN)
         except discord.LoginFailure:
             logger.error("Invalid Discord token — check VV_BOT_TOKEN. Not retrying.")
             emit('error',reason='authentication')
             return
         except Exception as exc:
-            logger.error(f"Bot session ended ({exc}) — reconnecting in {backoff}s")
+            logger.error('Bot session ended (%s) — reconnecting in %s seconds',type(exc).__name__,backoff)
         else:
-            logger.warning(f"Bot session closed — reconnecting in {backoff}s")
+            logger.warning('Bot session closed — reconnecting in %s seconds',backoff)
         finally:
             try:
                 if not client.is_closed():
@@ -315,6 +339,7 @@ async def _run_forever():
             except Exception:
                 pass
 
+        emit('phase',phase='reconnecting',retry_in=backoff)
         await asyncio.sleep(backoff)
         backoff = min(backoff * 2, 60)   # 5 → 10 → 20 → 40 → 60s cap
 

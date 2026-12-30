@@ -59,8 +59,9 @@ def verification_main():
             or 'QA' not in Path(os.getenv('VERSEVIEW_PROFILE_DIRECTORY','')).parts):
         raise SystemExit('Bot verification requires an explicit private QA profile')
     base='http://127.0.0.1:'+os.environ['VV_PORT']
-    code,_=bridge_request(base,'/status')
-    if code!=200:raise SystemExit('Synthetic bridge check failed')
+    code,status=bridge_request(base,'/status')
+    if code!=200 or 'engine stopped' not in status.lower() or 'verseview' not in status.lower():
+        raise SystemExit('Synthetic bridge component-status check failed')
     emit('ready',verification=True,frozen=bool(getattr(sys,'frozen',False)),
          guiImported='tkinter' in sys.modules or 'vv_gui' in sys.modules)
     if os.getenv('VV_BOT_QA_SCENARIO')=='start-and-goto':
@@ -68,7 +69,7 @@ def verification_main():
         if code==200:
             deadline=time.monotonic()+15
             while time.monotonic()<deadline:
-                if bridge_request(base,'/status')[1]=='Engine running':break
+                if 'engine running' in bridge_request(base,'/status')[1].lower():break
                 time.sleep(.1)
             else:raise SystemExit('Synthetic engine did not start')
             for route,params,expected in [('/goto',{'ref':'John 3:19'},200),('/next',None,200),('/prev',None,409),('/present',None,409),('/version',None,200),('/clear',None,200),('/close',None,200)]:

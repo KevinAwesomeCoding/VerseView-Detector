@@ -39,6 +39,18 @@ class BotTests(unittest.TestCase):
                     bot.logger.removeHandler(handler)
                     handler.close()
 
+    def test_startup_timeout_stops_child_and_reports_actionable_phase(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot=DesktopBot(SimpleNamespace(profile=Path(directory),verification=False,state=lambda:'stopped'),lambda: ({},'revision'))
+            child=Mock();bot.child=child;bot.status='starting'
+            with patch.object(bot,'_end_child') as end:
+                bot._startup_timeout(child)
+            self.assertEqual(bot.snapshot()['status'],'failed')
+            self.assertEqual(bot.snapshot()['phase'],'startup_timeout')
+            self.assertIn('guild ID',bot.snapshot()['message'])
+            end.assert_called_once_with(child)
+            bot.close()
+
     def test_navigation_uses_known_canonical_bounds_and_never_guesses_context(self):
         with patch.multiple(engine,current_book='John',current_chapter='3',current_verse='36'):
             self.assertEqual(stepped_reference(engine,1),'John 4:1')
@@ -99,6 +111,22 @@ class BotTests(unittest.TestCase):
                     self.assertEqual(bridge_request(base,'/start')[0],409)
                     self.assertEqual(bridge_request(base,'/goto',{'ref':'John 3:16'})[0],503)
             finally:bridge.stop();control.close();runtime.publisher.close()
+
+    def test_status_separates_engine_from_verseview_and_rejection_is_honest(self):
+        runtime=SimpleNamespace(state=lambda:'running',stop_requested=threading.Event(),engine=engine)
+        bridge=ManagedBotBridge(runtime);bridge.start()
+        try:
+            with patch.dict(os.environ,{'VV_BRIDGE_TOKEN':bridge.token}),\
+                 patch.object(engine,'deliver_verse',return_value=False),\
+                 patch.object(engine,'get_delivery_events',return_value=[{'ref':'John 3:19','reason':'Suppressed: synthetic guard'}]):
+                base='http://127.0.0.1:'+str(bridge.port)
+                status_code,status=bridge_request(base,'/status')
+                self.assertEqual(status_code,200)
+                self.assertIn('engine running',status.lower());self.assertIn('verseview',status.lower())
+                code,body=bridge_request(base,'/goto',{'ref':'John 3:19'})
+                self.assertEqual(code,409);self.assertIn('synthetic guard',body.lower())
+                self.assertNotIn('command accepted',body.lower())
+        finally:bridge.stop()
 
     def test_stop_drain_retains_ownership_until_inflight_command_finishes(self):
         runtime=SimpleNamespace(state=lambda:'running',stop_requested=threading.Event())

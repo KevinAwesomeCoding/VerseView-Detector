@@ -256,6 +256,7 @@
     const disabled=snapshot.connection!=='connected'||command?.outcome==='submitted';
     return `<section class="vv-panel vv-bot-panel" data-bot-panel aria-label="Discord bot controls"><div class="vv-panel-head"><h2>Discord bot</h2><span class="vv-badge" data-bot-status>${escape(bot.status)}</span></div>
       <p class="vv-caption">${escape(bot.message)}${developer()&&bot.pid?` · Owned PID ${bot.pid}`:''}</p>
+      <p class="vv-caption">Bot: ${escape(bot.status)} · Engine: ${escape(bot.engine_status||'unknown')} · VerseVIEW: ${escape(bot.presentation_status||'unknown')}</p>
       ${['start_bot','stop_bot'].includes(command?.action)?`<p class="vv-caption" role="status">${escape(command.reason||'Waiting for the detector to acknowledge.')}</p>`:''}
       <p class="vv-caption">${bot.configured?'Private credentials configured.':'Add discord_bot_token to the private backend settings file.'} Start connects Discord; stopping the bot leaves recognition running. Commands control this preview’s backend.</p>
       <div class="vv-control-actions">${['start_bot','stop_bot'].map(action=>`<button type="button" class="vv-btn" data-engine-action="${action}" data-engine-session="${session.session_id}" ${disabled||!control.actions.includes(action)?'disabled':''}>${action==='start_bot'?'Start bot':'Stop bot'}</button>`).join('')}</div>

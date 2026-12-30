@@ -24,6 +24,7 @@ class DesktopBot:
         self.thread=self.child=self.bridge=None
         self.stopping=threading.Event()
         self.status='stopped';self.message='Bot is stopped. Start it explicitly to connect Discord.'
+        self.phase='stopped';self.ever_ready=False;self.startup_timer=None
         self.proof=None;self.closed=False
         self.logger=logging.getLogger('desktop.bot.'+str(id(self)))
         self.logger.setLevel(logging.INFO);self.logger.propagate=False
@@ -44,8 +45,17 @@ class DesktopBot:
             values,_=self.load();available=True
         except Exception:
             values={};available=False
+        engine_status='unknown';presentation_status='unknown'
+        try:
+            engine_status=self.runtime.state()
+            controller=getattr(self.runtime.engine,'_controller',None)
+            presentation_status='connected' if controller is not None and getattr(controller,'driver',None) is not None else 'not connected'
+        except Exception:
+            pass
         with self.lock:
-            value=dict(status=self.status,message=self.message,configured=bool(str(values.get('discord_bot_token') or '').strip()),
+            value=dict(status=self.status,message=self.message,phase=self.phase,
+                       engine_status=engine_status,presentation_status=presentation_status,
+                       configured=bool(str(values.get('discord_bot_token') or '').strip()),
                        pid=self.child.pid if self.child and self.child.poll() is None else None,
                        verification=self.runtime.verification,proof=self.proof)
             bridge=self.bridge
@@ -64,7 +74,8 @@ class DesktopBot:
         with self.lock:
             if self.closed or self.thread and self.thread.is_alive():raise BotError('Bot is already active or stopping.')
             self.stopping.clear();self.proof=None
-            self.status='starting';self.message='Connecting the owned bot; recognition is unchanged.'
+            self.status='starting';self.phase='launching';self.ever_ready=False
+            self.message='Starting the owned Discord bot; recognition is unchanged.'
             self.thread=threading.Thread(target=self._run,args=(token,guild,values),name='VerseViewBot',daemon=True)
             self.thread.start()
 
@@ -88,20 +99,45 @@ class DesktopBot:
                     text=True,encoding='utf-8',errors='replace',bufsize=1,
                     creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                 self.child=child
+                timer=threading.Timer(45,self._startup_timeout,args=(child,))
+                timer.daemon=True;self.startup_timer=timer;timer.start()
             for line in child.stdout:
-                self.logger.info('%s',line.rstrip()[:8192])
+                redacted=line.replace(token,'[REDACTED]')
+                if bridge.token:redacted=redacted.replace(bridge.token,'[REDACTED]')
+                self.logger.info('%s',redacted.rstrip()[:8192])
                 try:event=json.loads(line)
                 except ValueError:continue
                 if not isinstance(event,dict):continue
                 with self.lock:
                     if self.stopping.is_set():continue
-                    if event.get('bot_event')=='ready' and event.get('verification') is self.runtime.verification:
+                    if event.get('bot_event')=='phase':
+                        phase=event.get('phase')
+                        if phase in {'discord_connecting','commands_syncing','commands_sync_failed','gateway_disconnected','gateway_resumed','reconnecting'}:
+                            self.phase=phase
+                            self.logger.info('Bot lifecycle phase: %s',phase)
+                            if phase=='commands_syncing':self.message='Discord connected; syncing slash commands.'
+                            elif phase=='commands_sync_failed':
+                                self.status='degraded';self.message='Discord connected, but slash command sync failed. Check guild configuration and bot command permissions.'
+                            elif phase=='gateway_disconnected':
+                                self.status='reconnecting';self.message='Discord gateway disconnected; waiting for the SDK to resume or reconnect.'
+                            elif phase=='gateway_resumed':self.message='Discord gateway resumed; checking command readiness.'
+                            elif phase=='reconnecting':
+                                self.status='reconnecting'
+                                retry=event.get('retry_in');self.message=f'Discord session ended; retrying in {retry}s.' if isinstance(retry,int) and 0<retry<=60 else 'Discord session ended; retrying.'
+                    elif event.get('bot_event')=='ready' and event.get('verification') is self.runtime.verification:
                         if event.get('guiImported') is not False or event.get('frozen') is not bool(getattr(sys,'frozen',False)):
                             raise BotError('Owned bot runtime did not match its parent')
-                        self.status='online';self.message='Synthetic bot online — no Discord connection.' if self.runtime.verification else 'Discord bot online. Commands use the owned backend.'
+                        self.status='online';self.phase='ready';self.ever_ready=True
+                        self.message='Synthetic bot online — no Discord connection.' if self.runtime.verification else 'Discord bot and commands are ready. Engine readiness is reported separately.'
                         self.proof=dict(frozen=event.get('frozen') is True,guiImported=event.get('guiImported') is True)
+                        if self.startup_timer:self.startup_timer.cancel();self.startup_timer=None
+                    elif event.get('bot_event')=='degraded':
+                        self.status='degraded';self.phase='commands_sync_failed'
+                        self.message='Discord is connected, but slash commands are not ready. Check guild configuration and bot command permissions.'
                     elif event.get('bot_event')=='error':
-                        self.status='failed';self.message='Discord authentication failed. Check the private credentials; no retry was scheduled.'
+                        reason=event.get('reason')
+                        self.status='failed';self.phase='authentication_failed' if reason=='authentication' else 'startup_failed'
+                        self.message='Discord authentication failed. Check the private token; no retry was scheduled.' if reason=='authentication' else 'Discord bot startup failed. Check the private bot log.'
             child.wait()
             with self.lock:
                 if not self.stopping.is_set() and self.status!='failed':
@@ -111,6 +147,7 @@ class DesktopBot:
             with self.lock:
                 self.status='failed';self.message='Bot could not start. Inspect the private bot log.'
         finally:
+            if self.startup_timer:self.startup_timer.cancel();self.startup_timer=None
             if child and child.poll() is None:self._end_child(child)
             if child:
                 for pipe in (child.stdin,child.stdout):
@@ -120,6 +157,15 @@ class DesktopBot:
                 self.child=None
                 if self.stopping.is_set():
                     self.status='stopped';self.message='Bot stopped. Recognition is unchanged.'
+                    self.phase='stopped'
+
+    def _startup_timeout(self,child):
+        with self.lock:
+            if self.child is not child or self.status!='starting' or self.stopping.is_set():return
+            self.status='failed';self.phase='startup_timeout'
+            self.message='Discord bot did not finish login and command sync within 45 seconds. Check network, guild ID and bot command permissions.'
+        self.logger.error('Bot startup timed out before command readiness')
+        self._end_child(child)
 
     @staticmethod
     def _end_child(child):

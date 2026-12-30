@@ -104,8 +104,9 @@ function decodeSync(value){
 }
 
 function decodeBot(value){
-  if(!value||!['stopped','starting','online','stopping','failed'].includes(value.status))return null;
-  return {status:value.status,message:text(value.message,400),configured:value.configured===true,
+  if(!value||!['stopped','starting','online','reconnecting','degraded','stopping','failed'].includes(value.status))return null;
+  return {status:value.status,message:text(value.message,400),phase:text(value.phase,40),
+    engine_status:text(value.engine_status,32),presentation_status:text(value.presentation_status,32),configured:value.configured===true,
     verification:value.verification===true,pid:Number.isSafeInteger(value.pid)&&value.pid>0?value.pid:null,
     proof:value.proof?{frozen:value.proof.frozen===true,guiImported:value.proof.guiImported===true}:null,
     events:(Array.isArray(value.events)?value.events:[]).slice(-32)

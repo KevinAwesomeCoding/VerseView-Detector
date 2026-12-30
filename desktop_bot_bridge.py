@@ -104,7 +104,7 @@ class ManagedBotBridge:
 
     def power(self,action,identity):
         snapshot=self.runtime.publisher.snapshot() or {};control=snapshot.get('control') or {}
-        if action not in control.get('actions',[]):return False
+        if action not in control.get('actions',[]):return False,'The current engine state does not allow this request.'
         directory=self.runtime.publisher.directory/f"control-{os.getpid()}-{control['id']}"
         request=dict(id=identity,control_id=control['id'],session_id=snapshot['session_id'],created_at=self.clock(),action=action)
         temporary=directory/f'.bot-command-{identity}.tmp'
@@ -116,10 +116,10 @@ class ManagedBotBridge:
         deadline=time.monotonic()+3
         while time.monotonic()<deadline:
             result=next((row for row in (self.runtime.publisher.snapshot() or {}).get('control',{}).get('results',[]) if row['id']==identity),None)
-            if result:return result['outcome']=='requested'
-            if self.closing:return None
+            if result:return (result.get('outcome')=='requested',result.get('reason') or 'The engine rejected the request.')
+            if self.closing:return None,'Bot bridge is stopping; command outcome is unknown.'
             time.sleep(.03)
-        return None
+        return None,'Command outcome is unknown because the engine did not acknowledge it in time.'
 
     def present(self,reference,identity):
         engine=self.runtime.engine
@@ -134,6 +134,16 @@ class ManagedBotBridge:
                 engine.add_to_verse_history(normalized,source='DISCORD-MANUAL')
             except Exception:logging.getLogger(__name__).exception('Accepted bot command context update failed')
         return accepted
+
+    @staticmethod
+    def rejection_reason(engine,identity,reference):
+        try:events=engine.get_delivery_events()
+        except Exception:return 'Verse command was not accepted. Check local delivery activity before retrying.'
+        for row in reversed(events[-40:]):
+            if row.get('candidate_id')==identity or row.get('ref')==reference:
+                reason=row.get('reason')
+                if isinstance(reason,str) and reason:return reason[:240]
+        return 'Verse command was not accepted by the delivery guards. Check local delivery activity before retrying.'
 
     def record(self,identity,route,code):
         with self.lock:
@@ -165,10 +175,14 @@ class _ManagedHandler(_BridgeHandler):
         try:
             if len(self.path)>1024:self._send(400,'Invalid request');return
             if self.route in ('/start','/stop'):
-                ok=self.bridge.power(self.route[1:],self.request_id)
-                self._send(200 if ok else 504 if ok is None else 409,'Engine request acknowledged; use /status to check readiness.');return
+                ok,reason=self.bridge.power(self.route[1:],self.request_id)
+                self._send(200 if ok else 504 if ok is None else 409,
+                           reason if ok is False or ok is None else f'{reason} Check /status for engine and VerseVIEW readiness.');return
             if self.route=='/status':
-                self._send(200,'Engine '+self.bridge.runtime.state());return
+                state=self.bridge.runtime.state()
+                controller=getattr(self.bridge.runtime.engine,'_controller',None)
+                presentation='connected' if controller is not None and getattr(controller,'driver',None) is not None else 'not connected'
+                self._send(200,f'Bot bridge ready; engine {state}; VerseVIEW {presentation}.');return
             if self.route=='/version':return self._handle_version({})
             with self.bridge.delivery():
                 if self.route in ('/goto','/present','/next','/prev'):
@@ -178,7 +192,8 @@ class _ManagedHandler(_BridgeHandler):
                         current_reference(engine) if self.route=='/present' else stepped_reference(engine,1 if self.route=='/next' else -1))
                     if not reference or len(reference)>128:self._send(409,'Explicit verse required');return
                     ok=self.bridge.present(reference,self.request_id)
-                    self._send(200 if ok else 409,'Verse command accepted; verify the visible output.');return
+                    reason='Browser command accepted; verify the visible output.' if ok else self.bridge.rejection_reason(engine,self.request_id,reference)
+                    self._send(200 if ok else 409,reason);return
                 if self.route=='/clear':return self._handle_clear({})
                 if self.route=='/close':return self._handle_close({})
                 self._send(404,'Unknown action')
@@ -188,8 +203,11 @@ class _ManagedHandler(_BridgeHandler):
 
     def _send(self,code,body):
         if code>=400:
-            body={403:'Bridge request rejected.',409:'Action was not accepted. Check the local dashboard and delivery activity.',
-                  504:'Command outcome is unknown. Check the local dashboard before trying again.',
-                  503:'Engine control is unavailable.'}.get(code,'Control request failed. Inspect the private backend log.')
+            if code in (409,504):
+                body=body[:240] if isinstance(body,str) and body else (
+                    'Action was not accepted; check local delivery activity.' if code==409 else
+                    'Command outcome is unknown. Check the local dashboard before trying again.')
+            else:
+                body={403:'Bridge request rejected.',503:'Engine control is unavailable.'}.get(code,'Control request failed. Inspect the private backend log.')
         if getattr(self,'request_id',None):self.bridge.record(self.request_id,self.route,code)
         super()._send(code,body)
