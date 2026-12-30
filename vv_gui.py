@@ -1482,6 +1482,20 @@ class VerseViewApp(ctk.CTk):
         for j, (lbl, attr) in enumerate(key_fields):
             setattr(self, attr, self._card_field(
                 card, j, lbl, show="•", width=200, placeholder="Paste key here"))
+        self.discord_log_include_transcripts_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            card,
+            text="Share recognized words in the Discord session log (explicit opt-in)",
+            variable=self.discord_log_include_transcripts_var,
+        ).grid(row=len(key_fields), column=0, columnspan=2, sticky="w",
+               padx=PAD_M, pady=(PAD_S, PAD_M))
+        ctk.CTkLabel(
+            card,
+            text="When enabled, live and final Discord logs include finalized speech from both STT streams. Discord webhook viewers may retain it. Off keeps decision-only logs.",
+            wraplength=460, justify="left", anchor="w", font=self._f(FS_SMALL),
+            text_color=COL_TEXT_MUTED,
+        ).grid(row=len(key_fields) + 1, column=0, columnspan=2, sticky="ew",
+               padx=PAD_M, pady=(0, PAD_M))
 
         # ── Google Cloud Credentials ──
         # The path field above accepts a raw path (backward compatible), but the
@@ -2175,6 +2189,8 @@ class VerseViewApp(ctk.CTk):
             e = getattr(self, attr)
             e.delete(0, "end")
             e.insert(0, s.get(key, ""))
+        self.discord_log_include_transcripts_var.set(
+            s.get("discord_log_include_transcripts", False) is True)
 
         self.sync_url_entry.delete(0, "end")
         self.sync_url_entry.insert(0, s.get("settings_sync_url", ""))
@@ -2311,6 +2327,7 @@ class VerseViewApp(ctk.CTk):
             # ── all 3 Discord webhook URLs ──
             "discord_webhook_url":        self.dc_key_entry.get(),
             "discord_log_webhook_url":    self.dc_log_key_entry.get(),
+            "discord_log_include_transcripts": self.discord_log_include_transcripts_var.get(),
             "discord_notes_webhook_url":  self.dc_notes_key_entry.get(),
             "mic_index":                  self._mic_index(),
             "atem_enabled":               self.atem_var.get(),
@@ -3250,6 +3267,7 @@ class VerseViewApp(ctk.CTk):
                 local_whisper_endpoint    = s.get("local_whisper_endpoint", ""),
                 discord_webhook_url       = s["discord_webhook_url"],
                 discord_log_webhook_url   = s["discord_log_webhook_url"],
+                discord_log_include_transcripts = s.get("discord_log_include_transcripts", False),
                 discord_notes_webhook_url = s["discord_notes_webhook_url"],
                 confidence                = s["confidence"],
                 manual_confirm            = s["manual_confirm"],

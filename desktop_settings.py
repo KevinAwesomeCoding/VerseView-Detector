@@ -71,6 +71,7 @@ LIVE_ENGINE_FIELDS = {
     'auto_clear_verse_seconds': 'AUTO_CLEAR_VERSE_SECONDS', 'cooldown': 'COOLDOWN',
     'dedup_window': 'DEDUP_WINDOW', 'bible_translation': 'BIBLE_TRANSLATION',
     'llm_enabled': 'LLM_ENABLED',
+    'discord_log_include_transcripts': 'DISCORD_LOG_INCLUDE_TRANSCRIPTS',
     'onwards_mode': 'ONWARDS_MODE', 'onwards_provider': 'ONWARDS_PROVIDER',
     'onwards_model': 'ONWARDS_MODEL', 'onwards_endpoint': 'ONWARDS_ENDPOINT',
     'onwards_transcript_preference': 'ONWARDS_TRANSCRIPT_PREFERENCE',
@@ -103,6 +104,10 @@ def apply_live_patch(engine, changes):
             if getattr(engine, 'ONWARDS_PROVIDER', '') == 'freepi':
                 engine.ONWARDS_FREEPI_PROBE_OK = False
                 engine._ONWARDS_PROBE_FINGERPRINT = ''
+        if previous.get('discord_log_include_transcripts') is True and not immediate.get('discord_log_include_transcripts', True):
+            live_log = getattr(engine, '_discord_live_log', None)
+            if live_log is not None:
+                live_log.revoke_transcript_sharing()
     except Exception:
         for key, value in previous.items(): setattr(engine, LIVE_ENGINE_FIELDS[key], value)
         if numeral_before is not None:
@@ -376,6 +381,8 @@ class GuiSettings:
 
     def widgets(self, values):
         gui = self.gui
+        if hasattr(gui, 'discord_log_include_transcripts_var'):
+            gui.discord_log_include_transcripts_var.set(values['discord_log_include_transcripts'])
         for key, name in {'malayalam_transliteration':'ml_translit_var', 'show_malayalam_raw':'ml_raw_var', 'smart_schedule':'smart_schedule_var'}.items():
             if hasattr(gui, name): getattr(gui, name).set(values[key])
         for key, name in DETECTION_WIDGETS.items():

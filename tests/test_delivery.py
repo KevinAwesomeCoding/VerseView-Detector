@@ -1060,7 +1060,7 @@ class DeliveryTests(unittest.TestCase):
             record.vv_decision_event = True
             with patch.object(engine, 'DISCORD_LOG_WEBHOOK_URL', 'configured'):
                 handler.emit(record)
-            self.assertEqual(live.lines, [])
+            self.assertEqual(live.lines, ['DECISION SESSION_DECISION structured evidence'])
             transcript_record = logging.LogRecord(
                 'test', logging.INFO, __file__, 1,
                 '📝 recognized private speech', (), None,
@@ -1068,14 +1068,18 @@ class DeliveryTests(unittest.TestCase):
             transcript_record.vv_transcript = True
             with patch.object(engine, 'DISCORD_LOG_WEBHOOK_URL', 'configured'):
                 handler.emit(transcript_record)
-            self.assertEqual(live.lines, [])
+            self.assertEqual(len(live.lines), 1)  # transcript sharing is off by default
+            with patch.object(engine, 'DISCORD_LOG_INCLUDE_TRANSCRIPTS', True):
+                transcript_record.vv_transcript_event = True
+                handler.emit(transcript_record)
+            self.assertEqual(live.lines[-1], 'TRANSCRIPT 📝 recognized private speech')
             freeform_record = logging.LogRecord(
                 'test', logging.ERROR, __file__, 1,
                 'provider output api_key=private-value', (), None,
             )
             with patch.object(engine, 'DISCORD_LOG_WEBHOOK_URL', 'configured'):
                 handler.emit(freeform_record)
-            self.assertEqual(live.lines, [])
+            self.assertEqual(len(live.lines), 2)
             self.assertNotIn('raw transcript', logged)
         finally:
             engine.session_log_stream.seek(0)
@@ -1083,6 +1087,166 @@ class DeliveryTests(unittest.TestCase):
             engine.session_log_stream.write(previous_text)
             engine.session_log_stream.seek(0, 2)
             engine.logger.disabled = previous_disabled
+
+    def test_discord_transcript_events_require_opt_in_and_keep_both_stream_metadata(self):
+        previous_text = engine.session_log_stream.getvalue()
+        previous_enabled = engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS
+        previous_disabled = engine.logger.disabled
+        try:
+            engine.session_log_stream.seek(0)
+            engine.session_log_stream.truncate(0)
+            engine.logger.disabled = False
+            engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS = False
+            engine._log_final_transcript_event('ordinary Malayalam speech', False, 'tx-primary')
+            self.assertNotIn('SESSION_TRANSCRIPT', engine.session_log_stream.getvalue())
+
+            engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS = True
+            engine._log_final_transcript_event('സാധാരണ വാക്കുകൾ', False, 'tx-primary')
+            engine._log_final_transcript_event('ordinary English speech', True, 'tx-secondary')
+            logged = engine.session_log_stream.getvalue()
+            self.assertEqual(logged.count('SESSION_TRANSCRIPT '), 2)
+            self.assertIn('"transcript_id": "tx-primary"', logged)
+            self.assertIn('"transcript_id": "tx-secondary"', logged)
+            self.assertIn('"stream": "primary"', logged)
+            self.assertIn('"stream": "secondary"', logged)
+            self.assertIn('"text": "സാധാരണ വാക്കുകൾ"', logged)
+            decision_only = engine._structured_discord_session_log(logged)
+            shared = engine._structured_discord_session_log(logged, include_transcripts=True)
+            self.assertNotIn('SESSION_TRANSCRIPT', decision_only)
+            self.assertEqual(shared.count('SESSION_TRANSCRIPT '), 2)
+        finally:
+            engine.session_log_stream.seek(0)
+            engine.session_log_stream.truncate(0)
+            engine.session_log_stream.write(previous_text)
+            engine.session_log_stream.seek(0, 2)
+            engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS = previous_enabled
+            engine.logger.disabled = previous_disabled
+
+    def test_final_stt_handlers_log_only_final_text_for_each_stream(self):
+        previous_text = engine.session_log_stream.getvalue()
+        previous_enabled = engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS
+        previous_primary = engine.PRIMARY_LANGUAGE
+        previous_secondary = engine.SECONDARY_LANGUAGE
+        previous_disabled = engine.logger.disabled
+        try:
+            engine.session_log_stream.seek(0)
+            engine.session_log_stream.truncate(0)
+            engine.logger.disabled = False
+            engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS = True
+            engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'ml', 'en'
+            with patch.object(engine, '_observer_emit', side_effect=[None, 'primary-final', 'secondary-final']), \
+                    patch.object(engine, 'check_verse_queue'), \
+                    patch.object(engine, '_drop_if_degenerate', return_value=False), \
+                    patch.object(engine, '_process_transcript_blob'):
+                primary = engine.create_transcript_handler(self.ctrl, False, 'PRI-TEST', None)
+                secondary = engine.create_transcript_handler(self.ctrl, True, 'SEC-TEST', None)
+                primary('മലയാളം words', False, {})
+                primary('മലയാളം final words', True, {})
+                secondary('English final words', True, {})
+            logged = engine._structured_discord_session_log(
+                engine.session_log_stream.getvalue(), include_transcripts=True)
+            self.assertEqual(logged.count('SESSION_TRANSCRIPT '), 2)
+            self.assertIn('"transcript_id": "primary-final"', logged)
+            self.assertIn('"transcript_id": "secondary-final"', logged)
+            self.assertIn('"language": "ml"', logged)
+            self.assertIn('"language": "en"', logged)
+            self.assertIn('മലയാളം final words', logged)
+            self.assertNotIn('മലയാളം words"', logged)
+        finally:
+            engine.session_log_stream.seek(0)
+            engine.session_log_stream.truncate(0)
+            engine.session_log_stream.write(previous_text)
+            engine.session_log_stream.seek(0, 2)
+            engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS = previous_enabled
+            engine.PRIMARY_LANGUAGE = previous_primary
+            engine.SECONDARY_LANGUAGE = previous_secondary
+            engine.logger.disabled = previous_disabled
+
+    def test_discord_live_log_retains_bounded_pages(self):
+        live = object.__new__(engine._DiscordLiveLog)
+        live._msg_id = None
+        live._page_ids = []
+        live._page_content = ''
+        live._transcript_epoch = 0
+        live._worker_generation = 1
+        live._lock = threading.Lock()
+        live._lines = []
+        live.MAX_CHARS = 100
+        response_id = iter(f'page-{i}' for i in range(20))
+        def created(*args, **kwargs):
+            response = Mock(status_code=200)
+            response.json.return_value = {'id': next(response_id)}
+            return response
+        posted = []
+        def capture(*args, **kwargs):
+            posted.append(kwargs['json']['content'])
+            return created(*args, **kwargs)
+        with patch.object(engine, 'DISCORD_LOG_WEBHOOK_URL', 'configured'), \
+                patch.object(engine.requests, 'post', side_effect=capture), \
+                patch.object(engine.requests, 'patch', return_value=Mock(status_code=200)):
+            live._publish_lines(['A' * 90, 'B' * 90])
+        self.assertGreaterEqual(len(live._page_ids), 2)
+        self.assertTrue(any('A' * 20 in page for page in posted))
+        self.assertTrue(any('B' * 20 in page for page in posted))
+        self.assertTrue(all(len(page) <= live.MAX_CHARS for page in posted))
+
+    def test_discord_log_split_preserves_utf8_and_consent_revocation_drops_pending_transcripts(self):
+        data = ('മലയാളം🙂English\n' * 20).encode('utf-8')
+        parts = engine._DiscordLiveLog._split_utf8(data, 23)
+        self.assertEqual(b''.join(parts), data)
+        self.assertTrue(all(len(part) <= 23 for part in parts))
+
+        live = object.__new__(engine._DiscordLiveLog)
+        live._lock = threading.Lock()
+        live._lines = ['DECISION retained', 'TRANSCRIPT private text']
+        live._dirty = True
+        live._page_ids = []
+        live._msg_id = None
+        live._page_content = ''
+        live._transcript_epoch = 0
+        live._worker_generation = 1
+        with patch.object(engine.threading, 'Thread') as thread:
+            live.revoke_transcript_sharing()
+        self.assertEqual(live._lines, ['DECISION retained'])
+        thread.assert_called_once()
+
+    def test_discord_log_retries_rate_limits_without_blocking_capture(self):
+        limited = Mock(status_code=429, headers={'Retry-After': '2'})
+        accepted = Mock(status_code=204)
+        with patch.object(engine.time, 'sleep') as sleep, \
+                patch.object(engine.requests, 'post', side_effect=[limited, accepted]) as post:
+            result = engine._DiscordLiveLog._request_with_retry(
+                engine.requests.post, 'configured', json={'content': 'structured'})
+        self.assertIs(result, accepted)
+        self.assertEqual(post.call_count, 2)
+        sleep.assert_called_once_with(2.0)
+
+    def test_discord_stop_snapshots_log_and_returns_before_webhook_io(self):
+        live = object.__new__(engine._DiscordLiveLog)
+        live._stop_evt = threading.Event()
+        with patch.object(engine.session_log_stream, 'getvalue', return_value='snapshot'), \
+                patch.object(live, '_url', return_value='configured'), \
+                patch.object(engine.threading, 'Thread') as worker:
+            live.stop()
+        worker.assert_called_once()
+        self.assertEqual(worker.call_args.kwargs['args'], ('snapshot', 'configured', engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS))
+        worker.return_value.start.assert_called_once_with()
+
+    def test_discord_live_worker_discards_stale_session_batch_after_restart(self):
+        live = object.__new__(engine._DiscordLiveLog)
+        live._worker_generation = 2
+        live._transcript_epoch = 0
+        live._page_content = ''
+        live._page_ids = []
+        live._msg_id = None
+        live._lock = threading.Lock()
+        live._lines = []
+        live.MAX_CHARS = 1900
+        with patch.object(engine, 'DISCORD_LOG_WEBHOOK_URL', 'configured'), \
+                patch.object(engine.requests, 'post') as post:
+            live._publish_lines(['DECISION from stale session'], generation=1)
+        post.assert_not_called()
+        self.assertEqual(live._page_ids, [])
 
     def test_discord_session_file_contains_structured_decisions_only(self):
         previous_text = engine.session_log_stream.getvalue()
@@ -1109,6 +1273,7 @@ class DeliveryTests(unittest.TestCase):
             live_log._close_message = ''
             with patch.object(engine, 'DISCORD_LOG_WEBHOOK_URL', 'configured'), \
                     patch.object(engine.requests, 'post') as post:
+                post.return_value = Mock(status_code=204)
                 live_log._upload_log_file()
 
             self.assertEqual(post.call_count, 1)
@@ -1124,6 +1289,34 @@ class DeliveryTests(unittest.TestCase):
             engine.session_log_stream.truncate(0)
             engine.session_log_stream.write(previous_text)
             engine.session_log_stream.seek(0, 2)
+            engine.logger.disabled = previous_disabled
+
+    def test_discord_session_file_includes_final_speech_only_with_explicit_opt_in(self):
+        previous_text = engine.session_log_stream.getvalue()
+        previous_enabled = engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS
+        previous_disabled = engine.logger.disabled
+        try:
+            engine.session_log_stream.seek(0)
+            engine.session_log_stream.truncate(0)
+            engine.logger.disabled = False
+            engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS = True
+            engine._log_final_transcript_event('ordinary words with no verse match', False, 'final-tx')
+            live_log = object.__new__(engine._DiscordLiveLog)
+            live_log._close_message = ''
+            success = Mock(status_code=204)
+            with patch.object(engine, 'DISCORD_LOG_WEBHOOK_URL', 'configured'), \
+                    patch.object(engine.requests, 'post', return_value=success) as post:
+                live_log._upload_log_file(engine.session_log_stream.getvalue(), 'configured', True)
+            uploaded = post.call_args.kwargs['files']['file'][1].decode('utf-8')
+            self.assertIn('SESSION_TRANSCRIPT ', uploaded)
+            self.assertIn('ordinary words with no verse match', uploaded)
+            self.assertNotIn('SESSION_TRANSCRIPT ', engine._structured_discord_session_log(uploaded))
+        finally:
+            engine.session_log_stream.seek(0)
+            engine.session_log_stream.truncate(0)
+            engine.session_log_stream.write(previous_text)
+            engine.session_log_stream.seek(0, 2)
+            engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS = previous_enabled
             engine.logger.disabled = previous_disabled
 
     def test_normalized_references_share_dedup_state(self):

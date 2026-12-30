@@ -887,16 +887,17 @@ logger = logging.getLogger(__name__)
 logger.info(f"🔒 SSL CA bundle: {certifi.where()}")
 
 
-def _structured_discord_session_log(log_text: str) -> str:
-    """Keep only structured detector decisions in the Discord session upload.
+def _structured_discord_session_log(log_text: str, include_transcripts: bool = False) -> str:
+    """Keep structured detector records, with transcript events only by opt-in.
 
     The general session stream also contains raw transcripts and operational
-    messages. Those remain available locally, but the uploaded artifact is a
-    decision trace so it does not disclose speech text or settings.
+    messages. The upload includes decision evidence and, only after explicit
+    opt-in, structured final transcript events. It never includes free-form logs.
     """
     decision_line = re.compile(
         r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} [A-Z]+\s+"
-        r"(?:VERSE_DELIVERY|SESSION_DECISION) \{"
+        + (r"(?:VERSE_DELIVERY|SESSION_DECISION|SESSION_TRANSCRIPT) \{" if include_transcripts
+           else r"(?:VERSE_DELIVERY|SESSION_DECISION) \{")
     )
     return "\n".join(
         line for line in str(log_text or "").splitlines()
@@ -984,69 +985,186 @@ def _normalize_delivery_reference(ref):
 
 # ── DISCORD LIVE LOG ──────────────────────────────────────────────────────────
 class _DiscordLiveLog:
-    """One Discord message per session, edited every 5s with new log lines."""
+    """Paged structured Discord session log, batched every 5 seconds."""
     MAX_CHARS = 1900
 
     def __init__(self):
+        self._worker_generation = 1
         self._msg_id        = None
-        self._lines         = []
+        self._page_ids      = []
+        self._page_content  = ""
+        self._transcript_epoch = 0
+        self._lines         = []  # pending structured records, drained by the worker
         self._dirty         = False
         self._lock          = threading.Lock()
+        self._publish_lock  = threading.Lock()
         self._stop_evt      = threading.Event()
         self._close_message = ""   # Feature 7: custom caption when app closes without Stop
-        threading.Thread(target=self._flush_loop, daemon=True).start()
+        threading.Thread(target=self._flush_loop, args=(self._worker_generation,), daemon=True).start()
 
     def _url(self):
         return DISCORD_LOG_WEBHOOK_URL.strip() if DISCORD_LOG_WEBHOOK_URL else ""
 
-    def _build(self):
-        h     = "**\U0001f3d9\ufe0f VerseView Live Log**\n```\n"
-        f_end = "```"
-        lines = list(self._lines)
-        while lines and len(h) + len("\n".join(lines)) + len(f_end) > self.MAX_CHARS:
-            lines.pop(0)
-        return h + "\n".join(lines) + "\n" + f_end
+    def _build(self, body=None):
+        body = self._page_content if body is None else body
+        return "**\U0001f3d9\ufe0f VerseView Live Log**\n```\n" + body + "\n```"
 
-    def _create(self):
+    @staticmethod
+    def _request_with_retry(method, url, **kwargs):
+        response = None
+        for attempt in range(3):
+            try:
+                response = method(url, **kwargs)
+            except Exception as ex:
+                if attempt == 2:
+                    logger.debug("Discord log request failed (%s)", type(ex).__name__)
+                    return None
+                time.sleep(.5 * (attempt + 1))
+                continue
+            if response.status_code in (200, 204):
+                return response
+            if response.status_code != 429 and not 500 <= response.status_code <= 599:
+                return response
+            if attempt < 2:
+                retry_after = getattr(response, "headers", {}).get("Retry-After", "")
+                try:
+                    delay = min(10.0, max(.5, float(retry_after))) if response.status_code == 429 else .5 * (attempt + 1)
+                except (TypeError, ValueError):
+                    delay = .5 * (attempt + 1)
+                time.sleep(delay)
+        return response
+
+    def _create(self, body=None, generation=None):
         url = self._url()
         if not url:
-            return
+            return False
         try:
-            r = requests.post(url + "?wait=true", json={"content": self._build()},
-                              timeout=10, verify=certifi.where())
+            r = self._request_with_retry(
+                requests.post, url + "?wait=true", json={"content": self._build(body)},
+                timeout=10, verify=certifi.where())
+            if r is None:
+                return False
             if r.status_code in (200, 204):
-                self._msg_id = r.json().get("id")
+                created_id = r.json().get("id")
+                with self._lock:
+                    current = generation is None or generation == self._worker_generation
+                    if created_id and current:
+                        self._msg_id = created_id
+                        self._page_ids.append(created_id)
+                        return True
+                if created_id:
+                    stale_id = created_id
+                    def discard_stale_message():
+                        try:
+                            requests.delete(f"{url}/messages/{stale_id}", timeout=10,
+                                            verify=certifi.where())
+                        except Exception as ex:
+                            logger.debug("Stale Discord page cleanup failed (%s)", type(ex).__name__)
+                    threading.Thread(target=discard_stale_message, daemon=True).start()
         except Exception as ex:
-            logger.debug(f"Discord log create: {ex}")
+            logger.debug("Discord log create failed (%s)", type(ex).__name__)
+        return False
 
-    def _edit(self):
+    def _edit(self, body=None):
         url = self._url()
         if not url or not self._msg_id:
-            return
+            return False
         try:
-            requests.patch(
+            r = self._request_with_retry(
+                requests.patch,
                 f"{url}/messages/{self._msg_id}",
-                json={"content": self._build()}, timeout=10, verify=certifi.where(),
+                json={"content": self._build(body)}, timeout=10, verify=certifi.where(),
             )
+            if r is None:
+                return False
+            return r.status_code in (200, 204)
         except Exception as ex:
-            logger.debug(f"Discord log edit: {ex}")
+            logger.debug("Discord log edit failed (%s)", type(ex).__name__)
+            return False
 
     def append(self, line: str):
         with self._lock:
             self._lines.append(line)
             self._dirty = True
 
-    def _flush_loop(self):
-        while not self._stop_evt.is_set():
+    def _flush_loop(self, generation=None):
+        generation = self._worker_generation if generation is None else generation
+        while not self._stop_evt.is_set() and generation == self._worker_generation:
             self._stop_evt.wait(5)
             with self._lock:
                 if not self._dirty:
                     continue
                 self._dirty = False
-                if self._msg_id is None:
-                    self._create()
+                lines, self._lines = self._lines, []
+            with self._publish_lock:
+                self._publish_lines(lines, generation)
+
+    def _publish_lines(self, lines, generation=None):
+        generation = self._worker_generation if generation is None else generation
+        epoch = self._transcript_epoch
+        for index, line in enumerate(lines):
+            if generation != self._worker_generation:
+                return
+            is_transcript = str(line).startswith("TRANSCRIPT ")
+            if is_transcript and (not DISCORD_LOG_INCLUDE_TRANSCRIPTS
+                                  or epoch != self._transcript_epoch):
+                continue
+            # A single recognized utterance can be large. Keep every character,
+            # divided at Python character boundaries, below Discord's message cap.
+            remaining = str(line)
+            while remaining:
+                if generation != self._worker_generation:
+                    return
+                if (is_transcript and (not DISCORD_LOG_INCLUDE_TRANSCRIPTS
+                                       or epoch != self._transcript_epoch)):
+                    break
+                room = self.MAX_CHARS - len(self._build("")) - 2
+                if room < 1:
+                    room = 1
+                piece, remaining = remaining[:room], remaining[room:]
+                candidate = (self._page_content + "\n" + piece).strip()
+                if len(self._build(candidate)) > self.MAX_CHARS:
+                    if not self._create(piece, generation):
+                        if generation != self._worker_generation:
+                            return
+                        with self._lock:
+                            self._lines[0:0] = lines[index:]
+                            self._dirty = True
+                        return
+                    with self._lock:
+                        if generation != self._worker_generation:
+                            return
+                        self._page_content = piece
+                elif self._msg_id is None:
+                    if not self._create(candidate, generation):
+                        if generation != self._worker_generation:
+                            return
+                        with self._lock:
+                            self._lines[0:0] = lines[index:]
+                            self._dirty = True
+                        return
+                    with self._lock:
+                        if generation != self._worker_generation:
+                            return
+                        self._page_content = candidate
+                elif self._edit(candidate):
+                    if generation != self._worker_generation:
+                        return
+                    with self._lock:
+                        if generation != self._worker_generation:
+                            return
+                        self._page_content = candidate
                 else:
-                    self._edit()
+                    # A stale/expired message ID starts a new retained page.
+                    self._msg_id = None
+                    if not self._create(candidate, generation):
+                        if generation != self._worker_generation:
+                            return
+                        with self._lock:
+                            self._lines[0:0] = lines[index:]
+                            self._dirty = True
+                        return
+                    self._page_content = candidate
 
     def _delete(self):
         url = self._url()
@@ -1056,10 +1174,10 @@ class _DiscordLiveLog:
             requests.delete(f"{url}/messages/{self._msg_id}", timeout=10, verify=certifi.where())
             self._msg_id = None
         except Exception as ex:
-            logger.debug(f"Discord log delete: {ex}")
+            logger.debug("Discord log delete failed (%s)", type(ex).__name__)
 
-    def _upload_log_file(self):
-        url = self._url()
+    def _upload_log_file(self, log_text=None, url=None, include_transcripts=None):
+        url = self._url() if url is None else url
         if not url:
             return
         try:
@@ -1067,23 +1185,35 @@ class _DiscordLiveLog:
             label   = _dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             caption = self._close_message or f"📋 **VerseView Session Log** — {label}"
             
-            # Upload only structured decision records. The general in-memory
-            # stream also contains transcript text and operational messages.
+            # Upload only structured decision records and opted-in transcript
+            # records. The general stream also contains private operational data.
             log_content = _structured_discord_session_log(
-                session_log_stream.getvalue()
+                session_log_stream.getvalue() if log_text is None else log_text,
+                include_transcripts=(DISCORD_LOG_INCLUDE_TRANSCRIPTS
+                                     if include_transcripts is None else include_transcripts),
             ).encode("utf-8")
             if not log_content.strip():
                 return
-                
-            requests.post(
-                url,
-                data={"content": caption},
-                files={"file": (f"verseview_{label}.log", log_content, "text/plain")},
-                timeout=30,
-                verify=certifi.where(),
-            )
+
+            # Stay below conservative Discord attachment limits, and split only
+            # on valid UTF-8 boundaries. No raw logger or provider payload is used.
+            max_bytes = 7 * 1024 * 1024
+            parts = self._split_utf8(log_content, max_bytes)
+            for index, part in enumerate(parts, 1):
+                payload = caption if len(parts) == 1 else f"{caption} (part {index}/{len(parts)})"
+                response = self._request_with_retry(
+                    requests.post, url,
+                    data={"content": payload},
+                    files={"file": (f"verseview_{label}_{index:02d}.log", part, "text/plain")},
+                    timeout=30,
+                    verify=certifi.where(),
+                )
+                if response is None or response.status_code not in (200, 204):
+                    code = response.status_code if response is not None else "network"
+                    logger.warning("Discord session log upload failed (%s); local log retained.", code)
+                    return
         except Exception as ex:
-            logger.debug(f"Discord log upload: {ex}")
+            logger.debug("Discord log upload failed (%s)", type(ex).__name__)
 
     def set_close_message(self, msg: str):
         """Feature 7: override the upload caption (e.g. app closed without Stop)."""
@@ -1091,8 +1221,58 @@ class _DiscordLiveLog:
 
     def stop(self):
         self._stop_evt.set()
-        self._delete()
-        self._upload_log_file()
+        # Webhook I/O must not block audio shutdown or Stop responsiveness.
+        snapshot = session_log_stream.getvalue()
+        url, include_transcripts = self._url(), DISCORD_LOG_INCLUDE_TRANSCRIPTS
+        threading.Thread(target=self._finalize_upload,
+                         args=(snapshot, url, include_transcripts), daemon=True).start()
+
+    def _finalize_upload(self, log_text=None, url=None, include_transcripts=None):
+        with self._lock:
+            self._lines = []
+            self._dirty = False
+        self._upload_log_file(log_text, url, include_transcripts)
+
+    @staticmethod
+    def _split_utf8(data: bytes, max_bytes: int):
+        text = data.decode("utf-8")
+        chunks, current, size = [], [], 0
+        for char in text:
+            encoded_size = len(char.encode("utf-8"))
+            if current and size + encoded_size > max_bytes:
+                chunks.append("".join(current).encode("utf-8"))
+                current, size = [], 0
+            current.append(char)
+            size += encoded_size
+        if current:
+            chunks.append("".join(current).encode("utf-8"))
+        return chunks
+
+    def revoke_transcript_sharing(self):
+        """Stop future transcript posts and best-effort remove live pages."""
+        with self._lock:
+            self._lines = [line for line in self._lines if not line.startswith("TRANSCRIPT ")]
+            self._dirty = bool(self._lines)
+            self._transcript_epoch += 1
+
+        def remove_pages():
+            with self._publish_lock:
+                with self._lock:
+                    page_ids = list(self._page_ids)
+                    self._page_ids = []
+                    self._msg_id = None
+                    self._page_content = ""
+                url = self._url()
+                if not url:
+                    return
+                for message_id in page_ids:
+                    try:
+                        requests.delete(f"{url}/messages/{message_id}", timeout=10,
+                                        verify=certifi.where())
+                    except Exception as ex:
+                        logger.debug("Discord transcript-page removal failed (%s)", type(ex).__name__)
+
+        threading.Thread(target=remove_pages, daemon=True).start()
 
     def pause(self):
         """Emergency-quit pause: stop the flush loop but leave the Discord message
@@ -1103,34 +1283,44 @@ class _DiscordLiveLog:
         with self._lock:
             self._lines.append("⏸️  Session paused — operator will resume shortly")
             self._dirty = True
-        # One last synchronous edit so the pause line actually appears
-        self._edit()
+            lines, self._lines = self._lines, []
+            generation = self._worker_generation
+        def publish_pause():
+            with self._publish_lock:
+                self._publish_lines(lines, generation)
+        threading.Thread(target=publish_pause, daemon=True).start()
 
     def resume(self, msg_id: str | None = None):
-        """Restart the flush loop, optionally re-attaching to an existing Discord
-        message (via the saved msg_id from the session snapshot) so new log lines
-        are appended to the same embed rather than creating a new one.
-        """
+        """Resume on a fresh page while retaining the prior page from a snapshot."""
         with self._lock:
+            self._worker_generation += 1
             if msg_id:
-                self._msg_id = msg_id
+                if msg_id not in self._page_ids:
+                    self._page_ids.append(msg_id)
+                # Restored snapshots lack the complete body; preserve the old
+                # message and continue on a fresh page.
+                self._msg_id = None
+                self._page_content = ""
             self._lines.append("▶️  Session resumed")
             self._dirty = True
             self._close_message = ""
         self._stop_evt.clear()
-        t = threading.Thread(target=self._flush_loop, daemon=True)
+        t = threading.Thread(target=self._flush_loop, args=(self._worker_generation,), daemon=True)
         t.daemon = True
         t.start()
 
     def reset(self):
         """Re-arm for a new session: clear state and restart the flush thread."""
         with self._lock:
+            self._worker_generation += 1
             self._msg_id        = None
+            self._page_ids      = []
+            self._page_content  = ""
             self._lines         = []
             self._dirty         = False
             self._close_message = ""
         self._stop_evt.clear()
-        t = threading.Thread(target=self._flush_loop, daemon=True)
+        t = threading.Thread(target=self._flush_loop, args=(self._worker_generation,), daemon=True)
         t.start()
 
 
@@ -1153,10 +1343,21 @@ class _DiscordLogHandler(logging.Handler):
         return total > 0 and (ml_chars / total) > 0.35
 
     def emit(self, record):
-        # Detector details go to the structured session file at stop. Free-form
-        # live log messages can contain transcript fragments or provider output,
-        # so they are not posted to the Discord channel.
-        return
+        # Only known structured records cross the webhook boundary. Never use
+        # ordinary log text, exception messages, provider output, or settings.
+        try:
+            is_decision = bool(getattr(record, "vv_delivery_event", False)
+                               or getattr(record, "vv_decision_event", False))
+            is_transcript = (bool(getattr(record, "vv_transcript_event", False))
+                             and DISCORD_LOG_INCLUDE_TRANSCRIPTS)
+            if not is_decision and not is_transcript:
+                return
+            message = record.getMessage()
+            prefix = "TRANSCRIPT " if is_transcript else "DECISION "
+            self._live.append(prefix + message)
+        except Exception:
+            # Logging must never affect STT or delivery.
+            return
 
 
 def send_sermon_notes_to_discord(notes: str):
@@ -1184,7 +1385,7 @@ def send_sermon_notes_to_discord(notes: str):
                 import time as _t
                 _t.sleep(0.5)
         except Exception as ex:
-            logger.debug(f"Discord notes: {ex}")
+            logger.debug("Discord notes failed (%s)", type(ex).__name__)
 
 
 _discord_live_log = _DiscordLiveLog()
@@ -1202,6 +1403,7 @@ DEEPGRAM_LANGUAGE     = "en"
 # read this rather than DEEPGRAM_LANGUAGE, which is a Deepgram-specific proxy
 # that is intentionally not set in the Malayalam branch.
 PRIMARY_LANGUAGE      = "en"
+DISCORD_LOG_INCLUDE_TRANSCRIPTS = False
 DEEPGRAM_MODEL        = "nova-3"
 SARVAM_LANGUAGE       = "ml-IN"
 PRIMARY_PARSER        = parse_eng
@@ -2975,6 +3177,7 @@ def configure(
     mistral_api_key="", sarvam_api_key="", sarvam_api_key_backup="",
     gladia_api_key="", gcp_credentials_path="", local_whisper_endpoint="",
     discord_webhook_url="", discord_log_webhook_url="", discord_notes_webhook_url="",
+    discord_log_include_transcripts=False,
     confidence=0.75, manual_confirm=True,
     confirm_callback=None, verify=True, verse_interrupt=False,
     spoken_numeral_mode=False, worship_mode=False,
@@ -3040,6 +3243,7 @@ def configure(
     global SARVAM_API_KEY_BACKUP, _sarvam_using_backup
     global GLADIA_API_KEY, GCP_CREDENTIALS_PATH, LOCAL_WHISPER_ENDPOINT
     global DISCORD_WEBHOOK_URL, DISCORD_LOG_WEBHOOK_URL, DISCORD_NOTES_WEBHOOK_URL
+    global DISCORD_LOG_INCLUDE_TRANSCRIPTS
     global USE_SARVAM, DEEPGRAM_LANGUAGE, DEEPGRAM_MODEL, SARVAM_LANGUAGE, PRIMARY_LANGUAGE
     global PRIMARY_PARSER, MIC_INDEX, RATE, CHUNK, REMOTE_URL
     global show_malayalam_raw, MALAYALAM_TRANSLITERATION
@@ -3440,9 +3644,13 @@ def configure(
     else:
         logger.info("🖥️ Local LLM          : OFF")
 
+    previous_transcript_sharing = DISCORD_LOG_INCLUDE_TRANSCRIPTS
     DISCORD_WEBHOOK_URL       = discord_webhook_url
     DISCORD_LOG_WEBHOOK_URL   = discord_log_webhook_url
+    DISCORD_LOG_INCLUDE_TRANSCRIPTS = bool(discord_log_include_transcripts)
     DISCORD_NOTES_WEBHOOK_URL = discord_notes_webhook_url
+    if previous_transcript_sharing and not DISCORD_LOG_INCLUDE_TRANSCRIPTS:
+        _discord_live_log.revoke_transcript_sharing()
 
     USE_XPATH         = sys.platform == "darwin"
     MIC_INDEX         = mic_index
@@ -4096,9 +4304,8 @@ def get_session_snapshot() -> dict:
                       gets uploaded to Discord on normal stop).  Restored into
                       session_log_stream on resume so the final upload includes
                       everything from before and after the pause.
-      discord_msg_id — the live Discord embed message ID.  Restored into
-                      _discord_live_log so the flush loop continues editing the
-                      same message rather than creating a new one.
+      discord_msg_id — the latest live Discord page ID. On resume the page is
+                      retained and logging continues on a fresh page.
     """
     return {
         "transcript":       full_sermon_transcript or "",
@@ -4130,11 +4337,8 @@ def restore_session_snapshot(data: dict) -> None:
     In addition to transcript / verse state this also restores:
       • session_log_stream  — so the Discord log upload after the resumed
                               session includes everything from before the pause.
-      • _discord_live_log._msg_id — so the flush loop re-attaches to the same
-                              Discord embed message instead of creating a new one.
-        The caller (GUI) is responsible for calling
-        _discord_live_log.resume(data["discord_msg_id"]) once the engine is
-        started so the flush loop actually picks up the restored ID.
+      • _discord_live_log — the caller resumes on a new page while retaining the
+                            previous live message.
     """
     global full_sermon_transcript, full_sermon_transcript_secondary, verses_cited, _verse_history
     global current_book, current_chapter, current_verse
@@ -8519,6 +8723,24 @@ def _transcript_extra(is_secondary: bool) -> dict:
             "vv_stream_role": "secondary" if is_secondary else "primary"}
 
 
+def _log_final_transcript_event(text: str, is_secondary: bool, transcript_id=None,
+                                *, text_kind="transcription"):
+    """Persist a structured final STT event; Discord upload remains opt-in."""
+    if not DISCORD_LOG_INCLUDE_TRANSCRIPTS:
+        return
+    stream = "secondary" if is_secondary else "primary"
+    event = {
+        "transcript_id": transcript_id if isinstance(transcript_id, str) else None,
+        "timestamp": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+        "stream": stream,
+        "language": (SECONDARY_LANGUAGE or "unknown") if is_secondary else PRIMARY_LANGUAGE,
+        "text_kind": text_kind,
+        "text": str(text),
+    }
+    logger.info("SESSION_TRANSCRIPT %s", json.dumps(event, ensure_ascii=False),
+                extra={"vv_transcript_event": True, "vv_stream_role": stream})
+
+
 def _with_transcript_context(callback, is_secondary):
     role = "secondary" if is_secondary else "primary"
 
@@ -8565,6 +8787,8 @@ def create_transcript_handler(controller, is_secondary: bool, tag: str, parser):
 
         if not is_final:
             return
+
+        _log_final_transcript_event(sentence.strip(), is_secondary, transcript_id)
 
         # Finals: degenerate-chunk guard, then full detection pipeline.
         if _drop_if_degenerate(sentence, tag):
@@ -8622,6 +8846,10 @@ def create_sarvam_transcript_handler(controller, is_secondary: bool, tag: str, p
             text=sentence, is_final=is_final, text_kind='transliteration' if transliteration else 'transcription')
         if is_final and _observer_transcript_id:
             ACTIVE_TRANSCRIPT_ID.set(_observer_transcript_id)
+
+        if is_final:
+            _log_final_transcript_event(sentence.strip(), is_secondary, _observer_transcript_id,
+                                        text_kind='transliteration' if transliteration else 'transcription')
 
         # Translate raw Malayalam/Manglish → English for verse detection.
         english_text = translate_to_english(sentence)

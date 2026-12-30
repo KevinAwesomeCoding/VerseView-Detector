@@ -46,11 +46,14 @@ with tempfile.TemporaryDirectory(prefix='vv-connections-smoke-') as temporary:
             exported=json.loads((profile/'Exports'/(value['control']['connections']['export']['id']+'.txt')).read_bytes())
             assert 'credentials' not in exported and 'SECRET' not in json.dumps(exported)
             exported['values']['chunk']=2048;exported['values']['cooldown']=4.5
+            exported['values']['discord_log_include_transcripts']=True
             identity=uuid.uuid4().hex;(profile/'Imports').mkdir(exist_ok=True)
             (profile/'Imports'/(identity+'.json')).write_text(json.dumps(dict(kind='settings',text=json.dumps(exported))))
             operation(value,'import',attachment_id=identity,include_credentials=False)
-            value=wait_for(lambda s:s['control']['settings']['values']['chunk']==2048)
+            value=wait_for(lambda s:s['control']['settings']['values']['chunk']==2048 and
+                           s['control']['settings']['values']['discord_log_include_transcripts'] is True)
             saved=json.loads(settings.read_bytes());assert saved['future']=={'keep':True} and saved['deepgram_api_key']=='SECRET-QA'
+            assert saved['discord_log_include_transcripts'] is True
             stale=command(value,operation='local_warm',settings_revision='f'*32,role='verse')
             value=wait_for(lambda s:any(r['id']==stale and r['outcome']=='rejected' for r in s['control']['results']))
             assert 'SECRET' not in json.dumps(value)

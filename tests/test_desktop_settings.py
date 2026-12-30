@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import uuid
 
 import settings as config
-from desktop_settings import DesktopSettings, GuiSettings, SettingsError, project, validate_changes, providers_for, PROVIDERS, DETECTION_WIDGETS, WATCHER_DEFAULTS, WATCHER_ENTRIES, WATCHER_PROVIDERS
+from desktop_settings import DesktopSettings, GuiSettings, SettingsError, project, validate_changes, providers_for, PROVIDERS, DETECTION_WIDGETS, WATCHER_DEFAULTS, WATCHER_ENTRIES, WATCHER_PROVIDERS, apply_live_patch
 from desktop_control import DesktopControl
 from observer_feed import ObserverPublisher
 
@@ -43,6 +43,7 @@ class FakeGUI:
         self.watcher_enabled_var=Widget(False); self.watcher_provider_var=Widget('Groq')
         for key,name in WATCHER_ENTRIES.items(): setattr(self,name,Widget(str(WATCHER_DEFAULTS[key])))
         self.conf_val_label = Widget(text='Confidence Threshold: 75%')
+        self.discord_log_include_transcripts_var = Widget(False)
         self._set_dual_log_view = Mock()
         self._update_log_headers = Mock()
 
@@ -53,7 +54,8 @@ class FakeGUI:
                 'secondary_language': {'English': 'en', 'Malayalam': 'ml', 'Hindi': 'hi'}[self.sec_lang_var.get()] if self.dual_stt_var.get() else None,
                 'secondary_stt_engine': provider_code(self.sec_engine_var.get()),
                 'mic_index': self.mic_map.get(self.mic_var.get(), 0), 'bible_translation': self.bible_var.get().lower(),
-                'remote_url': self.url_entry.get()}
+                'remote_url': self.url_entry.get(),
+                'discord_log_include_transcripts': self.discord_log_include_transcripts_var.get()}
 
 
 class SettingsTests(unittest.TestCase):
@@ -98,6 +100,25 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(saved['onwards_mode'],'explicit')
         self.assertEqual(saved['onwards_interval'],4.)
         self.assertNotIn('onwards_deepseek_api_key',self.settings.snapshot()['values'])
+
+    def test_discord_transcript_log_opt_in_defaults_off_and_saves_explicitly(self):
+        values = self.settings.snapshot()['values']
+        self.assertFalse(values['discord_log_include_transcripts'])
+        self.settings.save(self.settings.snapshot()['revision'],
+                           {'discord_log_include_transcripts': True})
+        self.assertTrue(self.settings.snapshot()['values']['discord_log_include_transcripts'])
+        self.assertTrue(self.gui.discord_log_include_transcripts_var.get())
+        with self.assertRaises(SettingsError):
+            self.settings.save(self.settings.snapshot()['revision'],
+                               {'discord_log_include_transcripts': 'yes'})
+
+    def test_live_transcript_consent_revocation_stops_queued_uploads(self):
+        live_log = Mock()
+        engine = SimpleNamespace(DISCORD_LOG_INCLUDE_TRANSCRIPTS=True, _discord_live_log=live_log)
+        applied = apply_live_patch(engine, {'discord_log_include_transcripts': False})
+        self.assertFalse(engine.DISCORD_LOG_INCLUDE_TRANSCRIPTS)
+        live_log.revoke_transcript_sharing.assert_called_once_with()
+        self.assertEqual(applied['immediate'], ['discord_log_include_transcripts'])
         for patch_value in ({'onwards_mode':'always'}, {'onwards_provider':'silent-fallback'},
                             {'onwards_interval':.5}, {'onwards_timeout':9},
                             {'onwards_max_advances':201}, {'onwards_requests_per_minute':0},

@@ -43,6 +43,8 @@ DEFAULTS = {
     "local_whisper_endpoint":     "http://127.0.0.1:8080",
     "discord_webhook_url":        "",
     "discord_log_webhook_url":    "",
+    # Existing installs remain decision-only unless the operator opts in.
+    "discord_log_include_transcripts": False,
     "discord_notes_webhook_url":  "",
     # ── STT Engine ──
     "stt_engine":                 "deepgram",

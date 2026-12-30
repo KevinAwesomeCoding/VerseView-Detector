@@ -19,6 +19,11 @@ test('settings boundary allows only typed non-secret fields', () => {
     assert.throws(() => policy.validatePatch(patch));
   }
 });
+test('Discord transcript sharing is explicit, typed, and off by default',()=>{
+ assert.equal(policy.decode({revision:'a'.repeat(32),values,devices:[]}).values.discord_log_include_transcripts,false);
+ assert.deepEqual(policy.validatePatch({discord_log_include_transcripts:true}),{discord_log_include_transcripts:true});
+ assert.throws(()=>policy.validatePatch({discord_log_include_transcripts:'yes'}));
+});
 test('per-stream recognition models accept only reviewed Deepgram choices and provider defaults',()=>{
  assert.deepEqual(policy.validatePatch({stt_model:'nova-2',secondary_stt_model:'nova-3'}),{stt_model:'nova-2',secondary_stt_model:'nova-3'});
  assert.throws(()=>policy.validatePatch({stt_model:'arbitrary-model'}));
