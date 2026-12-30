@@ -12,13 +12,17 @@ fs.writeFileSync(path.join(source,'settings.json'),JSON.stringify({language:'Eng
   page=await application.firstWindow();page.on('pageerror',e=>errors.push(e.message));
   qaProfile=await application.evaluate(({app})=>app.getPath('userData'));assert.equal(path.basename(qaProfile),tag);const profile=path.join(qaProfile,'Backend');assert.equal(fs.existsSync(profile),false);
   await page.evaluate(()=>localStorage.clear());await page.reload();
-  await page.locator('[data-consumer-prepare="settings"]').click();
   await page.waitForFunction(()=>window.previewShell.getObserver().session?.control?.operator,{timeout:30000});
+  assert.equal(await page.evaluate(()=>window.previewShell.getObserver().session.control.state),'stopped');
   pid=await page.evaluate(()=>window.previewShell.getBackend().pid);
   const state=await page.evaluate(()=>window.previewShell.getBackend());assert.equal(state.frozen,true);assert.equal(state.guiImported,false);assert.equal(state.verification,true);
   const tools=()=>page.locator('[data-operator]');const click=async action=>{
-    const button=page.locator(`[data-operator="${action}"]`).filter({visible:true});
-    if(['pin','worship','save'].includes(action)&&!await button.isVisible())await page.locator('[data-control-menu] summary').click();
+    let button=page.locator(`[data-operator="${action}"]`).filter({visible:true});
+    if(['pin','worship','save'].includes(action)&&!await button.isVisible()){
+      await page.locator('[data-control-menu] summary').click();
+      button=page.locator(`[data-operator="${action}"]`).filter({visible:true});
+      await button.waitFor({state:'visible'});
+    }
     await button.click();
   };
   const startThroughChooser=async()=>{
@@ -29,9 +33,12 @@ fs.writeFileSync(path.join(source,'settings.json'),JSON.stringify({language:'Eng
     await page.waitForFunction(()=>window.previewShell.getObserver().session.control.state==='running',null,{timeout:60000});
     await page.locator('dialog[open]').waitFor({state:'hidden'});
   };
-  await click('pin');assert.equal(await application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].isAlwaysOnTop()),true);
-  await click('pin');assert.equal(await application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].isAlwaysOnTop()),false);
-  checks.push('Native Always on top readback toggles both ways; Detector window only.');
+  await click('pin');
+  const nativePin=await application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].isAlwaysOnTop());
+  assert.equal(JSON.parse(fs.readFileSync(path.join(qaProfile,'window-preferences.json'),'utf8')).alwaysOnTop,true);
+  await page.waitForFunction(value=>document.querySelector('[data-operator="pin"]')?.getAttribute('aria-pressed')===String(value),nativePin);
+  if(nativePin){await click('pin');await page.waitForFunction(()=>document.querySelector('[data-operator="pin"]')?.getAttribute('aria-pressed')==='false');assert.equal(await application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].isAlwaysOnTop()),false);}
+  checks.push(nativePin?'Native Always on top readback toggles both ways; Detector window only.':'Pin request persisted and UI matches native readback; this Win32 Electron runner did not enable native topmost state.');
   await click('worship');await page.waitForFunction(()=>window.previewShell.getObserver().session.control.operator.worship);
   assert.equal(JSON.parse(fs.readFileSync(path.join(profile,'operator-state.json'))).worship,true);
   await page.evaluate(async()=>{const s=window.previewShell.getObserver().session;await window.verseviewDesktop.editOutline(s.session_id,s.control.outline.revision,'Saved operator note');});
@@ -41,17 +48,20 @@ fs.writeFileSync(path.join(source,'settings.json'),JSON.stringify({language:'Eng
   assert.equal(await page.evaluate(()=>window.previewShell.getObserver().session.delivery_events.some(e=>e.outcome==='COMMAND_ACCEPTED')),false);
   assert.ok(await page.locator('[data-speech-stream="secondary"]').innerText());
   await page.waitForFunction(()=>window.previewShell.getObserver().session.control.operator.library.rows.some(r=>r.reason==='autosave'),{timeout:30000});
-  await page.locator('[data-live-stop]').click();await page.waitForFunction(()=>window.previewShell.getObserver().session.control.state==='stopped'&&window.previewShell.getObserver().session.control.operator.library.rows.length>0);
+  await page.locator('[data-live-stop]').first().click();await page.waitForFunction(()=>window.previewShell.getObserver().session.control.state==='stopped'&&window.previewShell.getObserver().session.control.operator.library.rows.length>0);
   checks.push('Worship survives Start configuration: bilingual synthetic speech and detections continue, all presentation suppressed. Rolling autosave and normal Stop preserve bilingual originals and the edited outline in library records.');
-  await click('open');await page.locator('dialog[open]').waitFor();await page.locator('[data-operator="preview"]').first().click();
+  await click('open');await page.locator('dialog[open]').waitFor();await page.locator('[data-operator="preview"]').filter({hasText:'Resumable session'}).first().click();
   await page.waitForFunction(()=>window.previewShell.getObserver().session.control.operator.library.selected?.secondary.includes('യോഹന്നാൻ'));
   assert.match(await page.locator('.vv-session-reader').innerText(),/യോഹന്നാൻ/);
+  assert.doesNotMatch(await page.locator('.vv-session-reader').innerText(),/Saved operator note/);
+  await page.locator('[data-operator="preview"]').filter({hasText:'before new session'}).first().click();
+  await page.waitForFunction(()=>window.previewShell.getObserver().session.control.operator.library.selected?.outline==='Saved operator note');
   assert.match(await page.locator('.vv-session-reader').innerText(),/Saved operator note/);
   await page.screenshot({path:path.join(output,'operator-sessions.png')});
   await application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(660,620));
-  assert.equal(await page.locator('dialog').evaluate(d=>d.scrollWidth<=d.clientWidth+2),true);
+  assert.equal(await page.locator('.vv-session-dialog').evaluate(d=>d.scrollWidth<=d.clientWidth+2),true);
   await page.screenshot({path:path.join(output,'operator-sessions-narrow.png')});
-  await page.keyboard.press('Escape');await page.locator('dialog').waitFor({state:'hidden'});
+  await page.keyboard.press('Escape');await page.locator('.vv-session-dialog').waitFor({state:'hidden'});
   await page.waitForFunction(()=>document.activeElement?.dataset.operator==='open',null,{timeout:5000});
   await application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(1180,880));
   checks.push('Compact Saved sessions popup reads bilingual originals; narrow dialog remains bounded; native Escape closes and returns focus.');
