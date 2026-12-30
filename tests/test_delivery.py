@@ -1899,6 +1899,8 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(engine._has_malayalam_book_anchor('യോഹന്നാന് 1 3', 'John'))
         self.assertFalse(engine._is_book_as_person('John', 'യോഹന്നാൻ 1 3'))
         self.assertTrue(engine._is_book_as_person('John', 'യോഹന്നാൻ സംസാരിച്ചു 1 3'))
+        self.assertFalse(engine._is_book_as_person('Luke', 'ലൂക്ക് ചാപ്റ്റർ ഫോർ വേഴ്സ് 25'))
+        self.assertTrue(engine._is_book_as_person('Luke', 'ലൂക്കോസ് സംസാരിച്ചു 4 25'))
         for phrase, ref in [('എന്തുണ്ട് വിശേഷം 1 3', 'John 1:3'),
                             ('യോഹന്നാൻ 1 3', 'Romans 1:3'),
                             ('അയോഹന്നാൻ 1 3', 'John 1:3'),
@@ -1969,11 +1971,65 @@ class DeliveryTests(unittest.TestCase):
 
         self.assertEqual(engine.parse_verse_jump('പതിനാറാം വാക്യം കൂടെ ഒന്ന് വായിച്ചേ'), 16)
         self.assertEqual(engine.parse_verse_jump('12-ാം വാക്യത്തില് ഒന്ന് വായിച്ചേ'), 12)
+        self.assertEqual(engine.parse_verse_jump('ഒന്നാം വാക്യം'), 1)
+        self.assertEqual(engine.parse_verse_jump('1-ാം വാക്യം'), 1)
+        self.assertIsNone(engine.parse_verse_jump('12-ാം വാക്യത്തില് 13-ാം വാക്യത്തില്'))
         self.assertEqual(engine.parse_verse_jump('വേഴ്സ് 12'), 12)
         engine.detect_verse_hybrid('പതിനാറാം വാക്യം കൂടെ ഒന്ന് വായിച്ചേ', self.ctrl,
                                    confidence=1.0, parser=engine.parse_ml)
         self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], '1 Kings 17:16')
         engine.SCRIPTURE_READ_MODE = False
+
+    def test_malayalam_polite_onnu_without_target_never_jumps_to_verse_one(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Luke', '4', '25'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = 'Luke', '4'
+        engine._last_presented_verse_num = 25
+        engine._last_presented_verse_book_chap = 'Luke 4'
+
+        phrase = 'ആ വാക്യം ഒന്ന് വായിക്ക്'
+        self.assertIsNone(engine.parse_verse_jump(phrase))
+        self.assertFalse(engine.detect_verse_hybrid(
+            phrase, self.ctrl, confidence=1.0, parser=engine.parse_ml,
+        ))
+        self.assertFalse(self.events('COMMAND_ACCEPTED'))
+        self.ctrl.driver.execute_script.assert_not_called()
+
+    def test_malayalam_spaced_ordinal_and_polite_onnu_advance_to_explicit_verse(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = '1 Kings', '17', '12'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = '1 Kings', '17'
+        engine._last_presented_verse_num = 12
+        engine._last_presented_verse_book_chap = '1 Kings 17'
+
+        phrase = 'വാക്യം കൂടെ ഒന്ന് വായിച്ചേ. 14 ആം വാക്യം കൂടെ.'
+        self.assertEqual(engine.parse_verse_jump(phrase), 14)
+        self.assertTrue(engine.detect_verse_hybrid(
+            phrase, self.ctrl, confidence=1.0, parser=engine.parse_ml,
+        ))
+        self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], '1 Kings 17:14')
+
+    def test_explicit_malayalam_luke_range_beats_person_and_polite_number_cues(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = None, None, None
+        engine._sermon_anchor_book = engine._sermon_anchor_chapter = None
+        phrase = ('ലൂക്ക് ചാപ്റ്റർ ഫോർ വേഴ്സ് 25 ടു 26. '
+                  'ലൂക്കോസിന്റെ സൂക്ഷ്മ നാലാം അദ്ധ്യായം 25 മുതൽ 26 ആം വാക്യം ഒന്ന് വായിച്ചേ.')
+
+        with patch.object(engine, 'queue_verse_range') as queue:
+            self.assertTrue(engine.detect_verse_hybrid(
+                phrase, self.ctrl, confidence=1.0, parser=engine.parse_ml,
+            ))
+            self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], 'Luke 4:25')
+            queue.assert_called_once_with('Luke', '4', 25, 26, self.ctrl)
+        self.assertFalse(any(row.get('reference') == 'Luke 4:1'
+                             for row in self.events('COMMAND_ACCEPTED')))
 
     def test_multiple_malayalam_verse_cues_remain_ambiguous(self):
         engine.REQUIRE_VERIFY = False

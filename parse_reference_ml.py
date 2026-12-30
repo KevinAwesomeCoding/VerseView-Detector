@@ -1020,7 +1020,7 @@ _VERSE_JUMP_RE_ML = re.compile(
     r'|വാക്യ\S*\s+(\d{1,3})',
 )
 _VERSE_JUMP_RE_ML_DIGIT_ORDINAL = re.compile(
-    r'(?<!\d)(\d{1,3})\s*-?ാം\s*വാക്യ\S*'
+    r'(?<!\d)(\d{1,3})\s*(?:-?ാം|ആം)\s*വാക്യ\S*'
     r'|വാക്യ\S*\s+(?<!\d)(\d{1,3})(?!\d)',
 )
 _VERSE_JUMP_RE_TRANS = re.compile(
@@ -1043,13 +1043,27 @@ def parse_verse_jump(text: str):
     # Malayalam number-word normalization: that normalization also sees the
     # polite "ഒന്ന്" later in a request and can otherwise return 1.
     raw_ml = normalize_digits_ml(unicodedata.normalize("NFC", text).lower())
-    m_raw_ml = _VERSE_JUMP_RE_ML_DIGIT_ORDINAL.search(raw_ml)
-    if m_raw_ml:
-        val = m_raw_ml.group(1) or m_raw_ml.group(2)
+    raw_targets = []
+    for match in _VERSE_JUMP_RE_ML_DIGIT_ORDINAL.finditer(raw_ml):
+        val = match.group(1) or match.group(2)
         if val:
-            return int(val)
+            raw_targets.append(int(val))
+    if raw_targets:
+        # Repeated transcriptions of the same target are one choice. Distinct
+        # explicit verse numbers in one utterance are alternatives/range text;
+        # do not silently select the first one.
+        unique_targets = set(raw_targets)
+        return next(iter(unique_targets)) if len(unique_targets) == 1 else None
 
     t = normalize_romanized_ml(unicodedata.normalize("NFC", text).lower())
+    # Malayalam "ഒന്ന്" often softens a request ("വാക്യം ഒന്ന് വായിക്ക്")
+    # instead of naming verse one. Remove it only when it directly precedes a
+    # reading/action verb. Explicit "ഒന്നാം"/"ആദ്യ" ordinals remain intact.
+    t = re.sub(
+        r'(?<![\w\u0d00-\u0d7f])(?:ഒന്ന്|ഒന്നു)(?![\w\u0d00-\u0d7f])'
+        r'\s*(?=(?:വായ|നോക്ക|പറയ|ചെയ്യ|എടുക്ക|തുറക്ക))',
+        ' ', t,
+    )
     for word, num in ORDINAL_WORDS_ENG.items():
         t = re.sub(rf"\b{word}\b", num, t)
     t = convert_word_numbers_eng(t)
@@ -1062,11 +1076,15 @@ def parse_verse_jump(text: str):
         if val:
             return int(val)
 
-    m = _VERSE_JUMP_RE_ML.search(t)
-    if m:
-        val = m.group(1) or m.group(2)
+    ml_matches = list(_VERSE_JUMP_RE_ML.finditer(t))
+    ml_targets = []
+    for match in ml_matches:
+        val = match.group(1) or match.group(2)
         if val:
-            return int(val)
+            ml_targets.append(int(val))
+    if ml_targets:
+        unique_targets = set(ml_targets)
+        return next(iter(unique_targets)) if len(unique_targets) == 1 else None
 
     m = _VERSE_JUMP_RE_TRANS.search(t)
     if m:

@@ -4142,6 +4142,17 @@ def _has_malayalam_book_anchor(text, book, *, require_number=False):
     return False
 
 
+def _has_malayalam_full_reference_evidence(text, book):
+    """Require a matching Malayalam book alias plus chapter and verse cues."""
+    if not _has_malayalam_book_anchor(text, book):
+        return False
+    normalized = normalize_chillu(norm_ml(text))
+    has_chapter = bool(re.search(r'(?:അദ്ധ്യായ|അധ്യായ|ചാപ്റ്റ)', normalized))
+    has_verse = bool(re.search(r'(?:വാക്യ|വചന|വേഴ്സ്)', normalized))
+    has_number = bool(re.search(r'(?<!\d)\d{1,3}(?!\d)', normalized))
+    return has_chapter and has_verse and has_number
+
+
 NUMBER_WORDS = (
     "one,two,three,four,five,six,seven,eight,"
     "nine,ten,eleven,twelve,thirteen,fourteen,fifteen,"
@@ -6886,6 +6897,13 @@ def _is_book_as_person(book_name: str, text: str) -> bool:
         )
         return True
 
+    # Malayalam book aliases are not English tokens, so the English chapter /
+    # verse wording checks above cannot recognize an explicit code-switched
+    # reference. Require the exact book alias plus both structural cues and a
+    # number before allowing the parser's full reference through this guard.
+    if _has_malayalam_full_reference_evidence(text, book_name):
+        return False
+
     # Rule 6: ambiguous token with no book evidence → default to person
     logger.debug(
         f"🚫 PERSON-GUARD (default): '{book_name}' in _AMBIGUOUS_BOOK_TOKENS"
@@ -7487,16 +7505,15 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
         if _ctx_book and _ctx_chapter:
             text_lower = num_norm.lower()
             ml_verse_cues = re.findall(r'വാക്യ\S*|വചന\S*|വേഴ്സ്', text, re.IGNORECASE)
-            if len(ml_verse_cues) == 1:
-                ml_jump = parse_verse_jump(text)
-                if ml_jump is not None and 1 <= ml_jump <= _MAX_VERSE_NUMBER:
-                    ref = f"{_ctx_book} {_ctx_chapter}:{ml_jump}"
-                    logger.info(f"🔍 MALAYALAM VERSE-JUMP: {ref} ({int(confidence*100)}% Acc)")
-                    _arbitrate_contextual_reference(
-                        ref, text, controller, source="CONTEXTUAL-ML-JUMP",
-                        confidence=confidence, bypass_cooldown=False,
-                    )
-                    return True
+            ml_jump = parse_verse_jump(text)
+            if ml_verse_cues and ml_jump is not None and 1 <= ml_jump <= _MAX_VERSE_NUMBER:
+                ref = f"{_ctx_book} {_ctx_chapter}:{ml_jump}"
+                logger.info(f"🔍 MALAYALAM VERSE-JUMP: {ref} ({int(confidence*100)}% Acc)")
+                _arbitrate_contextual_reference(
+                    ref, text, controller, source="CONTEXTUAL-ML-JUMP",
+                    confidence=confidence, bypass_cooldown=False,
+                )
+                return True
             # Issue 5: Check if multiple numbers appear in a short phrase
             all_numbers = re.findall(r'\b(\d{1,3})\b', num_norm)
             has_multiple_numbers = len(all_numbers) > 1
