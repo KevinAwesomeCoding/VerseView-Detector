@@ -400,6 +400,7 @@ class EngineRuntime:
     def __init__(self, publisher, profile, verification=False):
         import vv_streaming_master as engine
         self.engine, self.publisher, self.profile = engine, publisher, profile
+        self.profile_store = None
         self.verification = verification
         self.thread = self.loop = None
         self.stop_requested = threading.Event()
@@ -496,10 +497,12 @@ class EngineRuntime:
             if start_problem(merged): raise BackendError(start_problem(merged))
             shared = {'mic_index', 'mic_device_key', 'rate', 'chunk'}
             primary = {'language', 'stt_engine', 'deepgram_api_key', 'assemblyai_api_key',
+                       'stt_model',
                        'sarvam_api_key', 'sarvam_api_key_backup', 'gladia_api_key',
                        'gcp_credentials_path', 'aai_turn_cutoff', 'gcp_interim_flush',
                        'malayalam_transliteration'}
             secondary = {'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine',
+                         'secondary_stt_model',
                          'deepgram_api_key', 'assemblyai_api_key', 'sarvam_api_key',
                          'sarvam_api_key_backup', 'gladia_api_key', 'gcp_credentials_path',
                          'aai_turn_cutoff', 'gcp_interim_flush', 'malayalam_transliteration'}
@@ -538,7 +541,11 @@ class EngineRuntime:
                 if self._active_settings is not None:
                     self._active_settings.update(changes)
         with self.settings_lock: self._reconnect_pending = False
-        self.profile.complete_runtime_apply(success, message)
+        store = self.profile_store
+        if store is None:
+            logger.error('Live STT reconnect completed without an attached profile store.')
+            return
+        store.complete_runtime_apply(success, message)
 
     def stop(self):
         self.stop_requested.set()
@@ -663,6 +670,7 @@ class BackendHost:
         self.inventory.on_change = self._device_inventory_changed
         self.clock = clock
         self.store = ProfileStore(config, self.state, self.device_rows, self.device_status, runtime=runtime)
+        runtime.profile_store = self.store
         self.settings = DesktopSettings(self.store.read, self.store.apply)
         if hasattr(runtime, 'notes'): runtime.notes.prepare_provider = self.prepare_notes_provider
         if hasattr(runtime, 'verses'): runtime.verses.translation = lambda: self.store.load()[0].get('bible_translation', 'kjv')

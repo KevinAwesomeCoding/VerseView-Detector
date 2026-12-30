@@ -144,6 +144,13 @@ html,body{margin:0;min-height:100%;background:transparent}
 .vv-session-dialog{width:min(920px,calc(100vw - 32px));max-height:calc(100vh - 40px);box-sizing:border-box;overflow:auto;border:1px solid var(--vv-border,#8896aa);border-radius:20px;padding:24px;background:var(--vv-panel,#f1f4f8);color:var(--vv-ink,#17243b);box-shadow:0 24px 100px #0006}
 .vv-session-dialog::backdrop{background:#0a142e88;backdrop-filter:blur(5px)}
 .vv-session-browser{display:grid;grid-template-columns:minmax(180px,1fr) minmax(0,2fr);gap:20px}
+.vv-session-date{margin:10px 0 2px;font-size:.9rem;color:var(--vv-muted,#64748b)}
+.vv-stream-header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.vv-stream-header>div:first-child{min-width:0}
+.vv-stream-header .vv-control-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.vv-stream-provider{font-size:12px;overflow-wrap:anywhere}
+.vv-add-stream{display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;margin:10px 0 16px;text-align:center}
+@media(max-width:680px){.vv-stream-header{align-items:flex-start}.vv-stream-header .vv-control-actions{flex-direction:column;align-items:flex-end}}
 .vv-session-browser nav{max-height:48vh;overflow:auto;display:flex;flex-direction:column;gap:8px}
 .vv-session-row{display:flex!important;flex-direction:column;align-items:flex-start;text-align:left;white-space:normal!important;gap:4px}
 .vv-session-row span{font-size:11px;opacity:.8}

@@ -15,6 +15,11 @@ PROVIDERS = {'deepgram': 'Deepgram', 'sarvam': 'Sarvam AI',
              'assemblyai_pro': 'AssemblyAI (Universal-3 Pro)',
              'assemblyai_multilingual': 'AssemblyAI (Universal-3 Multilingual)',
              'gladia': 'Gladia', 'gcp': 'Google Cloud STT', 'local_whisper': 'Local Whisper'}
+DEEPGRAM_MODELS = {'nova-3', 'nova-2'}
+
+def models_for(provider, language):
+    if provider != 'deepgram': return {'auto'}
+    return {'nova-3', 'nova-2'} if language in ('en', 'hi') else {'nova-3'}
 BIBLES = ['KJV', 'WEB', 'ASV', 'NET', 'NLT', 'NIV', 'ESV', 'NASB', 'NKJV', 'AMP', 'CSB', 'MSG', 'OEB', 'WEBBE']
 DETECTION_DEFAULTS = {'confidence': .75, 'manual_confirm': True, 'verify': True,
                       'verse_interrupt': False, 'spoken_numeral_mode': False, 'smart_amen': True,
@@ -43,7 +48,8 @@ def valid_watcher(key, value):
 
 
 FIELDS = {'language', 'stt_engine', 'dual_stt_enabled', 'secondary_language',
-          'secondary_stt_engine', 'mic_index', 'mic_device_key', 'remote_url', 'bible_translation'} | DETECTION_DEFAULTS.keys() | WATCHER_DEFAULTS.keys() | desktop_setup.DEFAULTS.keys() | desktop_options.DEFAULTS.keys()
+          'secondary_stt_engine', 'stt_model', 'secondary_stt_model',
+          'mic_index', 'mic_device_key', 'remote_url', 'bible_translation'} | DETECTION_DEFAULTS.keys() | WATCHER_DEFAULTS.keys() | desktop_setup.DEFAULTS.keys() | desktop_options.DEFAULTS.keys()
 
 
 def valid_detection(key, value):
@@ -143,6 +149,8 @@ def project(raw):
             'dual_stt_enabled': raw.get('dual_stt_enabled') is True,
             'secondary_language': raw.get('secondary_language') if raw.get('secondary_language') in ('en', 'ml', 'hi') else None,
             'secondary_stt_engine': provider('secondary_stt_engine') if provider('secondary_stt_engine') in PROVIDERS else '',
+            'stt_model': raw.get('stt_model') if raw.get('stt_model') in models_for(provider('stt_engine'), LANGUAGES.get(language, '')) else 'nova-3' if provider('stt_engine') == 'deepgram' else 'auto',
+            'secondary_stt_model': raw.get('secondary_stt_model') if raw.get('secondary_stt_model') in models_for(provider('secondary_stt_engine'), raw.get('secondary_language')) else 'nova-3' if provider('secondary_stt_engine') == 'deepgram' else 'auto',
             'mic_index': raw.get('mic_index') if type(raw.get('mic_index')) is int else -1,
             'mic_device_key': raw.get('mic_device_key') if raw.get('mic_device_key') == 'system-default' or isinstance(raw.get('mic_device_key'), str) and re.fullmatch(r'[a-f0-9]{32}', raw.get('mic_device_key')) else '',
             'remote_url': raw.get('remote_url') if valid_url(raw.get('remote_url')) else '',
@@ -173,6 +181,8 @@ def validate_changes(changes, current, devices):
             valid = isinstance(value, str) and (not value or value == 'system-default' or bool(re.fullmatch(r'[a-f0-9]{32}', value)))
         elif key == 'secondary_language':
             valid = value is None or isinstance(value, str)
+        elif key in ('stt_model', 'secondary_stt_model'):
+            valid = isinstance(value, str) and value in DEEPGRAM_MODELS | {'auto'}
         else:
             valid = isinstance(value, str)
         if not valid:
@@ -192,6 +202,12 @@ def validate_changes(changes, current, devices):
         raise SettingsError('Choose a supported secondary provider.')
     if result['dual_stt_enabled'] and (not result['secondary_language'] or result['secondary_stt_engine'] not in providers_for(result['secondary_language'])):
         raise SettingsError('Choose a supported secondary language and provider combination.')
+    for model_key, provider_key in (('stt_model', 'stt_engine'), ('secondary_stt_model', 'secondary_stt_engine')):
+        model = result.get(model_key, 'auto')
+        language = LANGUAGES.get(result.get('language'), '') if provider_key == 'stt_engine' else result.get('secondary_language')
+        if model not in models_for(result.get(provider_key), language):
+            if result.get(provider_key) != 'deepgram': result[model_key] = 'auto'
+            else: result[model_key] = 'nova-3'
     if result['mic_device_key'] == 'system-default':
         selected = next((row for row in devices if row.get('is_default')), None)
         if not selected:
@@ -240,6 +256,8 @@ def validate_changes(changes, current, devices):
         if missing:
             raise SettingsError('Each selected FreePI role needs its separate data-submission acknowledgment: ' + ', '.join(missing) + '.')
     returned = set(changes) | ({'mic_device_key'} if 'mic_index' in changes else set())
+    if 'stt_engine' in changes: returned.add('stt_model')
+    if 'secondary_stt_engine' in changes: returned.add('secondary_stt_model')
     if 'mic_device_key' in changes and result['mic_device_key'] == 'system-default': returned.add('mic_index')
     return {key: result[key] for key in returned}
 
@@ -438,10 +456,12 @@ class GuiSettings:
                 merged_active = {**active, **changes}
                 shared = {'mic_index', 'mic_device_key', 'rate', 'chunk'}
                 primary = {'language', 'stt_engine', 'deepgram_api_key', 'assemblyai_api_key',
+                           'stt_model',
                            'sarvam_api_key', 'sarvam_api_key_backup', 'gladia_api_key',
                            'gcp_credentials_path', 'aai_turn_cutoff', 'gcp_interim_flush',
                            'malayalam_transliteration'}
                 secondary = {'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine',
+                             'secondary_stt_model',
                              'deepgram_api_key', 'assemblyai_api_key', 'sarvam_api_key',
                              'sarvam_api_key_backup', 'gladia_api_key', 'gcp_credentials_path',
                              'aai_turn_cutoff', 'gcp_interim_flush', 'malayalam_transliteration'}

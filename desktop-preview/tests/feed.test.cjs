@@ -8,8 +8,8 @@ const { EngineFeedReader, decodeSnapshot, feedDirectory, FRESH_MS } = require('.
 const now = Date.now();
 const fixture = (pid = 100, session = 'a'.repeat(32)) => ({ schema: 1, pid, session_id: session, revision: 1,
   origin: 'engine', started_at: new Date(now).toISOString(), updated_at: new Date(now).toISOString(), engine_state: 'running',
-  config: { bible_translation: 'KJV', streams: { primary: { language: 'en', provider: 'deepgram', enabled: true },
-    secondary: { language: 'ml', provider: 'sarvam', enabled: true } } }, streams: {}, transcripts: [], delivery_events: [] });
+  config: { bible_translation: 'KJV', streams: { primary: { language: 'en', provider: 'deepgram', model:'nova-2', enabled: true },
+    secondary: { language: 'ml', provider: 'sarvam', model:'', enabled: true } } }, streams: {}, transcripts: [], delivery_events: [] });
 
 test('feed location uses native Windows and macOS path conventions', () => {
   assert.equal(feedDirectory({ platform: 'win32', appData: 'C:\\Users\\Test\\AppData\\Roaming' }),
@@ -35,6 +35,8 @@ test('decoder drops extra fields and preserves stream/language/candidate identit
     timestamp: value.updated_at, language: 'ml', outcome: 'COMMAND_ACCEPTED', transcript_id: 't1',
     trigger_text: 'യോഹന്നാൻ 3:16', api_key: 'secret' }];
   const decoded = decodeSnapshot(value, now);
+  assert.equal(decoded.config.streams.primary.model,'nova-2');
+  assert.equal(decoded.config.streams.secondary.model,'');
   assert.equal(decoded.delivery_events[0].candidate_id, 'candidate-1');
   assert.equal(decoded.transcripts[0].stream, 'secondary');
   assert.equal(decoded.transcripts[0].language, 'ml');

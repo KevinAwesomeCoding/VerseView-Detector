@@ -82,6 +82,23 @@
     const error = validation(values);
     const options = (items, value) => items.map(([key, label]) => `<option value="${escape(key)}" ${key === value ? 'selected' : ''}>${escape(label)}</option>`).join('');
     const select = (key, label, items, disabled = false) => `<label>${label}<select data-detector-setting="${key}" ${locked || disabled ? 'disabled' : ''}>${options(items, values[key])}</select></label>`;
+    const groupedSelect = (key,label,items,disabled=false,isReported=()=>false) => {
+      const reported=items.filter(([value])=>isReported(value)),unverified=items.filter(([value])=>!isReported(value));
+      const group=(title,rows)=>rows.length?`<optgroup label="${title}">${options(rows,values[key])}</optgroup>`:'';
+      return `<label>${label}<select data-detector-setting="${key}" ${locked||disabled?'disabled':''}>${group('Verified · operator-reported combinations',reported)}${group('Unverified combinations',unverified)}</select></label>`;
+    };
+    const languageItems=Object.keys(policy.languages).map(name=>[name,name]);
+    const providerKey=role=>role==='primary'?values.stt_engine:values.secondary_stt_engine;
+    const testedLanguage=(role,name)=>policy.providerIsReported(policy.languages[name],providerKey(role));
+    const providerSelect=(role,language)=>{
+      const key=role==='primary'?'stt_engine':'secondary_stt_engine';
+      return groupedSelect(key,role==='primary'?'Primary speech provider':'Secondary speech provider',
+        policy.providersFor(language).map(id=>[id,policy.providers[id]]),role==='secondary'&&!values.dual_stt_enabled,
+        id=>policy.providerIsReported(language,id));
+    };
+    const modelControl = (key, provider, language) => provider === 'deepgram'
+      ? groupedSelect(key, 'Recognition model', [['nova-3','Nova-3'],...(language==='en'||language==='hi'?[['nova-2','Nova-2']]:[])])
+      : `<p class="vv-caption vv-model-status">Recognition model: ${escape(({assemblyai_pro:'Universal-3 Pro',assemblyai_multilingual:'Universal-3 Multilingual',sarvam:'Saaras v3',local_whisper:'Local Whisper default',gcp:'Google Cloud default',gladia:'Gladia default'})[provider]||'Provider default')} · fixed by the current integration${policy.providerIsReported(language,provider)?' · Verified: operator reports this language/provider combination in use':' · Unverified for this language/provider combination'}.</p>`;
     const toggle = (key, label, description) => `<label class="vv-detection-option"><span><input type="checkbox" data-detector-setting="${key}" ${values[key] ? 'checked' : ''} ${locked ? 'disabled' : ''}> ${label}</span><span class="vv-caption">${description}</span></label>`;
     const number=(key,label,min,max,step=1)=>`<label>${label}<input type="number" data-detector-setting="${key}" min="${min}" max="${max}" step="${step}" value="${escape(values[key])}" ${locked?'disabled':''}></label>`;
     const text=(key,label,placeholder='')=>`<label>${label}<input type="text" data-detector-setting="${key}" maxlength="240" placeholder="${escape(placeholder)}" value="${escape(values[key] ?? '')}" ${locked?'disabled':''}></label>`;
@@ -93,7 +110,7 @@
     const defaultDevice = settings.devices.find(item => item.is_default);
     const devices = [['system-default', defaultDevice ? `Follow system default (${defaultDevice.label})` : 'Follow system default (unavailable)'],
       ...settings.devices.map(item => [item.stable_id, item.label])];
-    const micSelectionKey = values.mic_device_key || snapshotDeviceKey(values.mic_index);
+    const micSelectionKey = values.mic_device_key || snapshotDeviceKey(values.mic_index, settings);
     if (!micSelectionKey) devices.unshift(['', 'Choose an available microphone']);
     if (values.mic_device_key && !devices.some(([key]) => key === values.mic_device_key)) {
       devices.unshift([values.mic_device_key, `Unavailable microphone (${values.mic_index})`]);
@@ -103,11 +120,13 @@
       <form data-detector-settings-form novalidate><div class="vv-settings-grid">
         ${connection ? `<label>Microphone<select data-detector-setting="mic_device_key" ${locked ? 'disabled' : ''}>${options(devices, micSelectionKey)}</select></label><button type="button" class="vv-btn" data-refresh-mics ${snapshot.connection !== 'connected' || !control.actions.includes('refresh_devices') ? 'disabled' : ''}>Refresh microphones</button>${control.state === 'stopped' && control.actions.includes('test_microphone') ? `<button type="button" class="vv-btn" data-test-mic ${snapshot.connection !== 'connected' || !micSelectionKey || values.mic_index < 0 ? 'disabled' : ''}>Test microphone briefly</button>` : ''}<p class="vv-caption" data-device-status>${escape(settings.devices_status?.message || 'Device status: ' + (settings.devices_status?.status || 'unknown'))}</p><p class="vv-caption">Pinned devices never switch silently. Follow system default is an explicit opt-in. Changing microphones closes the old capture before opening the selection; both active streams reconnect when dual STT is on.</p>${control.state === 'running' ? inputMeters : escape(micTest?.message || '')}
         ${select('bible_translation', 'Bible translation', policy.bibles.map(value => [value, value]))}` : ''}
-        ${speech ? `${select('language', 'Primary language', Object.keys(policy.languages).map(value => [value, value]))}
-        ${select('stt_engine', 'Primary speech provider', policy.providersFor(policy.languages[values.language]).map(key => [key, policy.providers[key]]))}
+        ${speech ? `${groupedSelect('language', 'Primary language',languageItems,false,name=>testedLanguage('primary',name))}
+        ${providerSelect('primary',policy.languages[values.language])}
+        ${modelControl('stt_model',values.stt_engine,policy.languages[values.language])}
         <label class="vv-settings-dual"><input type="checkbox" data-detector-setting="dual_stt_enabled" ${values.dual_stt_enabled ? 'checked' : ''} ${locked ? 'disabled' : ''}> Enable a second speech stream</label><span></span>
-        ${select('secondary_language', 'Secondary language', ['en', 'ml', 'hi'].map(code => [code, Object.keys(policy.languages).find(name => policy.languages[name] === code)]), !values.dual_stt_enabled)}
-        ${select('secondary_stt_engine', 'Secondary speech provider', policy.providersFor(values.secondary_language || 'en').map(key => [key, policy.providers[key]]), !values.dual_stt_enabled)}` : ''}
+        ${groupedSelect('secondary_language','Secondary language',['en','ml','hi'].map(code=>[code,Object.keys(policy.languages).find(name=>policy.languages[name]===code)]),!values.dual_stt_enabled,code=>policy.providerIsReported(code,providerKey('secondary')))}
+        ${providerSelect('secondary',values.secondary_language||'en')}
+        ${values.dual_stt_enabled ? modelControl('secondary_stt_model',values.secondary_stt_engine,values.secondary_language) : ''}` : ''}
         ${connection ? `<label class="vv-settings-url">VerseVIEW control URL<input type="url" autocomplete="off" spellcheck="false" maxlength="512" data-detector-setting="remote_url" value="${escape(values.remote_url)}" ${locked ? 'disabled' : ''}></label>` : ''}
       </div>${connection ? `<fieldset class="vv-detection-settings"><legend>Detection behavior</legend><p class="vv-caption">Detection switches apply to references detected after saving. Keep the current session active; Stop and panic remain available.</p><div class="vv-settings-grid"><label>Confidence threshold (%)<input type="number" min="50" max="100" step="0.1" data-detector-setting="confidence" value="${escape(Number((values.confidence * 100).toFixed(4)))}" ${locked ? 'disabled' : ''}><span class="vv-caption">Lower-confidence references can ask for approval. This is detection confidence, not microphone volume.</span></label>
       ${toggle('manual_confirm', 'Require manual confirmation', 'Ask before sending low-confidence detections. Clear, high-confidence references may still send automatically. When off, low-confidence detections are suppressed.')}
@@ -124,7 +143,7 @@
     const locked = snapshot.connection !== 'connected' || !['stopped', 'running'].includes(control?.state)
       || !control?.settings || !control.actions.includes('save_settings') || !!draft?.submission;
     for (const field of root.querySelectorAll('[data-detector-setting]')) {
-      field.disabled = locked || (['secondary_language', 'secondary_stt_engine'].includes(field.dataset.detectorSetting) && !draft?.values.dual_stt_enabled);
+      field.disabled = locked || (['secondary_language', 'secondary_stt_engine', 'secondary_stt_model'].includes(field.dataset.detectorSetting) && !draft?.values.dual_stt_enabled);
     }
     for (const field of root.querySelectorAll('[data-freepi-consent],[data-freepi-role-ack]')) field.disabled = locked;
     for(const field of root.querySelectorAll('[data-schedule-field],[data-schedule-add],[data-schedule-remove],[data-schedule-reset],[data-shortcut-reset]'))field.disabled=locked||(field.hasAttribute('data-schedule-add')&&draft?.values.service_schedule.length>=16);
@@ -134,15 +153,17 @@
   function syncControls() {
     if (!draft) return;
     for (const element of root.querySelectorAll('[data-detector-setting]')) {
-      const value = draft.values[element.dataset.detectorSetting];
+      const key = element.dataset.detectorSetting;
+      const value = key === 'mic_device_key'
+        ? draft.values.mic_device_key || snapshotDeviceKey(draft.values.mic_index)
+        : draft.values[key];
       if (element.type === 'checkbox') element.checked = value;
-      else if (element !== document.activeElement) element.value = element.dataset.detectorSetting === 'confidence' ? String(Number((value * 100).toFixed(4))) : value === null ? 'en' : String(value);
+      else if (element !== document.activeElement) element.value = key === 'confidence' ? String(Number((value * 100).toFixed(4))) : value === null ? 'en' : String(value);
     }
     for (const element of root.querySelectorAll('[data-freepi-consent]')) element.checked = !!(draft.values.onwards_freepi_terms_reviewed && draft.values.onwards_freepi_external_consent);
     for (const element of root.querySelectorAll('[data-freepi-role-ack]')) element.checked = policy.freepiAckComplete(draft.values);
   }
-  function snapshotDeviceKey(id) {
-    const settings = latestSnapshot?.session?.control?.settings;
+  function snapshotDeviceKey(id, settings = latestSnapshot?.session?.control?.settings) {
     return settings?.devices?.find(device => device.id === id)?.stable_id || '';
   }
   function requestDeviceRefresh() {
@@ -188,6 +209,12 @@
       const allowed = policy.providersFor(key === 'language' ? policy.languages[draft.values.language] : draft.values.secondary_language || 'en');
       if (!allowed.includes(draft.values[role])) draft.values[role] = allowed[0];
     }
+    if (key === 'stt_engine' || key === 'secondary_stt_engine') {
+      const modelKey=key==='stt_engine'?'stt_model':'secondary_stt_model';
+      draft.values[modelKey]=draft.values[key]==='deepgram'?(draft.values[modelKey]==='nova-2'?'nova-2':'nova-3'):'auto';
+    }
+    if (key === 'language' && draft.values.language !== 'English' && draft.values.language !== 'Hindi' && draft.values.stt_model === 'nova-2') draft.values.stt_model='nova-3';
+    if (key === 'secondary_language' && !['en','hi'].includes(draft.values.secondary_language) && draft.values.secondary_stt_model === 'nova-2') draft.values.secondary_stt_model='nova-3';
     refresh();
   });
   root.addEventListener('focusin', event => {

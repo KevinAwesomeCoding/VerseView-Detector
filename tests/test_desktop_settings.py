@@ -196,6 +196,33 @@ class SettingsTests(unittest.TestCase):
                 with self.assertRaises(SettingsError):
                     self.settings.save(self.settings.snapshot()['revision'], changes)
 
+    def test_per_stream_deepgram_model_is_validated_and_resets_with_provider(self):
+        values = self.settings.snapshot()['values']
+        selected = validate_changes({'stt_model': 'nova-2', 'dual_stt_enabled':True,
+                                    'secondary_language':'en','secondary_stt_engine':'deepgram',
+                                    'secondary_stt_model': 'nova-3'}, values,
+                                    [{'id': 0, 'stable_id': 'a' * 32}])
+        self.assertEqual(selected['stt_model'], 'nova-2')
+        self.assertEqual(selected['secondary_stt_model'], 'nova-3')
+        changed = validate_changes({'stt_engine': 'sarvam', 'language': 'Malayalam'}, values,
+                                   [{'id': 0, 'stable_id': 'a' * 32}])
+        self.assertEqual(changed['stt_model'], 'auto')
+        multilingual = validate_changes({'language': 'Multi-Language', 'stt_model': 'nova-2'}, values,
+                                        [{'id': 0, 'stable_id': 'a' * 32}])
+        self.assertEqual(multilingual['stt_model'], 'nova-3')
+        with self.assertRaises(SettingsError):
+            validate_changes({'stt_model': 'unreviewed-model'}, values, [{'id': 0, 'stable_id': 'a' * 32}])
+        import vv_streaming_master as engine
+        with patch.object(engine, 'DeepgramProvider', side_effect=lambda config: config):
+            staged = engine.build_stt_provider_for_settings({**values, 'language':'English',
+                'stt_engine':'deepgram','stt_model':'nova-2','dual_stt_enabled':True,
+                'secondary_language':'en','secondary_stt_engine':'deepgram','secondary_stt_model':'nova-3'}, False)
+            secondary = engine.build_stt_provider_for_settings({**values, 'language':'English',
+                'stt_engine':'deepgram','stt_model':'nova-2','dual_stt_enabled':True,
+                'secondary_language':'en','secondary_stt_engine':'deepgram','secondary_stt_model':'nova-3'}, True)
+        self.assertEqual(staged['model'], 'nova-2')
+        self.assertEqual(secondary['model'], 'nova-3')
+
     def test_detection_save_persists_all_switches_and_rolls_back_on_failure(self):
         changes = dict(confidence=.9, manual_confirm=False, verify=False, verse_interrupt=True,
                        spoken_numeral_mode=True, smart_amen=False)

@@ -166,7 +166,8 @@ function decodeSnapshot(value, now = Date.now()) {
   for (const stream of ['primary', 'secondary']) {
     const item = value.config.streams[stream];
     if (!item || typeof item.enabled !== 'boolean') throw new Error('Invalid stream configuration');
-    config.streams[stream] = { language: text(item.language, 24), provider: text(item.provider, 64), enabled: item.enabled };
+    config.streams[stream] = { language: text(item.language, 24), provider: text(item.provider, 64),
+      model: ['nova-3','nova-2'].includes(item.model)?item.model:'', enabled: item.enabled };
     streams[stream] = { state: text(value.streams?.[stream]?.state, 64),
       last_transcript_at: timestamp(value.streams?.[stream]?.last_transcript_at) };
   }

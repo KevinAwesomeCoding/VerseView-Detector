@@ -44,6 +44,23 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(row["translation"], "John 3:16")
         self.assertNotIn("secret", json.dumps(self.snapshot()))
 
+    def test_live_config_update_changes_stream_models_without_exporting_extra_fields(self):
+        self.publisher.emit('config', value={'streams': {
+            'primary': {'language': 'en', 'provider': 'deepgram', 'model': 'nova-3', 'enabled': True},
+            'secondary': {'language': 'en', 'provider': 'deepgram', 'model': 'nova-2', 'enabled': True}},
+            'bible_translation': 'WEB', 'api_key': 'secret', 'settings': {'private': True}})
+        data = self.snapshot()
+        self.assertEqual(data['config']['streams']['secondary'],
+                         {'language': 'en', 'provider': 'deepgram', 'model': 'nova-2', 'enabled': True})
+        self.assertEqual(data['config']['bible_translation'], 'WEB')
+        self.assertNotIn('secret', json.dumps(data))
+        self.assertNotIn('settings', data['config'])
+        self.publisher.emit('config', value={'streams': {'secondary': {
+            'language': 'en', 'provider': 'deepgram', 'model': 'unreviewed-model', 'enabled': True}}})
+        data = self.snapshot()
+        self.assertEqual(data['config']['streams']['secondary']['model'], '')
+        self.assertEqual(data['config']['bible_translation'], 'WEB')
+
     def test_partial_replacement_is_per_stream_and_finals_are_retained(self):
         for role, final in (("primary", True), ("secondary", False), ("primary", False), ("primary", False)):
             self.publisher.emit("transcript", stream=role, text="speech", is_final=final)

@@ -184,6 +184,12 @@
 
   function streamPanel(session, role) {
     const config = session?.config.streams[role];
+    const providerKey=config?.provider||'';
+    const providerLabel=window.settingsPolicy?.providers?.[providerKey]||providerKey||'Provider not reported';
+    const fixedModels={sarvam:'Saaras v3',assemblyai_pro:'Universal-3 Pro',assemblyai_multilingual:'Universal-3 Multilingual',assemblyai:'Provider-selected Universal-3',gcp:'Google Cloud default',local_whisper:'Local Whisper default',gladia:'Gladia default'};
+    const modelLabel=config?.model||fixedModels[providerKey]||'Provider model not reported';
+    const reported=window.settingsPolicy?.providerIsReported?.(config?.language,providerKey)===true;
+    const provenance=reported?'Verified · operator-reported language/provider; model unverified':'Unverified combination';
     const language = config?.language || '';
     const name = languageNames[language] || language || `${role === 'primary' ? 'Primary' : 'Secondary'} speech`;
     const label = language === 'ml' ? 'മലയാളം' : name;
@@ -197,7 +203,7 @@
       starting: 'Starting in detector', transcript_received: 'Transcript received', stopped: 'Stream stopped', error: 'Speech stream ended — check microphone or provider'
     })[streamState] || 'Waiting for status';
     return `<section class="vv-panel vv-stream vv-observed-stream" data-speech-stream="${role}" aria-label="${escape(name)} observed speech">
-      <div class="vv-stream-header"><div><h2 lang="${escape(language || 'und')}">${escape(label)}</h2><p class="vv-stream-provider">${role === 'primary' ? 'Primary' : 'Secondary'} · ${escape(config?.provider || 'Provider not reported')}</p></div><span class="vv-badge">${escape(streamStatus)}</span></div>
+      <div class="vv-stream-header"><div><h2 lang="${escape(language || 'und')}">${escape(label)}</h2><p class="vv-stream-provider">${role === 'primary' ? 'Primary' : 'Secondary'} · ${escape(providerLabel)} · ${escape(modelLabel)} · ${escape(provenance)}</p></div><div class="vv-control-actions"><span class="vv-badge">${escape(streamStatus)}</span><button type="button" class="vv-btn" data-edit-stream="${role}" aria-label="Edit ${role} speech settings">Edit</button></div></div>
       <div class="vv-stream-results ${full ? 'vv-full-transcript' : ''}" ${full ? `data-full-transcript="${role}" tabindex="0" aria-label="${escape(name)} full transcript"` : ''}>${lines.length ? lines.map(row => `<div class="vv-transcript-line ${row.id===active?.transcript_id?'vv-transcript-trigger':''}" data-transcript-id="${escape(row.id)}"><span class="vv-transcript-time">${time(row.timestamp)}</span><p lang="${escape(window.sessionPolicy?.transcript(row,session?.control?.settings?.values?.desktop_transcript_display||'original').language||row.language||'und')}">${row.id===active?.transcript_id?`<mark>${escape(window.sessionPolicy?.transcript(row,session?.control?.settings?.values?.desktop_transcript_display||'original').text||row.text)}</mark>`:escape(window.sessionPolicy?.transcript(row,session?.control?.settings?.values?.desktop_transcript_display||'original').text||row.text)}</p><span class="vv-caption">${escape(window.sessionPolicy?.transcript(row,session?.control?.settings?.values?.desktop_transcript_display||'original').label||'Provider transcription')}${row.id===active?.transcript_id?` · Triggered ${escape(active.reference)}`:''}</span>${session?.control?.settings?.values?.desktop_transcript_display==='translation'&&row.translation?`<details class="vv-caption"><summary>Provider text${row.text_kind==='transliteration'?' (transliteration)':''}</summary><p>${escape(row.text)}</p></details>`:''}${row.translation && row.translation !== row.text && session?.control?.settings?.values?.desktop_transcript_display!=='translation' ? `<details class="vv-caption"><summary>English translation</summary><p lang="en">${escape(row.translation)}</p></details>` : ''}</div>`).join('') : '<p class="vv-observer-empty">No final transcript received.</p>'}</div>
       ${partial ? `<div class="vv-partial"><span class="vv-caption">${partial.text_kind==='transliteration'?'Interim provider transliteration':'Interim provider transcription'}</span><p lang="${escape(partial.language || 'und')}">${escape(partial.text)}</p></div>` : ''}
       ${!lastEvent&&!developer()?'':`<div class="vv-ref-notice">${lastEvent ? `<span><span class="vv-ref-notice-label">${developer()?'Latest reported candidate outcome':lastEvent.outcome==='SUPPRESSED'?'Reference suppressed':'Reference detected'}</span><span class="vv-ref-notice-ref">${escape(lastEvent.reference)}</span></span><span class="vv-badge">${escape(developer()?outcome(lastEvent.outcome):friendly(lastEvent))}</span>` : '<span class="vv-caption">No reference outcome reported for this stream.</span>'}</div>`}
@@ -217,8 +223,9 @@
     const roles=!developer()&&session?.config.streams.secondary.enabled===false?['primary']:['primary','secondary'];
     const transcripts = `<section class="vv-stream-section" aria-label="Observed speech streams"><div class="vv-dual-grid ${roles.length===1?'vv-single-stream':''}">${roles.map(role=>streamPanel(session,role)).join('')}</div></section>`;
     const unknown = session?.transcripts.filter(row => row.stream === 'unknown').slice(-3) || [];
-    if(!developer())return (window.transcriptView?.isFull()?'':consumerOutput(session)+suppressedReview(snapshot))+(window.transcriptView?.controls(session)||'')+transcripts+(window.verseTools?.live(snapshot)||'')+controlPanel(snapshot)+window.detectorSettings.render(snapshot,'speech')+(window.connectionTools?.live(snapshot)||'');
-    return (window.transcriptView?.isFull()?'':output(session))+(window.transcriptView?.controls(session)||'')+transcripts+(window.verseTools?.live(snapshot)||'')+controlPanel(snapshot)+window.detectorSettings.render(snapshot,'speech')+(window.connectionTools?.live(snapshot)||'')+status(snapshot)
+    const streamActions=session?.config.streams.secondary.enabled===false?'<div class="vv-add-stream"><button type="button" class="vv-btn" data-add-stream>+ Add a second STT engine</button><p class="vv-caption">Choose its language and provider, then save to enable it. The current stream keeps running.</p></div>':'';
+    if(!developer())return (window.transcriptView?.isFull()?'':consumerOutput(session)+suppressedReview(snapshot))+(window.transcriptView?.controls(session)||'')+streamActions+transcripts+(window.verseTools?.live(snapshot)||'')+controlPanel(snapshot)+window.detectorSettings.render(snapshot,'speech')+(window.connectionTools?.live(snapshot)||'');
+    return (window.transcriptView?.isFull()?'':output(session))+(window.transcriptView?.controls(session)||'')+streamActions+transcripts+(window.verseTools?.live(snapshot)||'')+controlPanel(snapshot)+window.detectorSettings.render(snapshot,'speech')+(window.connectionTools?.live(snapshot)||'')+status(snapshot)
       + (unknown.length ? `<section class="vv-panel vv-observer-unknown"><h2>Unattributed speech</h2>${unknown.map(row => `<p>${escape(row.text)}</p>`).join('')}</section>` : '')
       + `<p class="vv-caption vv-observer-note">${session?.host?.managed ? 'The bundled detector owns recognition and delivery. Advanced queue and presentation options are in its private backend settings file.' : 'The detector owns recognition and delivery. Queue and presentation settings remain in its existing window.'}</p>`;
   }
@@ -488,5 +495,17 @@
     button.disabled=true;
     try{await window.verseviewDesktop.operator(snapshot.session.session_id,'set_ask_before_sending',{enabled:!control.ask_before_sending});askNotice='';}
     catch(error){askNotice=error?.message||'Could not change Ask before sending. Try again.';button.disabled=false;root.dispatchEvent(new Event('preview:observer'));}
+  });
+  root.addEventListener('click',event=>{
+    const add=event.target.closest('[data-add-stream]'),edit=event.target.closest('[data-edit-stream]');
+    if(!add&&!edit)return;
+    const role=add?'secondary':edit.dataset.editStream;
+    if(add){
+      const toggle=root.querySelector('[data-detector-setting="dual_stt_enabled"]');
+      if(!toggle||toggle.disabled)return;
+      toggle.checked=true;toggle.dispatchEvent(new Event('input',{bubbles:true}));toggle.dispatchEvent(new Event('change',{bubbles:true}));
+    }
+    const field=root.querySelector(`[data-detector-setting="${role==='secondary'?'secondary_language':'language'}"]`);
+    field?.scrollIntoView({block:'center',behavior:'smooth'});field?.focus();
   });
 })();
