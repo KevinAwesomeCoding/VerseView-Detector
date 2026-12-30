@@ -714,13 +714,13 @@ class VerseViewApp(ctk.CTk):
             # Hindi can use Deepgram (Nova-3) or Sarvam AI — user picks in STT Engine.
             # Multi-Language can only use the Multilingual model.
             if is_ml:
-                new_opts = ["Sarvam AI", "Gladia", "Google Cloud STT", "Local Whisper"]
+                new_opts = ["Sarvam AI", "Gladia", "Google Cloud STT", "Local Whisper", "Azure Speech", "AI4Bharat IndicConformer (local)"]
             elif is_hi:
                 new_opts = ["Deepgram", "Sarvam AI", "Gladia", "Google Cloud STT", "Local Whisper"]
             elif is_multi:
-                new_opts = ["Deepgram", "AssemblyAI (Universal-3 Multilingual)", "Gladia", "Google Cloud STT", "Local Whisper"]
+                new_opts = ["Deepgram", "AssemblyAI (Universal-3 Multilingual)", "Google Cloud STT", "Local Whisper"]
             else:
-                new_opts = ["Deepgram", "AssemblyAI (Universal-3 Pro)", "AssemblyAI (Universal-3 Multilingual)", "Gladia", "Google Cloud STT", "Local Whisper"]
+                new_opts = ["Deepgram", "AssemblyAI (Universal-3 Pro)", "AssemblyAI (Universal-3 Multilingual)", "Gladia", "Google Cloud STT", "Local Whisper", "Azure Speech"]
 
             self.stt_engine_menu.configure(values=new_opts)
             # Reset to the first (default) option for the new language
@@ -739,7 +739,19 @@ class VerseViewApp(ctk.CTk):
             "Gladia",
             "Google Cloud STT",
             "Local Whisper",
+            "Azure Speech",
         ])
+
+        sep_label("Gladia audio processing region")
+        self.gladia_region_var, self.gladia_region_menu = add_option(["EU · eu1", "US · us1"])
+        self.gladia_region_confirmed_var = ctk.BooleanVar(value=False)
+        self.gladia_region_confirmed_cb = ctk.CTkCheckBox(
+            right, text="Confirm this region before sending audio to Gladia",
+            variable=self.gladia_region_confirmed_var)
+        self.gladia_region_confirmed_cb.grid(row=row, column=0, sticky="w", padx=14, pady=(2, 4))
+        row += 1
+        self.gladia_region_menu.configure(
+            command=lambda _: self.gladia_region_confirmed_var.set(False))
 
         # Live-update headers when engine changes
         self.stt_engine_menu.configure(command=lambda _: self._update_log_headers())
@@ -1473,6 +1485,9 @@ class VerseViewApp(ctk.CTk):
             ("Sarvam API Key (Backup / Personal)", "sv_key_backup_entry"),
             ("AssemblyAI Key",            "aai_key_entry"),
             ("Gladia API Key",            "gladia_key_entry"),
+            ("Azure Speech Key",          "azure_key_entry"),
+            ("Azure Speech Region",       "azure_region_entry"),
+            ("AI4Bharat local .nemo Model Path", "ai4bharat_model_entry"),
             ("GCP Credentials Path",      "gcp_path_entry"),
             ("Local Whisper Endpoint",    "whisper_url_entry"),
             ("Discord Webhook URL",       "dc_key_entry"),
@@ -2180,6 +2195,9 @@ class VerseViewApp(ctk.CTk):
             ("sv_key_backup_entry", "sarvam_api_key_backup"),
             ("aai_key_entry",      "assemblyai_api_key"),
             ("gladia_key_entry",   "gladia_api_key"),
+            ("azure_key_entry",    "azure_speech_key"),
+            ("azure_region_entry", "azure_speech_region"),
+            ("ai4bharat_model_entry", "ai4bharat_model_path"),
             ("gcp_path_entry",     "gcp_credentials_path"),
             ("whisper_url_entry",  "local_whisper_endpoint"),
             ("dc_key_entry",       "discord_webhook_url"),
@@ -2191,6 +2209,8 @@ class VerseViewApp(ctk.CTk):
             e.insert(0, s.get(key, ""))
         self.discord_log_include_transcripts_var.set(
             s.get("discord_log_include_transcripts", False) is True)
+        self.gladia_region_var.set("US · us1" if s.get("gladia_region") == "us1" else "EU · eu1")
+        self.gladia_region_confirmed_var.set(s.get("gladia_region_confirmed") is True)
 
         self.sync_url_entry.delete(0, "end")
         self.sync_url_entry.insert(0, s.get("settings_sync_url", ""))
@@ -2322,6 +2342,11 @@ class VerseViewApp(ctk.CTk):
             "sarvam_api_key":             self.sv_key_entry.get(),
             "sarvam_api_key_backup":      self.sv_key_backup_entry.get(),
             "gladia_api_key":             self.gladia_key_entry.get().strip(),
+            "azure_speech_key":           self.azure_key_entry.get().strip(),
+            "azure_speech_region":        self.azure_region_entry.get().strip(),
+            "ai4bharat_model_path":       self.ai4bharat_model_entry.get().strip(),
+            "gladia_region":              "us1" if self.gladia_region_var.get().startswith("US") else "eu1",
+            "gladia_region_confirmed":    self.gladia_region_confirmed_var.get() is True,
             "gcp_credentials_path":       self.gcp_path_entry.get().strip(),
             "local_whisper_endpoint":     self.whisper_url_entry.get().strip(),
             # ── all 3 Discord webhook URLs ──
@@ -2889,6 +2914,10 @@ class VerseViewApp(ctk.CTk):
             return "gcp"
         if "whisper" in label.lower():
             return "local_whisper"
+        if "azure" in label.lower():
+            return "azure"
+        if "ai4bharat" in label.lower():
+            return "ai4bharat"
         return "deepgram"
 
     def _sec_engine_code(self) -> str:
@@ -2904,6 +2933,10 @@ class VerseViewApp(ctk.CTk):
             return "gcp"
         if "whisper" in label.lower():
             return "local_whisper"
+        if "azure" in label.lower():
+            return "azure"
+        if "ai4bharat" in label.lower():
+            return "ai4bharat"
         return "deepgram"
 
 
@@ -3200,9 +3233,15 @@ class VerseViewApp(ctk.CTk):
             if _engine == "gladia":
                 if not s.get("gladia_api_key"):
                     missing.append("Gladia API Key")
+                if s.get("gladia_region_confirmed") is not True:
+                    missing.append("Confirm the Gladia EU or US audio processing region")
             if _engine in ("assemblyai", "assemblyai_pro", "assemblyai_multilingual"):
                 if not s.get("assemblyai_api_key"):
                     missing.append("AssemblyAI API Key")
+            if _engine == "azure" and (not s.get("azure_speech_key") or not s.get("azure_speech_region")):
+                missing.append("Azure Speech key and resource region")
+            if _engine == "ai4bharat" and not os.path.isfile(s.get("ai4bharat_model_path", "")):
+                missing.append("An installed local AI4Bharat .nemo model file")
             if _engine == "gcp":
                 # No hard block: GCP now supports BOTH a service-account key file
                 # AND keyless Application Default Credentials (gcloud ADC /
@@ -3225,8 +3264,14 @@ class VerseViewApp(ctk.CTk):
                     missing.append("Sarvam API Key (required for secondary Malayalam stream)")
                 if _sec_engine == "gladia" and not s.get("gladia_api_key"):
                     missing.append("Gladia API Key (required for secondary stream)")
+                if _sec_engine == "gladia" and s.get("gladia_region_confirmed") is not True:
+                    missing.append("Confirm the Gladia EU or US audio processing region")
                 if _sec_engine in ("assemblyai", "assemblyai_pro", "assemblyai_multilingual") and not s.get("assemblyai_api_key"):
                     missing.append("AssemblyAI API Key (required for secondary stream)")
+                if _sec_engine == "azure" and (not s.get("azure_speech_key") or not s.get("azure_speech_region")):
+                    missing.append("Azure Speech key and resource region (required for secondary stream)")
+                if _sec_engine == "ai4bharat" and not os.path.isfile(s.get("ai4bharat_model_path", "")):
+                    missing.append("An installed local AI4Bharat .nemo model file (required for secondary stream)")
                 if _sec_engine == "gcp":
                     # As above: no hard block — key file OR ADC both work; the
                     # provider surfaces a clear error if neither is available.
@@ -3263,6 +3308,9 @@ class VerseViewApp(ctk.CTk):
                 sarvam_api_key            = s["sarvam_api_key"],
                 sarvam_api_key_backup     = s.get("sarvam_api_key_backup", ""),
                 gladia_api_key            = s.get("gladia_api_key", ""),
+                gladia_region             = s.get("gladia_region", "eu1"),
+                azure_speech_key          = s.get("azure_speech_key", ""),
+                azure_speech_region       = s.get("azure_speech_region", ""),
                 gcp_credentials_path      = cfg.resolve_gcp_credentials_path(s),
                 local_whisper_endpoint    = s.get("local_whisper_endpoint", ""),
                 discord_webhook_url       = s["discord_webhook_url"],

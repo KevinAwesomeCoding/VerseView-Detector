@@ -54,7 +54,7 @@ class Connections:
 
     def run(self, operation, revision, role='verse', review=None, isolated=False):
         raw,_=self.checked(revision)
-        if operation not in ('local_test','local_warm','onwards_test','atem_discover','atem_on','atem_off'): raise ConnectionError('Unsupported connection action.')
+        if operation not in ('local_test','local_warm','onwards_test','ai4bharat_check','atem_discover','atem_on','atem_off'): raise ConnectionError('Unsupported connection action.')
         if role not in ('verse','outline','summary','watcher'): raise ConnectionError('Choose a supported model role.')
         target_config=self.target(raw,role);endpoint=target_config['endpoint'];model=target_config['model']
         if operation.startswith('local') and (not desktop_options.endpoint(endpoint,False) or not model): raise ConnectionError('Save a valid local endpoint and model first.')
@@ -77,6 +77,10 @@ class Connections:
                     message='Local model '+('warmup' if operation=='local_warm' else 'connection test')+(' succeeded.' if ok else ' failed. Check the endpoint, installed model and authentication; no retry was made.')
                 elif operation=='onwards_test':
                     ok,message=self.runtime.engine.test_onwards_provider_connection(raw.get('onwards_provider'),raw)
+                elif operation=='ai4bharat_check':
+                    model_path=raw.get('ai4bharat_model_path','')
+                    if not model_path: raise ConnectionError('Choose a local .nemo model file first.')
+                    ok,message=self.runtime.engine.test_ai4bharat_model(model_path)
                 elif operation=='atem_discover':
                     found=self.runtime.engine._discover_atem_ip();self.discovered=str(ipaddress.IPv4Address(found)) if found else '';ok=bool(found);message='Discovered '+self.discovered+'. Enter this address and save before reviewing a keyer command.' if found else 'No ATEM discovered. Enter its known address or check the network.'
                 else:
@@ -137,6 +141,8 @@ class Connections:
                 if not isinstance(payload,dict) or payload.get('schema')!=1 or payload.get('kind')!='verseview-settings' or not set(payload)<=set(('schema','kind','values','credentials','gcp_credentials')):raise ConnectionError('Choose an exported VerseView settings file.')
                 from desktop_settings import validate_changes,project
                 changes=validate_changes(payload.get('values'),project(raw),self.settings.raw['devices'])
+                relink_model = 'ai4bharat_model_path' in payload.get('values', {})
+                if relink_model: changes['ai4bharat_model_path'] = ''
                 credential=None
                 if include_credentials:
                     from desktop_cloud_settings import CREDENTIALS,validate_cloud
@@ -151,6 +157,8 @@ class Connections:
             # Same atomic store transaction as credential sync, with an explicit validated field allowlist.
             self.store.apply_import(changes,credential,storage_revision)
             self.settings.refresh();self.runtime.has_started=False
-            self.value.update(status='complete',message='Import saved. Existing sessions and unrelated settings were retained. Applies on the next Start.',completed_at=stamp())
+            message='Import saved. Existing sessions and unrelated settings were retained. Applies on the next Start.'
+            if kind=='settings' and relink_model: message+=' Re-select the AI4Bharat model file on this computer.'
+            self.value.update(status='complete',message=message,completed_at=stamp())
         except (ConnectionError,ValueError,TypeError,KeyError):raise ConnectionError('Import was not applied. Check file format, credential scope and settings values.') from None
         finally:path.unlink(missing_ok=True)

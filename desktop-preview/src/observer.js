@@ -186,7 +186,7 @@
     const config = session?.config.streams[role];
     const providerKey=config?.provider||'';
     const providerLabel=window.settingsPolicy?.providers?.[providerKey]||providerKey||'Provider not reported';
-    const fixedModels={sarvam:'Saaras v3',assemblyai_pro:'Universal-3 Pro',assemblyai_multilingual:'Universal-3 Multilingual',assemblyai:'Provider-selected Universal-3',gcp:'Google Cloud default',local_whisper:'Local Whisper default',gladia:'Gladia default'};
+    const fixedModels={sarvam:'Saaras v3',assemblyai_pro:'Universal-3 Pro',assemblyai_multilingual:'Universal-3 Multilingual',assemblyai:'Provider-selected Universal-3',gcp:'Google Cloud default',local_whisper:'Local Whisper default',gladia:'Gladia Solaria-3',azure:'Azure Speech realtime',ai4bharat:'IndicConformer local'};
     const modelLabel=config?.model||fixedModels[providerKey]||'Provider model not reported';
     const reported=window.settingsPolicy?.providerIsReported?.(config?.language,providerKey)===true;
     const provenance=reported?'Verified · operator-reported language/provider; model unverified':'Unverified combination';

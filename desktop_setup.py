@@ -46,8 +46,11 @@ def preview(values, now=None, devices=None):
         if effective.get('stt_engine') not in providers_for(LANGUAGES.get(effective.get('language'))): problem = 'The scheduled primary language/provider combination is unsupported.'
         elif devices is not None and effective.get('mic_index') not in {d['id'] for d in devices}: problem = 'The saved microphone is unavailable. Select an available microphone.'
         for provider in [effective.get('stt_engine')] + ([effective.get('secondary_stt_engine')] if effective.get('dual_stt_enabled') else []):
-            key = {'deepgram':'deepgram_api_key','sarvam':'sarvam_api_key','gladia':'gladia_api_key','assemblyai':'assemblyai_api_key','assemblyai_pro':'assemblyai_api_key','assemblyai_multilingual':'assemblyai_api_key'}.get(provider)
+            key = {'deepgram':'deepgram_api_key','sarvam':'sarvam_api_key','gladia':'gladia_api_key','assemblyai':'assemblyai_api_key','assemblyai_pro':'assemblyai_api_key','assemblyai_multilingual':'assemblyai_api_key','azure':'azure_speech_key'}.get(provider)
             if key and not effective.get(key): problem = problem or 'Speech provider credentials are missing. Review Connections.'
+            if provider == 'gladia' and effective.get('gladia_region_confirmed') is not True: problem = problem or 'Confirm the Gladia EU or US audio processing region before Start.'
+            if provider == 'azure' and not effective.get('azure_speech_region'): problem = problem or 'Set the Azure Speech resource region before Start.'
+            if provider == 'ai4bharat' and not effective.get('ai4bharat_model_path'): problem = problem or 'Choose an installed AI4Bharat .nemo model file before Start.'
         return dict(status='ready', problem=problem, timezone=values.get('schedule_timezone', 'system'),
                     clock=clock.isoformat(timespec='minutes'), selected=selected or '',
                     language=effective.get('language', ''), provider=effective.get('stt_engine', ''),

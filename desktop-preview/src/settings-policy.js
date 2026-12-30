@@ -6,7 +6,7 @@
   const options = typeof module !== 'undefined' && module.exports ? require('./options-policy.js') : root.optionsPolicy;
   const languages = { English: 'en', Malayalam: 'ml', Hindi: 'hi', 'Multi-Language': 'multi' };
   const providers = { deepgram: 'Deepgram', sarvam: 'Sarvam AI', assemblyai_pro: 'AssemblyAI (Universal-3 Pro)',
-    assemblyai_multilingual: 'AssemblyAI (Universal-3 Multilingual)', gladia: 'Gladia', gcp: 'Google Cloud STT', local_whisper: 'Local Whisper' };
+    assemblyai_multilingual: 'AssemblyAI (Universal-3 Multilingual)', gladia: 'Gladia', gcp: 'Google Cloud STT', local_whisper: 'Local Whisper', azure: 'Azure Speech', ai4bharat: 'AI4Bharat IndicConformer (local)' };
   // Operator-reported combinations only; this is provenance, not a benchmark or a credential check.
   const operatorReported = new Set(['en:deepgram', 'ml:gcp', 'ml:sarvam']);
   const bibles = ['KJV', 'WEB', 'ASV', 'NET', 'NLT', 'NIV', 'ESV', 'NASB', 'NKJV', 'AMP', 'CSB', 'MSG', 'OEB', 'WEBBE'];
@@ -20,6 +20,9 @@
   const fields = ['language', 'stt_engine', 'stt_model', 'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine', 'secondary_stt_model', 'mic_index', 'mic_device_key', 'remote_url', 'bible_translation', ...Object.keys(defaults)];
   function providersFor(language) {
     const allowed = ['deepgram', 'gladia', 'gcp', 'local_whisper'];
+    if (language === 'multi') allowed.splice(allowed.indexOf('gladia'), 1);
+    if (['en','ml'].includes(language)) allowed.push('azure');
+    if (language === 'ml') allowed.push('ai4bharat');
     if (['ml', 'hi'].includes(language)) allowed.splice(1, 0, 'sarvam');
     if (language === 'ml') allowed.splice(0, 1);
     if (language === 'en') allowed.splice(1, 0, 'assemblyai_pro', 'assemblyai_multilingual');

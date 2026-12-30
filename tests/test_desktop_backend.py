@@ -311,6 +311,17 @@ class BackendTests(unittest.TestCase):
             runtime.apply_live_settings({'language': 'Hindi'})
         self.assertEqual(request.call_args.args[0], {'primary'})
 
+    def test_local_model_path_changes_reconnect_only_streams_using_that_provider(self):
+        from desktop_backend import EngineRuntime
+        from concurrent.futures import Future
+        active={**settings.DEFAULTS,'deepgram_api_key':'private','dual_stt_enabled':True,
+                'secondary_language':'ml','secondary_stt_engine':'ai4bharat','ai4bharat_model_path':'C:/old/model.nemo'}
+        request=Mock(return_value=Future());runtime=EngineRuntime.__new__(EngineRuntime);runtime.engine=SimpleNamespace(request_stt_restart=request)
+        runtime.settings_lock=threading.RLock();runtime._active_settings=active;runtime.state=Mock(return_value='running');runtime.loop=SimpleNamespace(is_running=lambda:True);runtime._reconnect_pending=False
+        with patch('desktop_backend.start_problem',return_value=''):
+            effect=runtime.apply_live_settings({'ai4bharat_model_path':'C:/new/model.nemo'})
+        self.assertTrue(effect['pending']);self.assertEqual(request.call_args.args[0],{'secondary'})
+
     def test_configuration_preserves_engine_guards_and_credentials(self):
         def configure(language='en', mic_index=0, confidence=.75, manual_confirm=True, verify=True,
                       cooldown=3, dedup_window=60, verse_interrupt=False, deepgram_api_key='',

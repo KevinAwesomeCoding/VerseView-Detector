@@ -53,6 +53,7 @@
       if(!policy.freepiAckComplete(values))return 'Confirm the FreePI data acknowledgment for the selected roles.';
       if (!policy.providersFor(policy.languages[values.language]).includes(values.stt_engine)) return 'Choose a provider supported for the primary language.';
       if (values.dual_stt_enabled && (!values.secondary_language || !policy.providersFor(values.secondary_language).includes(values.secondary_stt_engine))) return 'Choose a supported secondary language and provider.';
+      if ((values.stt_engine === 'gladia' || values.dual_stt_enabled && values.secondary_stt_engine === 'gladia') && values.gladia_region_confirmed !== true) return 'Confirm the Gladia audio processing region before saving or starting.';
       return '';
     } catch { return 'Check the speech and detection settings. Confidence must be 50–100%. Use an HTTP or HTTPS VerseVIEW URL without credentials or query parameters.'; }
   }
@@ -98,7 +99,7 @@
     };
     const modelControl = (key, provider, language) => provider === 'deepgram'
       ? groupedSelect(key, 'Recognition model', [['nova-3','Nova-3'],...(language==='en'||language==='hi'?[['nova-2','Nova-2']]:[])])
-      : `<p class="vv-caption vv-model-status">Recognition model: ${escape(({assemblyai_pro:'Universal-3 Pro',assemblyai_multilingual:'Universal-3 Multilingual',sarvam:'Saaras v3',local_whisper:'Local Whisper default',gcp:'Google Cloud default',gladia:'Gladia default'})[provider]||'Provider default')} · fixed by the current integration${policy.providerIsReported(language,provider)?' · Verified: operator reports this language/provider combination in use':' · Unverified for this language/provider combination'}.</p>`;
+      : `<p class="vv-caption vv-model-status">Recognition model: ${escape(({assemblyai_pro:'Universal-3 Pro',assemblyai_multilingual:'Universal-3 Multilingual',sarvam:'Saaras v3',local_whisper:'Local Whisper default',gcp:'Google Cloud default',gladia:'Gladia Solaria-3',azure:'Azure Speech realtime',ai4bharat:'IndicConformer local'})[provider]||'Provider default')} · fixed by the current integration${policy.providerIsReported(language,provider)?' · Verified: operator reports this language/provider combination in use':' · Unverified for this language/provider combination'}.</p>`;
     const toggle = (key, label, description) => `<label class="vv-detection-option"><span><input type="checkbox" data-detector-setting="${key}" ${values[key] ? 'checked' : ''} ${locked ? 'disabled' : ''}> ${label}</span><span class="vv-caption">${description}</span></label>`;
     const number=(key,label,min,max,step=1)=>`<label>${label}<input type="number" data-detector-setting="${key}" min="${min}" max="${max}" step="${step}" value="${escape(values[key])}" ${locked?'disabled':''}></label>`;
     const text=(key,label,placeholder='')=>`<label>${label}<input type="text" data-detector-setting="${key}" maxlength="240" placeholder="${escape(placeholder)}" value="${escape(values[key] ?? '')}" ${locked?'disabled':''}></label>`;
@@ -122,11 +123,14 @@
         ${select('bible_translation', 'Bible translation', policy.bibles.map(value => [value, value]))}` : ''}
         ${speech ? `${groupedSelect('language', 'Primary language',languageItems,false,name=>testedLanguage('primary',name))}
         ${providerSelect('primary',policy.languages[values.language])}
+        ${values.stt_engine==='azure'||values.dual_stt_enabled&&values.secondary_stt_engine==='azure'?`<label>Azure Speech resource region<input type="text" maxlength="64" autocomplete="off" data-detector-setting="azure_speech_region" value="${escape(values.azure_speech_region||'')}" ${locked?'disabled':''}><span class="vv-caption">Use the region shown on your Azure Speech resource. English and Malayalam are supported.</span></label>`:''}
+        ${values.stt_engine==='ai4bharat'||values.dual_stt_enabled&&values.secondary_stt_engine==='ai4bharat'?`<label>AI4Bharat local .nemo model path<div class="vv-settings-grid"><input type="text" maxlength="1024" autocomplete="off" data-detector-setting="ai4bharat_model_path" value="${escape(values.ai4bharat_model_path||'')}" ${locked?'disabled':''}><button type="button" class="vv-btn" data-pick-ai4bharat-model ${locked?'disabled':''}>Choose model file</button></div><span class="vv-caption">Malayalam only. Requires a separately installed NeMo ASR environment and the locally downloaded model. No model is downloaded or sent to a service. <a href="https://huggingface.co/ai4bharat/indicconformer_stt_ml_hybrid_ctc_rnnt_large" target="_blank" rel="noreferrer">Model card and access terms</a>.</span></label>`:''}
         ${modelControl('stt_model',values.stt_engine,policy.languages[values.language])}
         <label class="vv-settings-dual"><input type="checkbox" data-detector-setting="dual_stt_enabled" ${values.dual_stt_enabled ? 'checked' : ''} ${locked ? 'disabled' : ''}> Enable a second speech stream</label><span></span>
         ${groupedSelect('secondary_language','Secondary language',['en','ml','hi'].map(code=>[code,Object.keys(policy.languages).find(name=>policy.languages[name]===code)]),!values.dual_stt_enabled,code=>policy.providerIsReported(code,providerKey('secondary')))}
         ${providerSelect('secondary',values.secondary_language||'en')}
         ${values.dual_stt_enabled ? modelControl('secondary_stt_model',values.secondary_stt_engine,values.secondary_language) : ''}` : ''}
+        ${speech&&(values.stt_engine==='gladia'||values.dual_stt_enabled&&values.secondary_stt_engine==='gladia')?`${select('gladia_region','Gladia audio processing region',[['eu1','EU · eu1'],['us1','US · us1']])}<label class="vv-detection-option"><span><input type="checkbox" data-detector-setting="gladia_region_confirmed" ${values.gladia_region_confirmed?'checked':''} ${locked?'disabled':''}> Confirm Gladia will process audio in the ${values.gladia_region==='us1'?'United States':'EU'} region</span><span class="vv-caption">Existing Gladia settings did not identify the V2 region. Review this choice before Start; audio is not automatically moved between regions.</span></label>`:''}
         ${connection ? `<label class="vv-settings-url">VerseVIEW control URL<input type="url" autocomplete="off" spellcheck="false" maxlength="512" data-detector-setting="remote_url" value="${escape(values.remote_url)}" ${locked ? 'disabled' : ''}></label>` : ''}
       </div>${connection ? `<fieldset class="vv-detection-settings"><legend>Detection behavior</legend><p class="vv-caption">Detection switches apply to references detected after saving. Keep the current session active; Stop and panic remain available.</p><div class="vv-settings-grid"><label>Confidence threshold (%)<input type="number" min="50" max="100" step="0.1" data-detector-setting="confidence" value="${escape(Number((values.confidence * 100).toFixed(4)))}" ${locked ? 'disabled' : ''}><span class="vv-caption">Lower-confidence references can ask for approval. This is detection confidence, not microphone volume.</span></label>
       ${toggle('manual_confirm', 'Require manual confirmation', 'Ask before sending low-confidence detections. Clear, high-confidence references may still send automatically. When off, low-confidence detections are suppressed.')}
@@ -204,6 +208,7 @@
     draft.notice = '';
     if (key === 'dual_stt_enabled' && draft.values[key] && !draft.values.secondary_language) draft.values.secondary_language = 'en';
     if (key === 'dual_stt_enabled' && !draft.values[key]) draft.values.secondary_language = null;
+    if (key === 'gladia_region') draft.values.gladia_region_confirmed = false;
     if (key === 'language' || key === 'secondary_language' || key === 'dual_stt_enabled') {
       const role = key === 'language' ? 'stt_engine' : 'secondary_stt_engine';
       const allowed = policy.providersFor(key === 'language' ? policy.languages[draft.values.language] : draft.values.secondary_language || 'en');
@@ -223,6 +228,11 @@
   window.addEventListener?.('focus', requestDeviceRefresh);
   document.addEventListener?.('visibilitychange', () => { if (!document.hidden) requestDeviceRefresh(); });
   root.addEventListener('click', async event => {
+    if(event.target.closest('[data-pick-ai4bharat-model]')){
+      try{const selected=await window.verseviewDesktop.chooseAi4BharatModel();if(selected&&draft){draft.values.ai4bharat_model_path=selected;draft.notice='';refresh();}}
+      catch(error){if(draft)draft.notice=error.message;refresh();}
+      return;
+    }
     if(draft&&!draft.submission){
       const b=event.target.closest('[data-schedule-add],[data-schedule-remove],[data-schedule-reset],[data-shortcut-reset]');
       if(b&&!b.disabled){

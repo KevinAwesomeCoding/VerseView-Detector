@@ -387,12 +387,20 @@ def start_problem(values):
     provider = values.get('stt_engine', 'deepgram')
     key = {'deepgram': 'deepgram_api_key', 'sarvam': 'sarvam_api_key', 'gladia': 'gladia_api_key',
            'assemblyai': 'assemblyai_api_key', 'assemblyai_pro': 'assemblyai_api_key',
-           'assemblyai_multilingual': 'assemblyai_api_key'}.get(provider)
+           'assemblyai_multilingual': 'assemblyai_api_key', 'azure': 'azure_speech_key'}.get(provider)
     if key and not values.get(key):
         return 'Provider credentials are missing. Configure them in the private backend settings file.'
     if values.get('dual_stt_enabled'):
         secondary = {**values, 'dual_stt_enabled': False, 'stt_engine': values.get('secondary_stt_engine', 'deepgram')}
         return start_problem(secondary)
+    if provider == 'gladia' and values.get('gladia_region_confirmed') is not True:
+        return 'Confirm the Gladia EU or US audio processing region in Speech settings before starting.'
+    if provider == 'azure' and not values.get('azure_speech_region'):
+        return 'Set the Azure Speech resource region in Speech settings before starting.'
+    if provider == 'ai4bharat':
+        model_path = values.get('ai4bharat_model_path', '')
+        if not model_path or not __import__('os').path.isfile(model_path):
+            return 'Choose an installed local AI4Bharat .nemo model file before starting.'
     return ''
 
 
@@ -498,13 +506,13 @@ class EngineRuntime:
             shared = {'mic_index', 'mic_device_key', 'rate', 'chunk'}
             primary = {'language', 'stt_engine', 'deepgram_api_key', 'assemblyai_api_key',
                        'stt_model',
-                       'sarvam_api_key', 'sarvam_api_key_backup', 'gladia_api_key',
+                       'sarvam_api_key', 'sarvam_api_key_backup', 'gladia_api_key', 'gladia_region',
                        'gcp_credentials_path', 'aai_turn_cutoff', 'gcp_interim_flush',
                        'malayalam_transliteration'}
             secondary = {'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine',
                          'secondary_stt_model',
                          'deepgram_api_key', 'assemblyai_api_key', 'sarvam_api_key',
-                         'sarvam_api_key_backup', 'gladia_api_key', 'gcp_credentials_path',
+                         'sarvam_api_key_backup', 'gladia_api_key', 'gladia_region', 'gcp_credentials_path',
                          'aai_turn_cutoff', 'gcp_interim_flush', 'malayalam_transliteration'}
             roles = set()
             if set(changes) & shared:
@@ -513,6 +521,12 @@ class EngineRuntime:
                     roles.add('secondary')
             if set(changes) & primary: roles.add('primary')
             if set(changes) & secondary: roles.add('secondary')
+            if 'azure_speech_region' in changes or 'ai4bharat_model_path' in changes:
+                if merged.get('stt_engine') == 'azure' and 'azure_speech_region' in changes: roles.add('primary')
+                if merged.get('stt_engine') == 'ai4bharat' and 'ai4bharat_model_path' in changes: roles.add('primary')
+                if merged.get('dual_stt_enabled'):
+                    if merged.get('secondary_stt_engine') == 'azure' and 'azure_speech_region' in changes: roles.add('secondary')
+                    if merged.get('secondary_stt_engine') == 'ai4bharat' and 'ai4bharat_model_path' in changes: roles.add('secondary')
             if roles:
                 if not hasattr(self, 'loop') or not self.loop or not self.loop.is_running():
                     raise BackendError('The live STT event loop is unavailable; settings were not applied.')

@@ -55,6 +55,14 @@ class SetupTests(unittest.TestCase):
         values.update(smart_schedule=True)
         self.assertIn('unsupported',preview(values,dt.datetime(2026,10,17),[{'id':0}])['problem'])
 
+    def test_preview_checks_gladia_and_azure_regions_before_automatic_start(self):
+        base={**settings.DEFAULTS,'mic_index':0,'language':'Malayalam','stt_engine':'gladia','gladia_api_key':'SYNTHETIC'}
+        self.assertIn('Gladia',preview(base,devices=[{'id':0}])['problem'])
+        self.assertEqual(preview({**base,'gladia_region_confirmed':True},devices=[{'id':0}])['problem'],'')
+        azure={**settings.DEFAULTS,'mic_index':0,'language':'English','stt_engine':'azure','azure_speech_key':'SYNTHETIC'}
+        self.assertIn('region',preview(azure,devices=[{'id':0}])['problem'])
+        self.assertEqual(preview({**azure,'azure_speech_region':'eastus'},devices=[{'id':0}])['problem'],'')
+
     def test_transliteration_provenance_survives_journal_capture_and_export(self):
         with tempfile.TemporaryDirectory() as temp:
             p=Path(temp);publisher=ObserverPublisher(True,p/'Observer');publisher.begin({'streams':{'primary':{'enabled':True,'language':'ml'}}})

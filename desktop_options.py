@@ -18,10 +18,10 @@ KEYS = ('atem_enabled','atem_ip','atem_key_duration','local_whisper_endpoint','l
         'outline_provider','summary_provider','freepi_watcher_data_ack','freepi_outline_data_ack','freepi_summary_data_ack',
         'live_points_llm_enabled','live_points_prompt','llm_enabled','rate','chunk','cooldown','dedup_window',
         'silence_timeout','aai_turn_cutoff','gcp_interim_flush','vv_guild_id',
-        'discord_log_include_transcripts')
+        'discord_log_include_transcripts','gladia_region','gladia_region_confirmed','azure_speech_region','ai4bharat_model_path')
 DEFAULTS = {k: settings.DEFAULTS.get(k, '') for k in KEYS}
 SECRETS = ('local_llm_auth_token','local_llm_extra_headers','mistral_api_key','cerebras_api_key',
-           'onwards_deepseek_api_key','onwards_freepi_api_key','onwards_custom_api_key',
+           'onwards_deepseek_api_key','onwards_freepi_api_key','onwards_custom_api_key','azure_speech_key',
            'discord_webhook_url','discord_log_webhook_url','discord_notes_webhook_url','discord_bot_token')
 BOUNDS = dict(atem_key_duration=(.1,120),local_llm_timeout=(5,180),chunk=(128,65536),cooldown=(.1,120),
               dedup_window=(1,3600),silence_timeout=(1,3600),aai_turn_cutoff=(1,60),gcp_interim_flush=(1,60),
@@ -52,7 +52,10 @@ def valid(key, v):
         return isinstance(v,str) and (not v or valid_endpoint(v))
     if key == 'onwards_model': return isinstance(v,str) and len(v)<=160 and not re.search(r'[\s\x00-\x1f\x7f]',v)
     if key == 'onwards_instructions': return isinstance(v,str) and len(v)<=2000 and '\x00' not in v
-    if key in ('atem_enabled','local_llm_enabled','local_llm_warm_at_start','live_points_llm_enabled','llm_enabled','discord_log_include_transcripts'): return type(v) is bool
+    if key in ('atem_enabled','local_llm_enabled','local_llm_warm_at_start','live_points_llm_enabled','llm_enabled','discord_log_include_transcripts','gladia_region_confirmed'): return type(v) is bool
+    if key == 'gladia_region': return v in ('eu1','us1') if isinstance(v,str) else False
+    if key == 'azure_speech_region': return isinstance(v,str) and len(v)<=64 and (not v or bool(re.fullmatch(r'[a-z0-9-]+',v)))
+    if key == 'ai4bharat_model_path': return isinstance(v,str) and len(v)<=1024 and '\x00' not in v
     if key in BOUNDS:
         integer_fields=('chunk','aai_turn_cutoff','gcp_interim_flush','onwards_timeout','onwards_max_advances','onwards_requests_per_minute','onwards_max_requests')
         return type(v) in (int,float) and math.isfinite(v) and BOUNDS[key][0]<=v<=BOUNDS[key][1] and (key not in integer_fields or type(v) is int)

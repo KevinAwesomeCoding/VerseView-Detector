@@ -44,6 +44,12 @@ class ConnectionsTests(unittest.TestCase):
         self.assertEqual(self.engine.test_onwards_provider_connection.call_args.args[1]['onwards_deepseek_api_key'],'ONWARDS-PRIVATE')
         self.assertNotIn('ONWARDS-PRIVATE',str(self.c.snapshot()))
         self.assertIn('No sermon transcript',self.c.snapshot()['message'])
+    def test_ai4bharat_readiness_check_loads_selected_local_path_only(self):
+        self.values['ai4bharat_model_path']=str(self.root/'indicconformer.nemo');self.path.write_text(json.dumps(self.values))
+        self.engine.test_ai4bharat_model=Mock(return_value=(True,'Local model loaded. No audio was sent.'))
+        self.c.run('ai4bharat_check',self.revision());self.c.worker.join(2)
+        self.engine.test_ai4bharat_model.assert_called_once_with(str(self.root/'indicconformer.nemo'))
+        self.assertEqual(self.c.snapshot()['status'],'complete');self.assertIn('No audio',self.c.snapshot()['message'])
     def test_cancel_discards_late_result_and_busy_work_prevents_overlapping_actions(self):
         entered,release=threading.Event(),threading.Event();self.addCleanup(release.set)
         def probe(**_):entered.set();release.wait(1);return True,'private'
@@ -71,13 +77,15 @@ class ConnectionsTests(unittest.TestCase):
     def test_export_scope_omits_secrets_by_default_and_persists_original_settings(self):
         self.c.prepare_export(self.revision(),False);packet=self.c.snapshot()['export'];data=json.loads((self.root/'Exports'/(packet['id']+'.txt')).read_text(encoding='utf-8'))
         self.assertNotIn('credentials',data);self.assertNotIn('SECRET',json.dumps(data));self.assertFalse(packet['include_credentials'])
+        self.assertEqual(data['values']['gladia_region'],'eu1')
         self.c.prepare_export(self.revision(),True);packet=self.c.snapshot()['export'];data=json.loads((self.root/'Exports'/(packet['id']+'.txt')).read_text(encoding='utf-8'));self.assertEqual(data['credentials']['deepgram_api_key'],'SECRET-ORIGINAL')
         self.assertEqual(json.loads(self.path.read_text(encoding='utf-8')),self.values)
     def test_validated_settings_import_retains_unknown_fields_and_respects_credential_scope(self):
-        view=project(self.values);view.update(cooldown=4.5,local_llm_role_verse='local')
+        view=project(self.values);view.update(cooldown=4.5,local_llm_role_verse='local',gladia_region='us1',gladia_region_confirmed=True,ai4bharat_model_path='C:/old-computer/model.nemo')
         payload=dict(schema=1,kind='verseview-settings',values=view,credentials={'deepgram_api_key':'SECRET-REPLACEMENT','local_llm_auth_token':'SECRET-TOKEN','gladia_api_key':'SECRET-GLADIA'})
         self.c.import_file(self.revision(),self.attachment('settings',json.dumps(payload)),False)
-        result=json.loads(self.path.read_text(encoding='utf-8'));self.assertEqual(result['deepgram_api_key'],'SECRET-ORIGINAL');self.assertEqual(result['cooldown'],4.5);self.assertEqual(result['future'],{'retain':True})
+        result=json.loads(self.path.read_text(encoding='utf-8'));self.assertEqual(result['deepgram_api_key'],'SECRET-ORIGINAL');self.assertEqual(result['cooldown'],4.5);self.assertEqual(result['future'],{'retain':True});self.assertEqual(result['gladia_region'],'us1');self.assertEqual(result['ai4bharat_model_path'],'')
+        self.assertIn('Re-select the AI4Bharat model',self.c.snapshot()['message'])
         self.c.import_file(self.revision(),self.attachment('settings',json.dumps(payload)),True)
         result=json.loads(self.path.read_text(encoding='utf-8'));self.assertEqual(result['deepgram_api_key'],'SECRET-REPLACEMENT');self.assertEqual(result['local_llm_auth_token'],'SECRET-TOKEN');self.assertEqual(result['gladia_api_key'],'SECRET-GLADIA');self.assertNotIn('SECRET',str(self.c.snapshot()))
     def test_invalid_import_and_atomic_save_failure_preserve_settings_and_remove_new_credential(self):

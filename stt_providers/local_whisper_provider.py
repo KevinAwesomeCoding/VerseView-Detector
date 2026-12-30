@@ -88,7 +88,8 @@ class LocalWhisperProvider(STTProvider):
         rate     = int(self.config.get("rate") or 16000)
         chunk    = int(self.config.get("chunk") or 4096)
         tag      = (self.config.get("tag") or "[PRI-WH]")
-        language = (self.config.get("language") or "en").strip()
+        language = self.config.get("language", "en")
+        language = language.strip() if isinstance(language, str) else "en"
 
         if not endpoint:
             logger.error(
@@ -175,7 +176,8 @@ class LocalWhisperProvider(STTProvider):
                         content_type="audio/wav",
                     )
                     # Pass language hint if the server accepts it.
-                    form.add_field("language", language)
+                    if language and language != "multi":
+                        form.add_field("language", language)
 
                     async with session.post(
                         post_url,

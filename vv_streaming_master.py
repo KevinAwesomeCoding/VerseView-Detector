@@ -61,6 +61,8 @@ from stt_providers.sarvam_provider import SarvamProvider
 from stt_providers.gladia_provider import GladiaProvider
 from stt_providers.google_cloud_provider import GoogleCloudProvider
 from stt_providers.local_whisper_provider import LocalWhisperProvider
+from stt_providers.azure_provider import AzureSpeechProvider
+from stt_providers.ai4bharat_provider import AI4BharatProvider
 
 def fetch_chapter_verses(book: str, chapter: str) -> list:
     """GUI-callable: returns [{num, text}] for the current translation."""
@@ -1558,6 +1560,10 @@ SARVAM_API_KEY_BACKUP = ""        # backup/personal key — used after primary h
 _sarvam_using_backup  = False     # per-session flag: True once we fall back to the backup key
 ASSEMBLYAI_API_KEY    = ""
 GLADIA_API_KEY        = ""
+GLADIA_REGION         = "eu1"
+AZURE_SPEECH_KEY      = ""
+AZURE_SPEECH_REGION   = ""
+AI4BHARAT_MODEL_PATH  = ""
 GCP_CREDENTIALS_PATH  = ""
 LOCAL_WHISPER_ENDPOINT = ""
 STT_ENGINE            = "deepgram"   # "deepgram" | "assemblyai"
@@ -3175,7 +3181,7 @@ def configure(
     bible_translation="kjv", deepgram_api_key="",
     groq_api_key="", gemini_api_key="", cerebras_api_key="",
     mistral_api_key="", sarvam_api_key="", sarvam_api_key_backup="",
-    gladia_api_key="", gcp_credentials_path="", local_whisper_endpoint="",
+    gladia_api_key="", gladia_region="eu1", azure_speech_key="", azure_speech_region="", ai4bharat_model_path="", gcp_credentials_path="", local_whisper_endpoint="",
     discord_webhook_url="", discord_log_webhook_url="", discord_notes_webhook_url="",
     discord_log_include_transcripts=False,
     confidence=0.75, manual_confirm=True,
@@ -3241,7 +3247,7 @@ def configure(
 ):
     global DEEPGRAM_API_KEY, GROQ_API_KEY, GEMINI_API_KEY, CEREBRAS_API_KEY, MISTRAL_API_KEY, SARVAM_API_KEY
     global SARVAM_API_KEY_BACKUP, _sarvam_using_backup
-    global GLADIA_API_KEY, GCP_CREDENTIALS_PATH, LOCAL_WHISPER_ENDPOINT
+    global GLADIA_API_KEY, GLADIA_REGION, AZURE_SPEECH_KEY, AZURE_SPEECH_REGION, AI4BHARAT_MODEL_PATH, GCP_CREDENTIALS_PATH, LOCAL_WHISPER_ENDPOINT
     global DISCORD_WEBHOOK_URL, DISCORD_LOG_WEBHOOK_URL, DISCORD_NOTES_WEBHOOK_URL
     global DISCORD_LOG_INCLUDE_TRANSCRIPTS
     global USE_SARVAM, DEEPGRAM_LANGUAGE, DEEPGRAM_MODEL, SARVAM_LANGUAGE, PRIMARY_LANGUAGE
@@ -3377,6 +3383,10 @@ def configure(
     # this to True (via _mark_sarvam_backup_active) only after a quota error.
     _sarvam_using_backup = False
     GLADIA_API_KEY   = gladia_api_key
+    GLADIA_REGION    = gladia_region if gladia_region in ("eu1", "us1") else "eu1"
+    AZURE_SPEECH_KEY = azure_speech_key
+    AZURE_SPEECH_REGION = azure_speech_region
+    AI4BHARAT_MODEL_PATH = ai4bharat_model_path
     GCP_CREDENTIALS_PATH = gcp_credentials_path
     LOCAL_WHISPER_ENDPOINT = local_whisper_endpoint
     ASSEMBLYAI_API_KEY = assemblyai_api_key
@@ -8984,7 +8994,7 @@ def install_live_stt_settings(values):
     global SECONDARY_LANGUAGE, SECONDARY_STT_ENGINE, SECONDARY_PARSER, SECONDARY_USE_SARVAM
     global SECONDARY_DEEPGRAM_LANGUAGE, SECONDARY_DEEPGRAM_MODEL, DUAL_STT_ENABLED
     global DEEPGRAM_API_KEY, SARVAM_API_KEY, SARVAM_API_KEY_BACKUP, ASSEMBLYAI_API_KEY
-    global GLADIA_API_KEY, GCP_CREDENTIALS_PATH, MALAYALAM_TRANSLITERATION
+    global GLADIA_API_KEY, GLADIA_REGION, AZURE_SPEECH_KEY, AZURE_SPEECH_REGION, AI4BHARAT_MODEL_PATH, GCP_CREDENTIALS_PATH, MALAYALAM_TRANSLITERATION
     global AAI_TURN_CUTOFF_SEC, GCP_INTERIM_FLUSH_SEC
     MIC_INDEX, RATE, CHUNK = values.get('mic_index', MIC_INDEX), values.get('rate', RATE), values.get('chunk', CHUNK)
     DEEPGRAM_API_KEY = values.get('deepgram_api_key', DEEPGRAM_API_KEY)
@@ -8992,6 +9002,10 @@ def install_live_stt_settings(values):
     SARVAM_API_KEY_BACKUP = values.get('sarvam_api_key_backup', SARVAM_API_KEY_BACKUP)
     ASSEMBLYAI_API_KEY = values.get('assemblyai_api_key', ASSEMBLYAI_API_KEY)
     GLADIA_API_KEY = values.get('gladia_api_key', GLADIA_API_KEY)
+    GLADIA_REGION = values.get('gladia_region', GLADIA_REGION)
+    AZURE_SPEECH_KEY = values.get('azure_speech_key', AZURE_SPEECH_KEY)
+    AZURE_SPEECH_REGION = values.get('azure_speech_region', AZURE_SPEECH_REGION)
+    AI4BHARAT_MODEL_PATH = values.get('ai4bharat_model_path', AI4BHARAT_MODEL_PATH)
     GCP_CREDENTIALS_PATH = values.get('gcp_credentials_path', GCP_CREDENTIALS_PATH)
     MALAYALAM_TRANSLITERATION = bool(values.get('malayalam_transliteration', MALAYALAM_TRANSLITERATION))
     AAI_TURN_CUTOFF_SEC = max(3, min(11, int(values.get('aai_turn_cutoff', AAI_TURN_CUTOFF_SEC))))
@@ -9314,9 +9328,11 @@ def build_stt_provider(engine_name: str, controller, is_secondary: bool = False)
         })
 
     if engine_name == "gladia":
+        language = (SECONDARY_LANGUAGE if is_secondary else PRIMARY_LANGUAGE) or "en"
         return GladiaProvider({
             "api_key":  GLADIA_API_KEY,
-            "language": SECONDARY_DEEPGRAM_LANGUAGE if is_secondary else DEEPGRAM_LANGUAGE,
+            "language": language,
+            "region": GLADIA_REGION,
             "rate":     RATE,
             "chunk":    CHUNK,
             "tag":      tag,
@@ -9347,14 +9363,24 @@ def build_stt_provider(engine_name: str, controller, is_secondary: bool = False)
 
     if engine_name == "local_whisper":
         from whisper_server_manager import ensure_whisper_server
-        lang = SECONDARY_DEEPGRAM_LANGUAGE if is_secondary else DEEPGRAM_LANGUAGE
+        lang = (SECONDARY_LANGUAGE if is_secondary else PRIMARY_LANGUAGE) or "en"
         endpoint = ensure_whisper_server(language=lang)
         return LocalWhisperProvider({
             "endpoint": endpoint,
+            "language": "" if lang == "multi" else lang,
             "rate":     RATE,
             "chunk":    CHUNK,
             "tag":      tag,
         })
+
+    if engine_name == "azure":
+        language = (SECONDARY_LANGUAGE if is_secondary else PRIMARY_LANGUAGE) or "en"
+        return AzureSpeechProvider({"api_key": AZURE_SPEECH_KEY, "region": AZURE_SPEECH_REGION,
+                                    "language": language, "rate": RATE, "chunk": CHUNK, "tag": tag})
+    if engine_name == "ai4bharat":
+        language = (SECONDARY_LANGUAGE if is_secondary else PRIMARY_LANGUAGE) or "en"
+        return AI4BharatProvider({"model_path": AI4BHARAT_MODEL_PATH, "language": language,
+                                  "rate": RATE, "chunk": CHUNK, "tag": tag})
 
     logger.error(f"❌ Unsupported STT engine '{engine_name}' — no provider built. "
                  "Check engine setting in Advanced Settings.")
@@ -9386,7 +9412,8 @@ def build_stt_provider_for_settings(values: dict, is_secondary: bool = False):
             'transliteration': values.get('malayalam_transliteration') is True and language == 'ml',
             'rate': rate, 'chunk': chunk, 'tag': tag, 'drop_fn': _drop_if_degenerate})
     if engine_name == 'gladia':
-        return GladiaProvider({'api_key': values.get('gladia_api_key', ''), 'language': 'en' if language == 'ml' else language,
+        return GladiaProvider({'api_key': values.get('gladia_api_key', ''), 'language': language,
+                               'region': values.get('gladia_region', 'eu1'),
                                'rate': rate, 'chunk': chunk, 'tag': tag})
     if engine_name == 'gcp':
         gcfg = _gcp_language_config(language)
@@ -9396,9 +9423,25 @@ def build_stt_provider_for_settings(values: dict, is_secondary: bool = False):
             'interim_flush_sec': values.get('gcp_interim_flush', GCP_INTERIM_FLUSH_SEC) if language == 'ml' else 0})
     if engine_name == 'local_whisper':
         from whisper_server_manager import ensure_whisper_server
-        endpoint = ensure_whisper_server(language='en' if language == 'ml' else language)
-        return LocalWhisperProvider({'endpoint': endpoint, 'rate': rate, 'chunk': chunk, 'tag': tag})
+        endpoint = ensure_whisper_server(language=language)
+        return LocalWhisperProvider({'endpoint': endpoint, 'language': '' if language == 'multi' else language,
+                                     'rate': rate, 'chunk': chunk, 'tag': tag})
+    if engine_name == 'azure':
+        return AzureSpeechProvider({'api_key': values.get('azure_speech_key', ''),
+            'region': values.get('azure_speech_region', ''), 'language': language,
+            'rate': rate, 'chunk': chunk, 'tag': tag})
+    if engine_name == 'ai4bharat':
+        return AI4BharatProvider({'model_path': values.get('ai4bharat_model_path', ''),
+            'language': language, 'rate': rate, 'chunk': chunk, 'tag': tag})
     raise ValueError(f'Unsupported STT provider: {engine_name}')
+
+
+def test_ai4bharat_model(model_path):
+    """Load an explicitly selected local NeMo artifact without downloading."""
+    from stt_providers.ai4bharat_provider import load_local_model
+    model = load_local_model(model_path)
+    del model
+    return True, 'Local AI4Bharat NeMo model loaded successfully on CPU. No audio was captured or sent.'
 
 
 

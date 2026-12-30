@@ -14,7 +14,7 @@ LANGUAGES = {'English': 'en', 'Malayalam': 'ml', 'Hindi': 'hi', 'Multi-Language'
 PROVIDERS = {'deepgram': 'Deepgram', 'sarvam': 'Sarvam AI',
              'assemblyai_pro': 'AssemblyAI (Universal-3 Pro)',
              'assemblyai_multilingual': 'AssemblyAI (Universal-3 Multilingual)',
-             'gladia': 'Gladia', 'gcp': 'Google Cloud STT', 'local_whisper': 'Local Whisper'}
+             'gladia': 'Gladia', 'gcp': 'Google Cloud STT', 'local_whisper': 'Local Whisper', 'azure': 'Azure Speech', 'ai4bharat': 'AI4Bharat IndicConformer (local)'}
 DEEPGRAM_MODELS = {'nova-3', 'nova-2'}
 
 def models_for(provider, language):
@@ -122,6 +122,9 @@ def apply_live_patch(engine, changes):
 
 def providers_for(language):
     allowed = ['deepgram', 'gladia', 'gcp', 'local_whisper']
+    if language == 'multi': allowed.remove('gladia')
+    if language in ('en', 'ml'): allowed.append('azure')
+    if language == 'ml': allowed.append('ai4bharat')
     if language in ('ml', 'hi'):
         allowed.insert(1, 'sarvam')
     if language == 'ml':
@@ -207,6 +210,9 @@ def validate_changes(changes, current, devices):
         raise SettingsError('Choose a supported secondary provider.')
     if result['dual_stt_enabled'] and (not result['secondary_language'] or result['secondary_stt_engine'] not in providers_for(result['secondary_language'])):
         raise SettingsError('Choose a supported secondary language and provider combination.')
+    if (result['stt_engine'] == 'gladia' or
+            result['dual_stt_enabled'] and result['secondary_stt_engine'] == 'gladia') and result.get('gladia_region_confirmed') is not True:
+        raise SettingsError('Confirm whether Gladia will process audio in the EU or US region before starting.')
     for model_key, provider_key in (('stt_model', 'stt_engine'), ('secondary_stt_model', 'secondary_stt_engine')):
         model = result.get(model_key, 'auto')
         language = LANGUAGES.get(result.get('language'), '') if provider_key == 'stt_engine' else result.get('secondary_language')
@@ -399,6 +405,9 @@ class GuiSettings:
         gui.lang_var.set(values['language'])
         gui.stt_engine_var.set(PROVIDERS[values['stt_engine']])
         gui.stt_engine_menu.configure(values=[PROVIDERS[key] for key in providers_for(LANGUAGES[values['language']])])
+        if hasattr(gui, 'gladia_region_var'):
+            gui.gladia_region_var.set('US · us1' if values.get('gladia_region') == 'us1' else 'EU · eu1')
+            gui.gladia_region_confirmed_var.set(values.get('gladia_region_confirmed') is True)
         gui.dual_stt_var.set(values['dual_stt_enabled'])
         if values['secondary_language']:
             gui.sec_lang_var.set(next(name for name, code in LANGUAGES.items() if code == values['secondary_language']))
@@ -464,13 +473,13 @@ class GuiSettings:
                 shared = {'mic_index', 'mic_device_key', 'rate', 'chunk'}
                 primary = {'language', 'stt_engine', 'deepgram_api_key', 'assemblyai_api_key',
                            'stt_model',
-                           'sarvam_api_key', 'sarvam_api_key_backup', 'gladia_api_key',
+                           'sarvam_api_key', 'sarvam_api_key_backup', 'gladia_api_key', 'gladia_region',
                            'gcp_credentials_path', 'aai_turn_cutoff', 'gcp_interim_flush',
                            'malayalam_transliteration'}
                 secondary = {'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine',
                              'secondary_stt_model',
                              'deepgram_api_key', 'assemblyai_api_key', 'sarvam_api_key',
-                             'sarvam_api_key_backup', 'gladia_api_key', 'gcp_credentials_path',
+                             'sarvam_api_key_backup', 'gladia_api_key', 'gladia_region', 'gcp_credentials_path',
                              'aai_turn_cutoff', 'gcp_interim_flush', 'malayalam_transliteration'}
                 roles = set()
                 if set(changes) & shared:
@@ -479,6 +488,12 @@ class GuiSettings:
                         roles.add('secondary')
                 if set(changes) & primary: roles.add('primary')
                 if set(changes) & secondary: roles.add('secondary')
+                if 'azure_speech_region' in changes or 'ai4bharat_model_path' in changes:
+                    if merged_active.get('stt_engine') == 'azure' and 'azure_speech_region' in changes: roles.add('primary')
+                    if merged_active.get('stt_engine') == 'ai4bharat' and 'ai4bharat_model_path' in changes: roles.add('primary')
+                    if merged_active.get('dual_stt_enabled'):
+                        if merged_active.get('secondary_stt_engine') == 'azure' and 'azure_speech_region' in changes: roles.add('secondary')
+                        if merged_active.get('secondary_stt_engine') == 'ai4bharat' and 'ai4bharat_model_path' in changes: roles.add('secondary')
                 if roles:
                     from desktop_backend import start_problem
                     problem = start_problem(merged_active)
