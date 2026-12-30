@@ -4794,6 +4794,20 @@ def _fetch_next_onwards(controller=None):
     generation = _onwards_generation
     if not onwards_active:
         return
+    # The semantic continuation target must stay within the accepted chapter.
+    # Bible metadata is KJV-derived, so unknown chapter sizes retain the existing
+    # fetch path rather than guessing a boundary for another translation.
+    from bible_metadata import verse_count
+    chapter_size = verse_count(onwards_book, onwards_chapter)
+    if chapter_size is not None and onwards_verse >= chapter_size:
+        _session_decision(
+            'onwards', 'LIMIT_REACHED', 'Reached the known chapter boundary; continuation stopped',
+            ref=f'{onwards_book} {onwards_chapter}:{onwards_verse}',
+            next_reference=f'{onwards_book} {onwards_chapter}:{onwards_verse + 1}',
+            chapter_verse_count=chapter_size,
+        )
+        _stop_onwards()
+        return
     next_v = onwards_verse + 1
     ref    = f"{onwards_book} {onwards_chapter}:{next_v}"
     text   = fetch_verse_text(ref)
@@ -4810,10 +4824,26 @@ def _fetch_next_onwards(controller=None):
         _stop_onwards()
 
 
-def _start_onwards(book, chapter, verse, *, reset_budget=False, controller=None):
+class _OnwardsProviderNotReady(RuntimeError):
+    """A local readiness gate prevented any continuation-provider dispatch."""
+
+
+def _release_onwards_request_reservation(generation, request_stamp):
+    """Return a reserved slot when a pre-dispatch readiness check closes."""
+    global _onwards_total_requests, _onwards_request_times
+    if generation != _onwards_generation:
+        return
+    with _onwards_lock:
+        try:
+            _onwards_request_times.remove(request_stamp)
+        except ValueError:
+            return
+        _onwards_total_requests = max(0, _onwards_total_requests - 1)
+
+
+def _start_onwards(book, chapter, verse, *, controller=None):
     global onwards_active, onwards_book, onwards_chapter, onwards_verse, _onwards_generation
     global onwards_target_ref, onwards_target_text, onwards_trigger
-    global _onwards_accepted_count, _onwards_total_requests, _onwards_request_times
     if ONWARDS_MODE == 'off' or not str(verse).isdigit() or int(verse) < 1:
         _session_decision('onwards', 'SUPPRESSED', 'Mode is off or reference has no verse', ref=f'{book} {chapter}:{verse}')
         return False
@@ -4825,10 +4855,6 @@ def _start_onwards(book, chapter, verse, *, reset_budget=False, controller=None)
         onwards_chapter = chapter
         onwards_verse   = int(verse)
         onwards_target_ref = onwards_target_text = onwards_trigger = None
-        if reset_budget:
-            _onwards_accepted_count = 0
-            _onwards_total_requests = 0
-            _onwards_request_times = []
     _session_decision('onwards', 'STARTED', 'Monitoring from accepted verse', ref=f'{book} {chapter}:{verse}', mode=ONWARDS_MODE)
     _reset_onwards_timer()
     logger.info(f"▶️ ONWARDS mode started from {book} {chapter}:{verse}")
@@ -4868,13 +4894,14 @@ def _drain_onwards_pending(controller):
     _check_onwards_advance('', controller, stream=stream)
 
 
-def _onwards_model_result(current_ref, current_text, next_ref, next_text, excerpt):
+def _onwards_model_result(current_ref, current_text, next_ref, next_text, excerpt, *, stream=None):
     """Return strict structured evidence from the selected continuation route."""
     import onwards_ai
     provider = ONWARDS_PROVIDER
     if provider == 'freepi':
         if not _onwards_freepi_ready():
-            raise RuntimeError('Freepi unavailable: this sermon session needs an eligible, consented synthetic readiness check.')
+            raise _OnwardsProviderNotReady(
+                'Freepi readiness changed before dispatch; no transcript excerpt was sent.')
         base, key, model = 'https://inference.freepi.ai/v1', ONWARDS_FREEPI_API_KEY, ONWARDS_MODEL or 'deepseek-v4.1-flash'
     elif provider == 'deepseek':
         base, key, model = 'https://api.deepseek.com', ONWARDS_DEEPSEEK_API_KEY, ONWARDS_MODEL or 'deepseek-flash'
@@ -4891,6 +4918,9 @@ def _onwards_model_result(current_ref, current_text, next_ref, next_text, excerp
                 local = _local_client_for('verse')
                 if local is None:
                     raise RuntimeError('Selected local continuation model is unavailable.')
+                _model_decision_event('REQUESTED', 'Dispatching continuation classification',
+                                      stream=stream, reference=current_ref, next_reference=next_ref,
+                                      provider='local', model=local.model, excerpt_chars=len(excerpt))
                 response = local.chat.completions.create(model=local.model, messages=messages,
                                                          temperature=0, max_tokens=180,
                                                          timeout=ONWARDS_TIMEOUT)
@@ -4898,10 +4928,17 @@ def _onwards_model_result(current_ref, current_text, next_ref, next_text, excerp
                 client = clients.get(provider)
                 if client is None:
                     raise RuntimeError(f'Selected {provider} continuation route is unavailable; no fallback was used.')
+                _model_decision_event('REQUESTED', 'Dispatching continuation classification',
+                                      stream=stream, reference=current_ref, next_reference=next_ref,
+                                      provider=provider, model=model, excerpt_chars=len(excerpt))
                 response = client.chat.completions.create(model=model, messages=messages,
                                                           temperature=0, max_tokens=180,
                                                           timeout=ONWARDS_TIMEOUT)
         else:
+            route_provider, route_model = _onwards_route_identity()
+            _model_decision_event('REQUESTED', 'Dispatching continuation classification',
+                                  stream=stream, reference=current_ref, next_reference=next_ref,
+                                  provider=route_provider, model=route_model, excerpt_chars=len(excerpt))
             response = _role_completion('verse', messages, groq_client or cerebras_client,
                                         GROQ_VERSE_MODEL if groq_client else 'qwen-3.8-27b',
                                         temperature=0, max_tokens=180,
@@ -4911,7 +4948,11 @@ def _onwards_model_result(current_ref, current_text, next_ref, next_text, excerp
     messages = onwards_ai.build_progress_messages(current_ref, current_text, next_ref, next_text,
                                                   excerpt, ONWARDS_INSTRUCTIONS)
     if provider == 'freepi' and not _onwards_freepi_ready():
-        raise RuntimeError('Freepi readiness changed before the request; no excerpt was sent.')
+        raise _OnwardsProviderNotReady(
+            'Freepi readiness changed before dispatch; no transcript excerpt was sent.')
+    _model_decision_event('REQUESTED', 'Dispatching continuation classification',
+                          stream=stream, reference=current_ref, next_reference=next_ref,
+                          provider=provider, model=model, excerpt_chars=len(excerpt))
     try:
         raw = onwards_ai.openai_completion(base, key, model, messages, ONWARDS_TIMEOUT)
     except Exception:
@@ -5037,8 +5078,7 @@ def _on_verse_accepted(ref, source, stream, controller):
         return
     _onwards_stream_offsets = {'primary': len(full_sermon_transcript),
                                'secondary': len(full_sermon_transcript_secondary)}
-    _onwards_accepted_count = 0
-    _start_onwards(parts[0], chapter, verse, reset_budget=True, controller=controller)
+    _start_onwards(parts[0], chapter, verse, controller=controller)
 
 def _check_onwards_advance(text, controller, stream=None, *, release_fallback=False) -> bool:
     global onwards_verse, _onwards_semantic_in_flight, _onwards_last_excerpt, _onwards_last_check_time
@@ -5086,6 +5126,14 @@ def _check_onwards_advance(text, controller, stream=None, *, release_fallback=Fa
     excerpt = _onwards_stream_excerpt(stream)
     if not excerpt or excerpt == _onwards_last_excerpt:
         return False
+    if ONWARDS_PROVIDER == 'freepi' and not _onwards_freepi_ready():
+        _model_decision_event('SKIPPED',
+                              'Freepi eligibility or session probe is not ready; no model request was dispatched',
+                              stream=stream, reference=f'{onwards_book} {onwards_chapter}:{onwards_verse}',
+                              next_reference=onwards_target_ref, provider='freepi',
+                              model=ONWARDS_MODEL or 'deepseek-v4.1-flash',
+                              excerpt_chars=len(excerpt))
+        return False
     with _onwards_lock:
         if _onwards_total_requests >= ONWARDS_MAX_REQUESTS or _onwards_accepted_count >= ONWARDS_MAX_ADVANCES:
             _session_decision('onwards', 'LIMIT_REACHED', 'Session continuation limit reached',
@@ -5103,22 +5151,31 @@ def _check_onwards_advance(text, controller, stream=None, *, release_fallback=Fa
         _onwards_semantic_in_flight = True
         _onwards_last_excerpt = excerpt
         _onwards_last_check_time = now
-        _onwards_request_times.append(now)
+        request_stamp = now
+        _onwards_request_times.append(request_stamp)
         _onwards_total_requests += 1
     def task():
         global onwards_verse, onwards_target_ref, onwards_target_text
         global _onwards_semantic_in_flight, _onwards_last_excerpt
         try:
+            if generation != _onwards_generation or not onwards_active:
+                return
+            if ONWARDS_PROVIDER == 'freepi' and not _onwards_freepi_ready():
+                _release_onwards_request_reservation(generation, request_stamp)
+                _model_decision_event('SKIPPED',
+                                      'Freepi readiness changed before dispatch; no model request was sent',
+                                      stream=stream, reference=current_ref, next_reference=next_ref,
+                                      provider='freepi', model=ONWARDS_MODEL or 'deepseek-v4.1-flash',
+                                      excerpt_chars=len(excerpt))
+                return
             current_text = fetch_verse_text(current_ref)
             if not current_text:
                 _delivery_event(uuid.uuid4().hex[:12], current_ref, 'ONWARDS', stream,
                                 'fetch', 'ERROR', 'Current comparison verse unavailable')
                 return
             route_provider, route_model = _onwards_route_identity()
-            _model_decision_event('REQUESTED', 'Comparing fresh speech with current and next verse',
-                                  stream=stream, reference=current_ref, next_reference=next_ref,
-                                  provider=route_provider, model=route_model, excerpt_chars=len(excerpt))
-            result = _onwards_model_result(current_ref, current_text, next_ref, next_text, excerpt)
+            result = _onwards_model_result(current_ref, current_text, next_ref, next_text, excerpt,
+                                           stream=stream)
             decision = result.get('decision') if result else 'UNCERTAIN'
             _model_decision_event('RESULT', 'Structured continuation classification completed',
                                   stream=stream, reference=current_ref, next_reference=next_ref,
@@ -5145,6 +5202,12 @@ def _check_onwards_advance(text, controller, stream=None, *, release_fallback=Fa
                     return
             deliver_verse(next_ref, controller, bypass_cooldown=True, confidence=result['confidence'],
                           source='ONWARDS', stream=stream, expected_epoch=delivery_epoch)
+        except _OnwardsProviderNotReady as exc:
+            _release_onwards_request_reservation(generation, request_stamp)
+            _model_decision_event('SKIPPED', str(exc), stream=stream,
+                                  reference=current_ref, next_reference=next_ref,
+                                  provider='freepi', model=ONWARDS_MODEL or 'deepseek-v4.1-flash',
+                                  excerpt_chars=len(excerpt))
         except Exception as exc:
             _delivery_event(uuid.uuid4().hex[:12], current_ref, 'ONWARDS', stream,
                             'onwards_worker', 'ERROR', 'Onwards worker failed', error_type=type(exc).__name__)
@@ -7075,7 +7138,7 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                         )
                         bk = current_book
                         ch = current_chapter
-                _start_onwards(bk, ch, vs, reset_budget=True, controller=controller)
+                _start_onwards(bk, ch, vs, controller=controller)
 
     try:
         _apply_book_context_if_mentioned(text)
@@ -8477,7 +8540,7 @@ def trigger_onwards_if_needed_standalone(ref_string: str, original_text: str):
                 if bk != current_book or ch != current_chapter:
                     bk = current_book
                     ch = current_chapter
-            _start_onwards(bk, ch, vs, reset_budget=True, controller=controller)
+            _start_onwards(bk, ch, vs, controller=controller)
 
 
 def _detect_from_translation(english_text: str, controller, *, sarvam_stream=False) -> bool:

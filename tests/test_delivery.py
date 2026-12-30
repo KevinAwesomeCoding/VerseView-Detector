@@ -1504,6 +1504,134 @@ class DeliveryTests(unittest.TestCase):
         finally:
             engine._start_onwards = original
 
+    def test_onwards_auto_restarts_keep_session_request_and_advance_budgets(self):
+        engine.ONWARDS_MODE = 'auto'
+        engine._onwards_total_requests = 23
+        engine._onwards_accepted_count = 7
+        engine._onwards_request_times = [10.0, 20.0]
+        engine.verse_queue.clear()
+        engine._queue_fetching.clear()
+
+        with patch.object(engine, '_reset_onwards_timer'), \
+                patch.object(engine.threading, 'Thread') as worker:
+            self.assertIsNone(engine._on_verse_accepted(
+                'John 3:20', 'PARSER', 'primary', self.ctrl,
+            ))
+
+        self.assertEqual(engine._onwards_total_requests, 23)
+        self.assertEqual(engine._onwards_accepted_count, 7)
+        self.assertEqual(engine._onwards_request_times, [10.0, 20.0])
+        worker.assert_called_once()
+
+    def test_onwards_unready_freepi_is_skipped_without_request_or_budget_charge(self):
+        old_provider = engine.ONWARDS_PROVIDER
+        old_probe = engine.ONWARDS_FREEPI_PROBE_OK
+        self.addCleanup(setattr, engine, 'ONWARDS_PROVIDER', old_provider)
+        self.addCleanup(setattr, engine, 'ONWARDS_FREEPI_PROBE_OK', old_probe)
+        engine.ONWARDS_PROVIDER = 'freepi'
+        engine.ONWARDS_FREEPI_PROBE_OK = False
+        engine.ONWARDS_TRANSCRIPT_PREFERENCE = 'either'
+        engine.ONWARDS_INTERVAL = 1
+        engine.onwards_active = True
+        engine.onwards_book, engine.onwards_chapter, engine.onwards_verse = 'John', '3', 16
+        engine.onwards_target_ref, engine.onwards_target_text = 'John 3:17', 'Next verse text'
+        engine._onwards_generation += 1
+        engine._onwards_stream_offsets = {'primary': 0, 'secondary': 0}
+        engine.full_sermon_transcript = 'fresh synthetic reading words'
+        engine._onwards_last_check_time = 0
+        engine._onwards_last_excerpt = ''
+        engine._onwards_semantic_in_flight = False
+        engine._onwards_total_requests = 3
+        request_time = engine.time.time()
+        engine._onwards_request_times = [request_time - 10, request_time - 20, request_time - 30]
+
+        with patch.object(engine, '_model_decision_event') as model_event, \
+                patch.object(engine, '_onwards_model_result') as model:
+            self.assertFalse(engine._check_onwards_advance(
+                'fresh synthetic reading words', self.ctrl, stream='primary',
+            ))
+
+        model.assert_not_called()
+        self.assertFalse(engine._onwards_semantic_in_flight)
+        self.assertEqual(engine._onwards_total_requests, 3)
+        self.assertEqual(engine._onwards_request_times,
+                         [request_time - 10, request_time - 20, request_time - 30])
+        model_event.assert_called_once()
+        self.assertEqual(model_event.call_args.args[0], 'SKIPPED')
+
+    def test_onwards_readiness_closed_after_reservation_releases_request_slot(self):
+        names = ('ONWARDS_PROVIDER', 'ONWARDS_FREEPI_TERMS_REVIEWED',
+                 'ONWARDS_FREEPI_EXTERNAL_CONSENT', 'ONWARDS_FREEPI_USE_BASIS',
+                 'ONWARDS_FREEPI_AUTHORIZATION_REF', 'ONWARDS_FREEPI_API_KEY',
+                 'ONWARDS_FREEPI_PROBE_OK')
+        old = {name: getattr(engine, name) for name in names}
+        self.addCleanup(lambda: [setattr(engine, name, value) for name, value in old.items()])
+        engine.ONWARDS_PROVIDER = 'freepi'
+        engine.ONWARDS_FREEPI_TERMS_REVIEWED = True
+        engine.ONWARDS_FREEPI_EXTERNAL_CONSENT = True
+        engine.ONWARDS_FREEPI_USE_BASIS = 'personal'
+        engine.ONWARDS_FREEPI_AUTHORIZATION_REF = ''
+        engine.ONWARDS_FREEPI_API_KEY = 'synthetic-test-key'
+        engine.ONWARDS_FREEPI_PROBE_OK = True
+        engine.ONWARDS_TRANSCRIPT_PREFERENCE = 'either'
+        engine.ONWARDS_INTERVAL = 1
+        engine.onwards_active = True
+        engine.onwards_book, engine.onwards_chapter, engine.onwards_verse = 'John', '3', 16
+        engine.onwards_target_ref, engine.onwards_target_text = 'John 3:17', 'Next verse text'
+        engine._onwards_generation += 1
+        engine._onwards_stream_offsets = {'primary': 0, 'secondary': 0}
+        engine.full_sermon_transcript = 'fresh synthetic reading words'
+        engine._onwards_last_check_time = 0
+        engine._onwards_last_excerpt = ''
+        engine._onwards_semantic_in_flight = False
+        engine._onwards_total_requests = 3
+        request_time = engine.time.time()
+        request_times = [request_time - 10, request_time - 20, request_time - 30]
+        engine._onwards_request_times = list(request_times)
+
+        with patch.object(engine, '_model_decision_event') as model_event, \
+                patch.object(engine, '_onwards_model_result',
+                             side_effect=engine._OnwardsProviderNotReady('No dispatch; probe changed')):
+            engine._check_onwards_advance('fresh synthetic reading words', self.ctrl, stream='primary')
+            self.join_workers()
+
+        self.assertEqual(engine._onwards_total_requests, 3)
+        self.assertEqual(engine._onwards_request_times, request_times)
+        self.assertEqual([call.args[0] for call in model_event.call_args_list], ['SKIPPED'])
+
+    def test_onwards_stops_at_known_chapter_end_without_fetching_next_chapter(self):
+        engine.onwards_active = True
+        engine.onwards_book, engine.onwards_chapter, engine.onwards_verse = '1 Kings', '17', 24
+        with patch.object(engine, '_session_decision') as decision, \
+                patch.object(engine, '_stop_onwards') as stop, \
+                patch.object(engine, 'fetch_verse_text') as fetch:
+            engine._fetch_next_onwards(self.ctrl)
+
+        fetch.assert_not_called()
+        stop.assert_called_once_with()
+        self.assertEqual(decision.call_args.args[:2], ('onwards', 'LIMIT_REACHED'))
+        self.assertEqual(decision.call_args.kwargs['ref'], '1 Kings 17:24')
+        self.assertEqual(decision.call_args.kwargs['next_reference'], '1 Kings 17:25')
+
+    def test_onwards_fetches_next_verse_before_known_chapter_end(self):
+        engine.onwards_active = True
+        engine.onwards_book, engine.onwards_chapter, engine.onwards_verse = '1 Kings', '17', 23
+        with patch.object(engine, 'fetch_verse_text', return_value='synthetic next verse text') as fetch, \
+                patch.object(engine, '_drain_onwards_pending'):
+            engine._fetch_next_onwards(self.ctrl)
+
+        fetch.assert_called_once_with('1 Kings 17:24')
+        self.assertEqual(engine.onwards_target_ref, '1 Kings 17:24')
+
+    def test_onwards_unknown_chapter_size_does_not_guess_boundary(self):
+        engine.onwards_active = True
+        engine.onwards_book, engine.onwards_chapter, engine.onwards_verse = 'Unknown Book', '1', 99
+        with patch.object(engine, 'fetch_verse_text', return_value='synthetic next verse text') as fetch, \
+                patch.object(engine, '_drain_onwards_pending'):
+            engine._fetch_next_onwards(self.ctrl)
+
+        fetch.assert_called_once_with('Unknown Book 1:100')
+
     def test_onwards_acceptance_consumes_both_streams_before_next_verse(self):
         engine.onwards_active = True
         engine.onwards_verse = 16
@@ -1616,7 +1744,7 @@ class DeliveryTests(unittest.TestCase):
         engine._onwards_last_check_time=0;engine._onwards_last_excerpt=''
         engine._onwards_semantic_in_flight=False
         called=threading.Event()
-        def classify(*args): called.set();return {'decision':'CURRENT','confidence':.95,'evidence':''}
+        def classify(*args, **kwargs): called.set();return {'decision':'CURRENT','confidence':.95,'evidence':''}
         with patch.object(engine.threading,'Timer',Timer), \
              patch.object(engine,'fetch_verse_text',return_value='Current verse text'), \
              patch.object(engine,'_onwards_model_result',side_effect=classify) as model:
@@ -1669,7 +1797,7 @@ class DeliveryTests(unittest.TestCase):
         engine._onwards_last_check_time = 0
         engine._onwards_last_excerpt = ''
         engine._onwards_semantic_in_flight = False
-        def classify(*args):
+        def classify(*args, **kwargs):
             started.set()
             release.wait(2)
             return {'decision': 'NEXT', 'confidence': .99, 'evidence': 'current fresh words'}
@@ -2624,6 +2752,29 @@ class DeliveryTests(unittest.TestCase):
             self.ctrl.driver.execute_script.assert_not_called()
             engine.send_to_discord.assert_not_called()
             self.assertFalse(self.events('COMMAND_ACCEPTED'))
+        finally:
+            engine.restore_session_snapshot(previous)
+            engine._manual_context_set_time, engine._quarantine_transcript_offset = quarantine
+
+    def test_restored_sermon_anchor_resolves_fresh_malayalam_ordinal(self):
+        previous = engine.get_session_snapshot()
+        quarantine = (engine._manual_context_set_time, engine._quarantine_transcript_offset)
+        try:
+            engine.restore_session_snapshot({
+                'transcript': 'old synthetic commentary mentioning Luke 4:2',
+                'sermon_anchor': {'book': '1 Kings', 'chapter': 17, 'verse': 12},
+                'current_book': '1 Kings', 'current_chapter': 17, 'current_verse': 12,
+            })
+            self.assertEqual(engine._get_contextual_anchor(), ('1 Kings', 17, 12))
+            engine.REQUIRE_VERIFY = False
+            engine.REQUIRE_MANUAL_CONFIRM = False
+            engine.COOLDOWN = 0
+            with patch.object(engine, '_in_system_quarantine', return_value=False):
+                self.assertTrue(engine.detect_verse_hybrid(
+                    'വാക്യം കൂടെ 14 ആം വാക്യം കൂടെ', self.ctrl,
+                    confidence=1.0, parser=engine.parse_ml,
+                ))
+            self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], '1 Kings 17:14')
         finally:
             engine.restore_session_snapshot(previous)
             engine._manual_context_set_time, engine._quarantine_transcript_offset = quarantine
