@@ -77,6 +77,7 @@ normalize_numbers_only = norm_eng
 # Qwen instruct mode keeps the bounded 48-token verse response free of reasoning.
 GROQ_VERSE_MODEL = "qwen/qwen3.8-27b"
 _free_cloud_router = None
+_ai_auto_router = None
 _freepi_gate = None
 _freepi_session_id = ''
 _freepi_config = {}
@@ -87,21 +88,75 @@ FREEPI_OUTLINE_PROVIDER = FREEPI_SUMMARY_PROVIDER = 'inherit'
 
 def _freepi_role_client(role, session_id=None):
     """Build a role-bound client for the current provider session."""
-    if _free_cloud_router or _freepi_gate is None:
+    if _cloud_router_for(role) or _freepi_gate is None:
         return None
     from freepi_client import FreepiClient
     active = session_id or _freepi_session_id
     return FreepiClient(role, active, lambda: dict(_freepi_config), _freepi_gate)
 
 
+def _cloud_router_for(role):
+    if _free_cloud_router:
+        return _free_cloud_router
+    if _ai_auto_router and _ai_auto_router.handles(role):
+        return _ai_auto_router
+    return None
+
+
+def update_ai_auto(config, credentials):
+    """Atomically replace prospective Auto settings without reconfiguring the sermon session."""
+    global _ai_auto_router
+    if _free_cloud_router:
+        raise CloudError('session', 'The Free-only cloud profile is active. Stop before changing its shared routes.')
+    prepared = dict(config or {})
+    prepared['free_profile'] = False
+    prepared['local_only_roles'] = ([role for role in ('verse','outline','summary')
+                                    if _local_llm_active_for(role) and LOCAL_LLM_ON_FAILURE != 'fallback']
+                                   + (['onwards'] if _local_llm_active_for('verse') and LOCAL_LLM_ON_FAILURE != 'fallback' else [])
+                                   + (['watcher'] if WATCHER_PROVIDER == 'local' and LOCAL_LLM_ON_FAILURE != 'fallback' else []))
+    if _ai_auto_router is None:
+        _ai_auto_router = FreeCloudRouter(prepared, dict(credentials),
+            UsageLedger(os.path.join(os.path.dirname(_log_file_path()), 'free-cloud-usage.sqlite3')),
+            local_complete=_auto_local_completion)
+    else:
+        with _ai_auto_router.lock:
+            _ai_auto_router.credentials = dict(credentials)
+            _ai_auto_router.config = prepared
+    if _verse_watcher is not None:
+        primary, _, fallback, _ = _watcher_clients_for_provider(WATCHER_PROVIDER)
+        _verse_watcher.set_clients(primary, fallback)
+        if _verse_watcher._cfg is not None:
+            _verse_watcher._cfg.global_dispatch_gap_sec = (
+                max(10, float(prepared.get('watcher_min_gap', 20)))
+                if _cloud_router_for('watcher') else 0)
+    return True
+
+
+def _auto_local_completion(role, messages, temperature, max_tokens, deadline):
+    local_role = 'verse' if role == 'onwards' else role
+    if not _local_llm_active_for(local_role):
+        raise CloudError('local', f'{role}: local LLM is not enabled for this role.')
+    client = _local_client_for(local_role)
+    if client is None:
+        raise CloudError('local', f'{role}: configured local model is unavailable.')
+    remaining = max(0.1, deadline - time.monotonic())
+    return client.chat.completions.create(model=client.model, messages=messages,
+                                          temperature=temperature, max_tokens=max_tokens,
+                                          timeout=remaining)
+
+
 def free_cloud_status():
-    return _free_cloud_router.snapshot() if _free_cloud_router else {}
+    status = _free_cloud_router.snapshot() if _free_cloud_router else {}
+    if _ai_auto_router:
+        status.update(_ai_auto_router.snapshot())
+    return status
 
 
 def _free_cloud_completion(role, **kwargs):
-    if not _free_cloud_router:
+    router = _cloud_router_for(role)
+    if not router:
         raise CloudError('configuration', 'Free cloud routing is not enabled.')
-    return _free_cloud_router.complete(role, **kwargs)
+    return router.complete(role, **kwargs)
 class _GroqResponse:
     class _Choice:
         class _Msg:
@@ -1920,7 +1975,8 @@ def _log_local_llm_failure(role: str, exc: Exception) -> None:
 
 def _role_completion(role: str, messages: list, cloud_client, cloud_model: str,
                      *, temperature: float = 0.2, max_tokens=None,
-                     local_only_kwargs: dict = None, request_timeout=None):
+                     local_only_kwargs: dict = None, request_timeout=None,
+                     cancellation_check=None):
     """The ONE routing point for a per-role LLM call.
 
     • Role left on "Cloud (default)" → identical to the pre-existing call:
@@ -1939,9 +1995,10 @@ def _role_completion(role: str, messages: list, cloud_client, cloud_model: str,
     Callers are already on daemon threads / executors, so a slow local model
     delays only that background task, never the STT pipeline.
     """
-    if _free_cloud_router:
+    if _cloud_router_for(role):
         return _free_cloud_completion(role, messages=messages, temperature=temperature,
-                                      max_tokens=max_tokens)
+                                      max_tokens=max_tokens, request_timeout=request_timeout,
+                                      cancellation_check=cancellation_check)
     if _local_llm_active_for(role):
         _client = _local_client_for(role)
         try:
@@ -1972,8 +2029,9 @@ def _role_completion(role: str, messages: list, cloud_client, cloud_model: str,
 def _role_has_llm(role: str, *cloud_clients) -> bool:
     """True when `role` can produce a result at all — either it is routed to a
     live local client, or at least one cloud client exists for it."""
-    if _free_cloud_router:
-        return _free_cloud_router.available(role)
+    router = _cloud_router_for(role)
+    if router:
+        return router.available(role)
     if role == 'outline' and FREEPI_OUTLINE_PROVIDER == 'freepi': return FREEPI_OUTLINE_CLIENT is not None
     if role == 'summary' and FREEPI_SUMMARY_PROVIDER == 'freepi': return FREEPI_SUMMARY_CLIENT is not None
     if role == 'watcher' and WATCHER_PROVIDER == 'freepi': return FREEPI_WATCHER_CLIENT is not None
@@ -2356,8 +2414,9 @@ def _watcher_clients_for_provider(provider: str):
     is always a different provider so a single-provider outage still yields a
     result. Unknown/blank → Groq (the fast default). Missing clients just resolve
     to None and the watcher degrades gracefully (skips that attempt)."""
-    if _free_cloud_router:
-        return (_free_cloud_router.watcher_client(), 'free-profile', None, '')
+    watcher_router = _cloud_router_for('watcher')
+    if watcher_router:
+        return (watcher_router.watcher_client(), 'AI Auto' if watcher_router is _ai_auto_router else 'free-profile', None, '')
     p = (provider or "groq").lower().strip()
     if p == 'freepi':
         client = _freepi_role_client('watcher')
@@ -2461,9 +2520,10 @@ def get_watcher_status() -> dict:
     try:
         st = w.status()
         st["approval_only"] = WATCHER_REQUIRE_APPROVAL
-        st["effective_route"] = "free-profile" if _free_cloud_router is not None else st.get("provider", "")
-        if _free_cloud_router is not None:
-            kind = _free_cloud_router.snapshot().get("watcher", {}).get("kind")
+        watcher_router = _cloud_router_for('watcher')
+        st["effective_route"] = ("AI Auto" if watcher_router is _ai_auto_router else "free-profile") if watcher_router else st.get("provider", "")
+        if watcher_router is not None:
+            kind = watcher_router.snapshot().get("watcher", {}).get("kind")
             if kind in ("rate", "quota", "budget"): st["cycle_state"] = "rate_limited" if kind == "rate" else "budget_limited"
             elif kind in ("auth", "entitlement"): st["cycle_state"] = "configuration_required"
         st["active"] = True
@@ -2670,7 +2730,7 @@ async def live_points_loop(interval=90):
             # clients or start another fallback tier after cancellation.
             local_outline = _local_client_for('outline') if _local_llm_active_for('outline') else None
             outline_cerebras, outline_groq = cerebras_client, groq_client
-            free_outline = _free_cloud_router
+            free_outline = _cloud_router_for('outline')
             freepi_outline = FREEPI_OUTLINE_CLIENT if FREEPI_OUTLINE_PROVIDER == 'freepi' and not free_outline else None
             failure_policy = LOCAL_LLM_ON_FAILURE
             report_status('generating')
@@ -2680,8 +2740,10 @@ async def live_points_loop(interval=90):
                 # model delays only this 90s background loop.
                 if session_stop.is_set(): return None
                 if free_outline:
-                    return free_outline.complete('outline', messages=[{'role': 'user', 'content': prompt}]
-                                                  ).choices[0].message.content.strip()
+                    return free_outline.complete(
+                        'outline', messages=[{'role': 'user', 'content': prompt}],
+                        cancellation_check=session_stop.is_set,
+                    ).choices[0].message.content.strip()
                 if freepi_outline:
                     return freepi_outline.chat.completions.create(
                         model=freepi_outline.model,
@@ -2765,10 +2827,11 @@ def generate_sermon_summary(snapshot=None, *, notify=True, strict=False):
         if strict: raise ValueError('Sermon summary unavailable or failed')
         return message
 
-    use_freepi_summary = bool(not _free_cloud_router and FREEPI_SUMMARY_PROVIDER == 'freepi')
+    summary_router = _cloud_router_for('summary')
+    use_freepi_summary = bool(not summary_router and FREEPI_SUMMARY_PROVIDER == 'freepi')
     if not LLM_ENABLED or not _role_has_llm("summary", mistral_client, cerebras_client, groq_client):
-        if _free_cloud_router:
-            return unavailable('⚠️ Summary unavailable: ' + _free_cloud_router.snapshot().get('summary', {}).get('message', 'Check free provider settings.'))
+        if summary_router:
+            return unavailable('⚠️ Summary unavailable: ' + summary_router.snapshot().get('summary', {}).get('message', 'Check AI provider settings.'))
         return unavailable("⚠️ LLM disabled — add a Mistral, Cerebras, or Groq API key to generate summaries.")
 
     if len((primary + secondary).strip()) < 100:
@@ -2838,10 +2901,10 @@ def generate_sermon_summary(snapshot=None, *, notify=True, strict=False):
         _freepi_gate.begin_session(summary_probe_session)
     try:
         def fetch_summary():
-            if _free_cloud_router:
+            if summary_router:
                 # Same complete bilingual input + references + route returns the
                 # cached summary even if the display timestamp has changed.
-                return _free_cloud_router.complete('summary',
+                return summary_router.complete('summary',
                     messages=[{'role': 'user', 'content': prompt}],
                     cache_key=[primary, secondary,
                                list(cited)]).choices[0].message.content.strip()
@@ -3244,6 +3307,7 @@ def configure(
     free_cloud_config=None,
     cloudflare_api_token='',
     cloudflare_account_id='',
+    openrouter_api_key='',
     begin_observer_session=True,
 ):
     global DEEPGRAM_API_KEY, GROQ_API_KEY, GEMINI_API_KEY, CEREBRAS_API_KEY, MISTRAL_API_KEY, SARVAM_API_KEY
@@ -3256,7 +3320,7 @@ def configure(
     global show_malayalam_raw, MALAYALAM_TRANSLITERATION
     global DEDUP_WINDOW, COOLDOWN, LLM_ENABLED, BIBLE_TRANSLATION, USE_XPATH
     global groq_client, cerebras_client, mistral_client
-    global _free_cloud_router
+    global _free_cloud_router, _ai_auto_router
     global _freepi_gate, _freepi_session_id, _freepi_config
     global FREEPI_WATCHER_CLIENT, FREEPI_OUTLINE_CLIENT, FREEPI_SUMMARY_CLIENT
     global WATCHER_PROVIDER, FREEPI_OUTLINE_PROVIDER, FREEPI_SUMMARY_PROVIDER
@@ -3296,7 +3360,7 @@ def configure(
     _stream_generations = {'primary': 0, 'secondary': 0}
     _input_levels = {'primary': None, 'secondary': None}
     ONWARDS_MODE = onwards_mode if onwards_mode in ('auto', 'explicit', 'off', 'suggest') else 'auto'
-    ONWARDS_PROVIDER = onwards_provider if onwards_provider in ('inherit', 'groq', 'cerebras', 'mistral', 'local', 'deepseek', 'freepi', 'custom') else 'inherit'
+    ONWARDS_PROVIDER = onwards_provider if onwards_provider in ('inherit', 'auto', 'groq', 'cerebras', 'mistral', 'local', 'deepseek', 'freepi', 'custom') else 'inherit'
     ONWARDS_MODEL = str(onwards_model or '')[:160]
     ONWARDS_ENDPOINT = str(onwards_endpoint or '')[:512]
     ONWARDS_TRANSCRIPT_PREFERENCE = onwards_transcript_preference if onwards_transcript_preference in ('english_preferred', 'primary_only', 'either') else 'english_preferred'
@@ -3393,6 +3457,8 @@ def configure(
     LOCAL_WHISPER_ENDPOINT = local_whisper_endpoint
     ASSEMBLYAI_API_KEY = assemblyai_api_key
     _free_cloud_router = None
+    _ai_auto_router = None
+    _auto_config = dict(free_cloud_config or {})
     if free_cloud_enabled:
         # Free mode is explicitly selected. Missing configuration fails closed;
         # it never falls back into the legacy key-presence provider cascade.
@@ -3401,6 +3467,22 @@ def configure(
              'cloudflare': cloudflare_api_token, 'cloudflare_account_id': cloudflare_account_id},
             UsageLedger(os.path.join(os.path.dirname(_log_file_path()), 'free-cloud-usage.sqlite3')))
         logger.info('Free-only cloud profile enabled; local routes and legacy cloud fallbacks are bypassed.')
+    else:
+        _auto_config['free_profile'] = False
+        if local_llm_enabled and local_llm_on_failure == 'skip':
+            _auto_config['local_only_roles'] = [role for role, mode in {
+                'verse':local_llm_role_verse,
+                'outline':local_llm_role_outline, 'summary':local_llm_role_summary,
+                'onwards':local_llm_role_verse}.items() if mode == 'local']
+            if watcher_provider == 'local' and 'watcher' not in _auto_config['local_only_roles']:
+                _auto_config['local_only_roles'].append('watcher')
+        _ai_auto_router = FreeCloudRouter(_auto_config,
+            {'groq': GROQ_API_KEY, 'gemini': GEMINI_API_KEY,
+             'cloudflare': cloudflare_api_token, 'cloudflare_account_id': cloudflare_account_id,
+             'openrouter_api_key': openrouter_api_key},
+            UsageLedger(os.path.join(os.path.dirname(_log_file_path()), 'free-cloud-usage.sqlite3')),
+            local_complete=_auto_local_completion)
+        logger.info('AI Auto is enabled only for explicitly selected roles; other roles keep saved routes.')
     WATCHER_PROVIDER = str(watcher_provider or 'groq').lower().strip()
     FREEPI_OUTLINE_PROVIDER = outline_provider if outline_provider in ('inherit', 'freepi') else 'inherit'
     FREEPI_SUMMARY_PROVIDER = summary_provider if summary_provider in ('inherit', 'freepi') else 'inherit'
@@ -3817,8 +3899,8 @@ def configure(
                 primary_model=_pm,
                 fallback_model=_fm,
                 llm_interval_sec=watcher_batch_interval,
-                global_dispatch_gap_sec=(max(10, float((_free_cloud_router.config or {}).get('watcher_min_gap', 20)))
-                                         if _free_cloud_router else 0),
+                global_dispatch_gap_sec=(max(10, float((_cloud_router_for('watcher').config or {}).get('watcher_min_gap', 20)))
+                                         if _cloud_router_for('watcher') else 0),
                 ctx_max_lines=watcher_window_lines,
                 ctx_max_age_sec=watcher_window_seconds,
                 conf_high=watcher_auto_confidence,
@@ -4903,7 +4985,8 @@ def _drain_onwards_pending(controller):
     _check_onwards_advance('', controller, stream=stream)
 
 
-def _onwards_model_result(current_ref, current_text, next_ref, next_text, excerpt, *, stream=None):
+def _onwards_model_result(current_ref, current_text, next_ref, next_text, excerpt, *, stream=None,
+                          cancellation_check=None):
     """Return strict structured evidence from the selected continuation route."""
     import onwards_ai
     provider = ONWARDS_PROVIDER
@@ -4943,6 +5026,14 @@ def _onwards_model_result(current_ref, current_text, next_ref, next_text, excerp
                 response = client.chat.completions.create(model=model, messages=messages,
                                                           temperature=0, max_tokens=180,
                                                           timeout=ONWARDS_TIMEOUT)
+        elif provider == 'auto':
+            route_provider, route_model = _onwards_route_identity()
+            _model_decision_event('REQUESTED', 'Dispatching continuation classification through the selected Auto route',
+                                  stream=stream, reference=current_ref, next_reference=next_ref,
+                                  provider=route_provider, model=route_model, excerpt_chars=len(excerpt))
+            response = _role_completion('onwards', messages, None, '', temperature=0,
+                                        max_tokens=180, request_timeout=ONWARDS_TIMEOUT,
+                                        cancellation_check=cancellation_check)
         else:
             route_provider, route_model = _onwards_route_identity()
             _model_decision_event('REQUESTED', 'Dispatching continuation classification',
@@ -4988,12 +5079,21 @@ def _disable_onwards_freepi(reason):
 
 
 def _onwards_route_identity():
+    if ONWARDS_PROVIDER == 'auto':
+        router = _cloud_router_for('onwards')
+        if router:
+            try:
+                provider, model = router.route('onwards')
+                return provider, model
+            except CloudError:
+                return 'auto-unavailable', None
+        return 'auto-unavailable', None
     if ONWARDS_PROVIDER != 'inherit':
         return ONWARDS_PROVIDER, ONWARDS_MODEL or None
-    if _free_cloud_router:
+    router = _cloud_router_for('verse')
+    if router:
         try:
-            route = _free_cloud_router.snapshot().get('verse', {})
-            return route.get('provider', 'free-profile'), route.get('model')
+            return router.route('verse')
         except Exception:
             return 'free-profile', None
     if _local_llm_active_for('verse'):
@@ -5184,7 +5284,9 @@ def _check_onwards_advance(text, controller, stream=None, *, release_fallback=Fa
                 return
             route_provider, route_model = _onwards_route_identity()
             result = _onwards_model_result(current_ref, current_text, next_ref, next_text, excerpt,
-                                           stream=stream)
+                                           stream=stream,
+                                           cancellation_check=lambda: (generation != _onwards_generation
+                                               or delivery_epoch != _delivery_epoch or not onwards_active))
             decision = result.get('decision') if result else 'UNCERTAIN'
             _model_decision_event('RESULT', 'Structured continuation classification completed',
                                   stream=stream, reference=current_ref, next_reference=next_ref,
@@ -5488,7 +5590,8 @@ def send_to_discord(verse: str):
 def translate_to_english(text: str) -> str:
     if not text.strip():
         return text
-    if _free_cloud_router:
+    translation_router = _cloud_router_for('translation')
+    if translation_router:
         try:
             return _free_cloud_completion('translation', messages=[{'role': 'user', 'content':
                 'Translate this Malayalam text to English. Return only the translation:\n' + text}]
@@ -5560,7 +5663,7 @@ def translate_to_english(text: str) -> str:
 
 
 # ── LLM VERSE EXTRACTION  (Groq — or the local LLM when role "verse" is local) ─
-def extract_verse_with_llm(text):
+def extract_verse_with_llm(text, cancellation_check=None):
     global LLM_CALL_COUNT
 
     # Unchanged when the local LLM is off: no Groq key → nothing to do.
@@ -5640,6 +5743,7 @@ def extract_verse_with_llm(text):
             # LOCAL_LLM_ROLE_REQUEST_PARAMS so warmup can reproduce these
             # exact values and never trigger a reload on the first real call.
             **_local_completion_kwargs("verse"),
+            cancellation_check=cancellation_check,
         )
         verse = response.choices[0].message.content.strip()
         if verse == "NONE":
@@ -5702,9 +5806,10 @@ def _llm_semantic_match(verse_text: str, transcript_excerpt: str, label: str = "
     _client_tag = "Groq" if _client is groq_client else "Cerebras"
     # Semantic match belongs to the "verse" role — when that role is routed to the
     # local LLM it is served locally (with the same fallback/skip policy).
-    if _free_cloud_router:
-        _client_tag = 'Free cloud verse route'
-        if not _free_cloud_router.available('verse'):
+    verse_router = _cloud_router_for('verse')
+    if verse_router:
+        _client_tag = 'AI Auto verse route' if verse_router is _ai_auto_router else 'Free cloud verse route'
+        if not verse_router.available('verse'):
             return False
     elif _local_llm_active_for("verse"):
         _client_tag = "LocalLLM"
@@ -8073,7 +8178,8 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
             global _llm_in_flight, _last_explicit_ref_time
             transcript_token = ACTIVE_TRANSCRIPT_ID.set(_llm_transcript_id)
             try:
-                verse = extract_verse_with_llm(text)
+                verse = extract_verse_with_llm(
+                    text, cancellation_check=lambda: (_shutdown_flag.is_set() or _llm_epoch != _delivery_epoch))
                 if verse:
                     candidate_id = _delivery_candidate(verse, "LLM", _llm_stream)
                     _model_decision_event("RESULT", "Model returned a normalized reference candidate",

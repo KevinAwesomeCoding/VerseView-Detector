@@ -13,7 +13,7 @@
   if(k==='azure_speech_region')return typeof v==='string'&&v.length<=64&&(!v||/^[a-z0-9-]+$/.test(v));
   if(k==='ai4bharat_model_path')return typeof v==='string'&&v.length<=1024&&!v.includes('\0');
   if(k==='onwards_mode')return ['auto','explicit','off','suggest'].includes(v);
-  if(k==='onwards_provider')return ['inherit','groq','cerebras','mistral','local','deepseek','freepi','custom'].includes(v);
+ if(k==='onwards_provider')return ['inherit','auto','groq','cerebras','mistral','local','deepseek','freepi','custom'].includes(v);
   if(['outline_provider','summary_provider'].includes(k))return ['inherit','freepi'].includes(v);
   if(['freepi_watcher_data_ack','freepi_outline_data_ack','freepi_summary_data_ack'].includes(k))return typeof v==='boolean';
   if(k==='onwards_transcript_preference')return ['english_preferred','primary_only','either'].includes(v);

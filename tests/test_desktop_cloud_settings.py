@@ -101,3 +101,48 @@ class CloudSettingsTests(unittest.TestCase):
         updated=validate_cloud({'routes':routes,'confirmed':['cloudflare','groq','gemini']},raw)
         self.assertEqual(updated['free_cloud_config']['routes']['watcher'],
                          {'provider':'cloudflare','model':'@cf/ibm-granite/granite-4.0-h-micro'})
+
+    def test_auto_is_opt_in_per_role_and_requires_route_entitlement_and_data_permission(self):
+        raw=json.loads(self.path.read_text());view=project_cloud(raw)
+        self.assertEqual(view['auto_roles'],[])
+        auto_routes=dict(view['auto_routes']);auto_routes['verse']=['groq|qwen/qwen3.8-27b']
+        patch={'auto_roles':['verse'],'auto_routes':auto_routes,'confirmed':['groq'],
+               'auto_permissions':['verse|groq']}
+        checked=validate_cloud(patch,raw)
+        self.assertEqual(checked['free_cloud_config']['auto_roles'],['verse'])
+        self.assertEqual(checked['free_cloud_config']['auto_routes']['verse'],['groq|qwen/qwen3.8-27b'])
+        for bad in ({**patch,'auto_permissions':[]},
+                    {**patch,'auto_routes':{**auto_routes,'verse':[]}},
+                    {**patch,'auto_routes':{**auto_routes,'verse':['groq|unreviewed']}},
+                    {**patch,'auto_roles':['verse',{}]}):
+            with self.subTest(bad=bad),self.assertRaises(SettingsError):validate_cloud(bad,raw)
+
+    def test_auto_gemini_requires_its_separate_content_eligibility_ack(self):
+        raw=json.loads(self.path.read_text());view=project_cloud(raw)
+        routes=dict(view['auto_routes']);routes['summary']=['gemini|gemini-3.5-flash-lite']
+        base={'auto_roles':['summary'],'auto_routes':routes,'confirmed':['gemini'],
+              'auto_permissions':['summary|gemini']}
+        with self.assertRaises(SettingsError):validate_cloud(base,raw)
+        checked=validate_cloud({**base,'gemini_eligible_roles':['summary']},raw)
+        self.assertEqual(checked['free_cloud_config']['gemini_eligible_roles'],['summary'])
+
+    def test_openrouter_credential_is_write_only_and_local_auto_needs_only_role_permission(self):
+        raw=json.loads(self.path.read_text());view=project_cloud(raw)
+        routes=dict(view['auto_routes']);routes['outline']=['local|configured']
+        checked=validate_cloud({'auto_roles':['outline'],'auto_routes':routes,
+                                'auto_permissions':['outline|local'],
+                                'credentials':{'openrouter_api_key':'PRIVATE-OPENROUTER-KEY'}},raw)
+        self.assertEqual(checked['openrouter_api_key'],'PRIVATE-OPENROUTER-KEY')
+        self.assertNotIn('PRIVATE-OPENROUTER-KEY',json.dumps(project_cloud({**raw,**checked})))
+
+    def test_corrupt_saved_auto_fields_project_to_safe_defaults(self):
+        raw=json.loads(self.path.read_text())
+        raw['free_cloud_config']={'routes':None,'limits':{'groq':'invalid'},
+                                  'auto_roles':'verse','auto_routes':{'verse':None},
+                                  'auto_permissions':None,'watcher_min_gap':'bad'}
+        view=project_cloud(raw)
+        self.assertEqual(view['auto_roles'],[])
+        self.assertEqual(view['auto_routes']['verse'],[])
+        self.assertEqual(view['auto_permissions'],[])
+        self.assertEqual(view['watcher_min_gap'],20)
+        self.assertEqual(view['limits']['groq']['rpd'],100)

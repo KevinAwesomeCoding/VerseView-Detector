@@ -11,6 +11,7 @@ import sqlite3
 import requests
 from free_cloud import (CF_WATCHER_MODEL, CloudError, FreeCloudRouter, GROQ_MODEL, MODELS,
                         Limits, RETIRED_MODELS, UsageLedger, input_bound)
+from free_cloud import response
 from contextual_watcher import ContextualVerseWatcher, WatcherConfig
 
 
@@ -85,6 +86,103 @@ class FreeCloudTests(unittest.TestCase):
         self.router.complete('onwards', self.messages, max_tokens=180)
         self.assertEqual(self.post.call_args.kwargs['json']['max_tokens'], 180)
         self.assertEqual(self.rows()[0][2], 180)
+
+    def auto_router(self, routes, permissions=None, eligible=None):
+        config = {'free_profile':False, 'auto_roles':['verse'],
+                  'auto_routes':{'verse':routes},
+                  'auto_permissions':(['verse|groq','verse|cloudflare','verse|openrouter'] if permissions is None else permissions),
+                  'gemini_eligible_roles':([] if eligible is None else eligible),
+                  'verified_free_providers':['groq','cloudflare','gemini','openrouter']}
+        credentials = {**self.creds, 'openrouter_api_key':'TEST-ONLY'}
+        return FreeCloudRouter(config, credentials, self.ledger, self.post, self.clock)
+
+    def test_auto_one_cross_provider_fallback_on_transient_failure(self):
+        router = self.auto_router(['groq|' + GROQ_MODEL,
+                                   'cloudflare|' + CF_WATCHER_MODEL])
+        self.post.side_effect = [self.reply(code=503), self.reply('YES')]
+        result = router.complete('verse', self.messages, max_tokens=48)
+        self.assertEqual(result.choices[0].message.content, 'YES')
+        self.assertEqual(self.post.call_count, 2)
+        self.assertIn('fallback_reason', router.snapshot()['verse'])
+        self.assertEqual(router.snapshot()['verse']['provider'], 'cloudflare')
+
+    def test_auto_cancellation_after_primary_failure_blocks_fallback(self):
+        router = self.auto_router(['groq|' + GROQ_MODEL,
+                                   'cloudflare|' + CF_WATCHER_MODEL])
+        self.post.return_value = self.reply(code=503)
+        checks = iter((False, False, True))
+        with self.assertRaises(CloudError) as caught:
+            router.complete('verse', self.messages, cancellation_check=lambda: next(checks))
+        self.assertEqual(caught.exception.kind, 'transport')
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_auto_model_404_can_try_next_same_provider_but_shared_outage_cannot(self):
+        same_provider = self.auto_router(['groq|' + GROQ_MODEL,
+                                          'groq|openai/gpt-oss-20b'])
+        self.post.side_effect = [self.reply(code=404), self.reply('YES')]
+        self.assertEqual(same_provider.complete('verse', self.messages).choices[0].message.content, 'YES')
+        self.assertEqual(self.post.call_count, 2)
+        self.post.reset_mock()
+        self.post.side_effect = None
+        cross = self.auto_router(['groq|' + GROQ_MODEL, 'groq|openai/gpt-oss-20b'])
+        self.post.return_value = self.reply(code=503)
+        with self.assertRaises(CloudError) as caught: cross.complete('verse', self.messages)
+        self.assertEqual(caught.exception.kind, 'transport')
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_auto_does_not_fallback_on_auth_quota_invalid_or_missing_consent(self):
+        for code, expected in ((401, 'auth'), (402, 'quota'), (200, 'invalid')):
+            self.now += 86401
+            router = self.auto_router(['groq|' + GROQ_MODEL,
+                                       'cloudflare|' + CF_WATCHER_MODEL])
+            self.post.return_value = self.reply(' ', code=code)
+            with self.subTest(code=code), self.assertRaises(CloudError) as caught:
+                router.complete('verse', self.messages)
+            self.assertEqual(caught.exception.kind, expected)
+            self.assertEqual(self.post.call_count, 1)
+            self.post.reset_mock()
+        router = self.auto_router(['groq|' + GROQ_MODEL,
+                                   'cloudflare|' + CF_WATCHER_MODEL], permissions=[])
+        with self.assertRaises(CloudError) as caught: router.complete('verse', self.messages)
+        self.assertEqual(caught.exception.kind, 'consent')
+        self.post.assert_not_called()
+
+    def test_auto_openrouter_uses_only_free_model_and_no_provider_fallback(self):
+        model = 'google/gemma-4-26b-a4b-it:free'
+        router = self.auto_router(['openrouter|' + model], permissions=['verse|openrouter'])
+        router.complete('verse', self.messages)
+        request = self.post.call_args.kwargs['json']
+        self.assertEqual(request['model'], model)
+        self.assertEqual(request['provider'], {'data_collection':'deny','zdr':True,'allow_fallbacks':False})
+
+    def test_auto_gemini_requires_role_eligibility_recheck_at_dispatch(self):
+        router = self.auto_router(['gemini|gemini-3.5-flash-lite'], permissions=['verse|gemini'])
+        with self.assertRaises(CloudError) as caught: router.complete('verse', self.messages)
+        self.assertEqual(caught.exception.kind, 'consent')
+        self.post.assert_not_called()
+
+    def test_auto_does_not_use_an_unconfigured_or_unknown_route(self):
+        router = self.auto_router(['groq|not-a-free-model'])
+        with self.assertRaises(CloudError) as caught: router.complete('verse', self.messages)
+        self.assertEqual(caught.exception.kind, 'config')
+        self.post.assert_not_called()
+
+    def test_auto_local_candidate_is_explicit_and_stays_local_without_selected_fallback(self):
+        local = Mock(return_value=response('LOCAL'))
+        config={'free_profile':False,'auto_roles':['outline'],
+                'auto_routes':{'outline':['local|configured']},
+                'auto_permissions':['outline|local'],'verified_free_providers':[],
+                'local_only_roles':['outline']}
+        router=FreeCloudRouter(config,{},self.ledger,self.post,self.clock,local_complete=local)
+        result=router.complete('outline',self.messages)
+        self.assertEqual(result.choices[0].message.content,'LOCAL')
+        local.assert_called_once();self.post.assert_not_called()
+        config['auto_routes']['outline']=['groq|' + GROQ_MODEL]
+        config['auto_permissions'].append('outline|groq')
+        router.config=config
+        with self.assertRaises(CloudError) as caught: router.complete('outline',self.messages)
+        self.assertEqual(caught.exception.kind,'local_only')
+        self.assertEqual(self.post.call_count,0)
 
     def test_shared_atomic_budget_survives_new_router_and_reserves_verse(self):
         limits = Limits(10, 100, 8000, 200000)
@@ -224,6 +322,11 @@ class FreeCloudTests(unittest.TestCase):
         self.assertTrue(self.post.call_args_list[0].args[0].endswith(':countTokens'))
         self.assertNotIn('tools', self.post.call_args.kwargs['json'])
         self.assertEqual(self.rows()[0][1:3], (100,50))
+        with closing(sqlite3.connect(self.ledger.path)) as db:
+            self.assertEqual(db.execute('SELECT requests FROM calls').fetchone()[0], 2)
+        self.assertEqual(self.ledger.budget_snapshot('gemini', 'gemini-3.5-flash-lite',
+                         Limits(*MODELS['gemini', 'gemini-3.5-flash-lite'][1:5]))['requests_remaining'],
+                         MODELS['gemini', 'gemini-3.5-flash-lite'][2] - 2 - 50)
 
     def test_missing_usage_retains_conservative_reservation(self):
         self.post.return_value = self.reply(usage=False)
@@ -279,6 +382,27 @@ class FreeCloudTests(unittest.TestCase):
             self.assertEqual(model,'free-profile')
             self.assertFalse(engine._llm_semantic_match('verse public text','unrelated speech'))
             legacy.assert_not_called()
+
+    def test_live_auto_update_rebinds_watcher_and_dispatch_gap(self):
+        import logging
+        import threading
+        from types import SimpleNamespace
+        with patch('logging.FileHandler',return_value=logging.NullHandler()), patch.object(threading.Thread,'start'):
+            import vv_streaming_master as engine
+        class Router:
+            def __init__(self): self.lock=threading.RLock();self.config={};self.credentials={}
+            def handles(self,role): return role in self.config.get('auto_roles',[])
+        router=Router();watcher=Mock();watcher._cfg=SimpleNamespace(global_dispatch_gap_sec=0)
+        primary,fallback=object(),object()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(engine,'_free_cloud_router',None))
+            stack.enter_context(patch.object(engine,'_ai_auto_router',router))
+            stack.enter_context(patch.object(engine,'_verse_watcher',watcher))
+            stack.enter_context(patch.object(engine,'_watcher_clients_for_provider',return_value=(primary,'auto',fallback,'')))
+            stack.enter_context(patch.object(engine,'_local_llm_active_for',return_value=False))
+            engine.update_ai_auto({'auto_roles':['watcher'],'watcher_min_gap':37},{'groq':'TEST-ONLY'})
+            watcher.set_clients.assert_called_once_with(primary,fallback)
+            self.assertEqual(watcher._cfg.global_dispatch_gap_sec,37)
 
     def test_desktop_configuration_preserves_opt_in_and_private_fields(self):
         import settings

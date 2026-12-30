@@ -18,6 +18,7 @@ SYNC_ALLOWED_KEYS = frozenset({
     "deepgram_api_key", "groq_api_key", "gemini_api_key", "cerebras_api_key",
     "mistral_api_key", "sarvam_api_key", "sarvam_api_key_backup", "assemblyai_api_key",
     "cloudflare_api_token", "cloudflare_account_id",
+    "openrouter_api_key",
     "onwards_deepseek_api_key", "onwards_freepi_api_key",
     "discord_webhook_url", "discord_log_webhook_url", "discord_notes_webhook_url", "discord_bot_token",
 })
@@ -33,6 +34,7 @@ DEFAULTS = {
     "free_cloud_config":          {},
     "cloudflare_api_token":       "",
     "cloudflare_account_id":      "",
+    "openrouter_api_key":         "",
     "cerebras_api_key":           "",
     "mistral_api_key":            "",
     "sarvam_api_key":             "",

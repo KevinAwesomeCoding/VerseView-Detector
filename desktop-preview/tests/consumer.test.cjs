@@ -195,16 +195,16 @@ test('dashboard gates developer pages and keeps Stop on History and Settings whi
  h.window.previewShell.setDeveloper(true);assert.match(app.innerHTML,/data-view="runtime"/);navigate('build');assert.match(app.innerHTML,/Desktop preview information/);
  h.window.previewShell.setDeveloper(false);assert.match(app.innerHTML,/<h1>Live<\/h1>/);assert.doesNotMatch(app.innerHTML,/data-view="build"/);
 });
-test('normal Connections submits only write-only replacements and sync URL, preserving hidden cloud tuning',async()=>{
+test('normal Connections exposes typed Auto controls and submits only write-only replacements and route settings',async()=>{
  const root=events(),policy=require('../src/cloud-policy.js'),values={enabled:true,routes:Object.fromEntries(Object.entries(policy.routes).map(([k,v])=>[k,v[0]])),watcher_min_gap:20,limits:policy.ceilings,confirmed:['groq','gemini','cloudflare'],sync_url:'',credentials:{deepgram_api_key:true}};
  const s={connection:'connected',session:{session_id:'a'.repeat(32),host:{managed:true},control:{id:'b'.repeat(32),state:'stopped',actions:['save_settings'],results:[],settings:{revision:'c'.repeat(32),cloud:values}}}};
  const field={dataset:{cloudCredential:'deepgram_api_key'},value:'WRITE-ONLY-TEST-KEY'};let submitted;
  root.querySelectorAll=selector=>selector==='[data-cloud-credential]'?[field]:[];
  const window={cloudPolicy:policy,previewShell:{isDeveloper:()=>false,getObserver:()=>s},verseviewDesktop:{saveSettings:async(...args)=>{submitted=JSON.parse(JSON.stringify(args));return{id:'d'.repeat(32)};}}};
  vm.runInNewContext(source('cloud-settings.js'),{window,document:{getElementById:()=>root},Event});
- const html=window.cloudSettings.render(s);assert.match(html,/Deepgram speech key · Configured/);assert.doesNotMatch(html,/data-cloud-route|data-cloud-confirm|data-cloud-limit|qwen\//);
+ const html=window.cloudSettings.render(s);assert.match(html,/Deepgram speech key · Configured/);assert.match(html,/data-auto-role="verse"/);assert.match(html,/qwen\/qwen3\.8-27b/);assert.doesNotMatch(html,/data-cloud-route|data-cloud-limit/);
  await root.listeners.submit[0]({target:{matches:()=>true},preventDefault:()=>{}});
- const change=submitted[2].cloud_settings;assert.deepEqual(Object.keys(change).sort(),['credentials','sync_url']);assert.equal(change.credentials.deepgram_api_key,'WRITE-ONLY-TEST-KEY');assert.equal(field.value,'');assert.doesNotMatch(html,/WRITE-ONLY-TEST-KEY/);
+ const change=submitted[2].cloud_settings;assert.deepEqual(Object.keys(change).sort(),['auto_permissions','auto_roles','auto_routes','confirmed','credentials','gemini_eligible_roles','sync_url']);assert.equal(change.credentials.deepgram_api_key,'WRITE-ONLY-TEST-KEY');assert.equal(field.value,'');assert.doesNotMatch(html,/WRITE-ONLY-TEST-KEY/);
 });
 test('an explicitly closed backend can be prepared again even while its last snapshot is fresh',async()=>{
  const h=flowHarness();h.s.session.control.state='closed';h.backend({status:'closed',owned:false});

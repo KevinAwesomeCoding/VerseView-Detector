@@ -83,3 +83,38 @@ Sources: [free variant behavior](https://openrouter.ai/docs/guides/routing/model
   block is final for that request; do not spend another route trying to overturn
   it.
 - Local-only selection never falls through to a cloud provider.
+
+## Auto Mode behavior
+
+Auto Mode is opt-in per AI text feature and remains off for upgraded profiles.
+The current role list is verse extraction and semantic verification, ONWARDS,
+Contextual Watcher, Malayalam translation, Live Outline, and sermon notes and
+summary. Speech recognition is not routed through this feature. Fixed routes,
+disabled choices, ONWARDS mode, and saved provider credentials keep their
+existing meaning unless the operator selects Auto for a specific role.
+
+Each role has an ordered primary and at most one explicit fallback. A request
+uses that fallback only for a transient transport/service failure, rate limit,
+or a model-specific 404, within the original request deadline. Auth, permission,
+quota, consent, context, malformed output, incomplete output, a negative or
+uncertain model decision, and cancellation do not trigger another provider.
+OpenRouter requests pin the exact `:free` model, deny provider data collection,
+request zero data retention, and disable OpenRouter-side fallback. Those request
+flags do not replace the separate provider terms and data-sharing review.
+
+The local SQLite ledger reserves input and output estimates atomically across
+roles and streams. Groq, Cloudflare, and OpenRouter use shared provider pools;
+Gemini limits are counted per model. Gemini summary reserves both its token-count
+and generation requests. Optional roles leave a proportional 10% request and
+token reserve for verse and ONWARDS traffic. Groq response headers are shown as
+provider-reported evidence; local rolling estimates and Cloudflare neuron use
+remain estimates. The current Gemini and OpenRouter ceilings are safety bounds,
+not claims about a particular account's actual quota. No provider health sweep
+or transcript-bearing readiness call runs on startup.
+
+Every selected role/provider pair has its own text-sharing acknowledgment.
+Gemini also has a separate eligibility confirmation reflecting the unpaid API
+terms. Local candidates require their own local-processing acknowledgment and
+never send content to a provider unless the operator separately selected an
+eligible cloud fallback. The operator must check the provider's current plan,
+account quota, and terms; credentials alone do not prove free eligibility.

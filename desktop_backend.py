@@ -503,6 +503,22 @@ class EngineRuntime:
             if self._active_settings is None: raise BackendError('Active settings are unavailable; stop and restart safely.')
             merged = {**self._active_settings, **changes}
             if start_problem(merged): raise BackendError(start_problem(merged))
+            cloud_keys = {'free_cloud_enabled', 'free_cloud_config', 'settings_sync_url',
+                          'groq_api_key', 'gemini_api_key', 'cloudflare_api_token',
+                          'cloudflare_account_id', 'openrouter_api_key'}
+            if set(changes) <= cloud_keys:
+                if merged.get('free_cloud_enabled') is True:
+                    raise BackendError('Changing the shared Free-only profile requires a stopped session. Auto settings remain available while listening when Free-only routing is off.')
+                try:
+                    self.engine.update_ai_auto(merged.get('free_cloud_config') or {}, {
+                        'groq': merged.get('groq_api_key', ''), 'gemini': merged.get('gemini_api_key', ''),
+                        'cloudflare': merged.get('cloudflare_api_token', ''),
+                        'cloudflare_account_id': merged.get('cloudflare_account_id', ''),
+                        'openrouter_api_key': merged.get('openrouter_api_key', '')})
+                except Exception as exc:
+                    raise BackendError(str(exc)) from None
+                self._active_settings.update({key: merged[key] for key in changes})
+                return {'immediate': sorted(changes), 'next_start': []}
             shared = {'mic_index', 'mic_device_key', 'rate', 'chunk'}
             primary = {'language', 'stt_engine', 'deepgram_api_key', 'assemblyai_api_key',
                        'stt_model',
@@ -813,6 +829,7 @@ class BackendHost:
         cloud_notice = ' '.join(f'{role}: {state["message"]}' for role, state in cloud.items() if state['kind'] != 'ok')
         self.publisher.emit('host', value={'managed': True, 'notice': self.runtime.error or cloud_notice or self.notice,
                                            'verification': self.runtime.verification,
+                                           'ai_routes': cloud,
                                            'warmup': self.runtime.warmup.snapshot() if hasattr(self.runtime, 'warmup') else None})
 
     def close(self):
