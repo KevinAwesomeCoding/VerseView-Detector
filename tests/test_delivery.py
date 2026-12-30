@@ -49,6 +49,8 @@ class DeliveryTests(unittest.TestCase):
         engine._onwards_last_check_time = 0
         engine._onwards_total_requests = 0
         engine._onwards_accepted_count = 0
+        engine._split_range_pending = None
+        engine._dual_explicit_pending = None
         engine._onwards_pending_streams.clear()
         for timer in engine._onwards_fallback_timers.values(): timer.cancel()
         engine._onwards_fallback_timers.clear()
@@ -2156,6 +2158,7 @@ class DeliveryTests(unittest.TestCase):
             ))
             self.assertEqual(self.events('COMMAND_ACCEPTED')[-1]['reference'], 'Luke 4:25')
             queue.assert_called_once_with('Luke', '4', 25, 26, self.ctrl)
+        self.assertIsNone(engine._split_range_pending)
         self.assertFalse(any(row.get('reference') == 'Luke 4:1'
                              for row in self.events('COMMAND_ACCEPTED')))
 
@@ -2200,6 +2203,140 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(self.events('COMMAND_ACCEPTED'))
         self.assertEqual(self.events('SUPPRESSED')[-1]['reason'],
                          'Alternative verse choices are ambiguous')
+
+    def test_split_english_range_attaches_only_to_immediate_same_stream_start(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Luke', '4', '24'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = 'Luke', '4'
+        with patch.object(engine, 'queue_verse_range') as queue, \
+                patch.object(engine, '_session_decision') as decision, \
+                patch.object(engine.time, 'monotonic', return_value=100.0):
+            token = engine.STT_STREAM_ROLE.set('primary')
+            try:
+                self.assertTrue(engine.detect_verse_hybrid(
+                    'Luke chapter four verse twenty five.', self.ctrl,
+                    confidence=1.0, parser=engine.parse_eng,
+                ))
+                partial = ['']
+                engine._process_transcript_blob('to twenty six. Luke.', partial, self.ctrl,
+                                                 parser=engine.parse_eng)
+            finally:
+                engine.STT_STREAM_ROLE.reset(token)
+
+        queue.assert_called_once_with('Luke', '4', 25, 26, self.ctrl)
+        self.assertEqual([e['reference'] for e in self.events('COMMAND_ACCEPTED')], ['Luke 4:25'])
+        self.assertTrue(any(call.args[:2] == ('range_attachment', 'ATTACHED')
+                            for call in decision.call_args_list))
+
+    def test_split_range_expires_rejects_wrong_stream_and_quantities(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Luke', '4', '24'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = 'Luke', '4'
+        with patch.object(engine, 'queue_verse_range') as queue, \
+                patch.object(engine.time, 'monotonic', return_value=100.0):
+            start = {'ref': 'Luke 4:25', 'sentence': 'Luke chapter four verse twenty five.',
+                     'source': 'FAST-PATH', 'stream': 'primary'}
+            engine._remember_split_range_start(start)
+            self.assertFalse(engine._attach_split_range_tail('to twenty six.', self.ctrl, 'secondary'))
+            self.assertIsNone(engine._split_range_pending)
+            engine._remember_split_range_start(start)
+            with patch.object(engine.time, 'monotonic', return_value=106.0):
+                self.assertFalse(engine._attach_split_range_tail('to twenty six.', self.ctrl, 'primary'))
+            self.assertIsNone(engine._split_range_pending)
+            engine._remember_split_range_start(start)
+            self.assertFalse(engine._attach_split_range_tail('to twenty six thousand people.', self.ctrl, 'primary'))
+        queue.assert_not_called()
+
+    def test_split_range_rejects_chapter_overflow_and_context_change_cancels(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Luke', '4', '42'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = 'Luke', '4'
+        with patch.object(engine, 'queue_verse_range') as queue, \
+                patch.object(engine.time, 'monotonic', return_value=100.0):
+            token = engine.STT_STREAM_ROLE.set('primary')
+            try:
+                self.assertTrue(engine.detect_verse_hybrid(
+                    'Luke chapter four verse forty three.', self.ctrl,
+                    confidence=1.0, parser=engine.parse_eng,
+                ))
+                self.assertFalse(engine._attach_split_range_tail('to forty five.', self.ctrl, 'primary'))
+                self.assertTrue(engine.detect_verse_hybrid(
+                    'Luke chapter four verse forty three.', self.ctrl,
+                    confidence=1.0, parser=engine.parse_eng,
+                ))
+                engine.set_context('John', '3', '12')
+                self.assertIsNone(engine._split_range_pending)
+                self.assertFalse(engine._attach_split_range_tail('to forty five.', self.ctrl, 'primary'))
+            finally:
+                engine.STT_STREAM_ROLE.reset(token)
+        queue.assert_not_called()
+
+    def test_split_range_tail_attaches_to_pending_dual_candidate_until_acceptance(self):
+        class Timer:
+            def __init__(self, seconds, callback): self.seconds, self.callback = seconds, callback
+            def start(self): pass
+            def cancel(self): pass
+
+        engine.DUAL_STT_ENABLED = True
+        engine.PRIMARY_LANGUAGE, engine.SECONDARY_LANGUAGE = 'en', 'ml'
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Luke', '4', '24'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = 'Luke', '4'
+        previous_pending = engine._dual_explicit_pending
+        self.addCleanup(setattr, engine, '_dual_explicit_pending', previous_pending)
+        with patch.object(engine.threading, 'Timer', Timer), \
+                patch.object(engine, 'queue_verse_range') as queue:
+            token = engine.STT_STREAM_ROLE.set('primary')
+            try:
+                self.assertTrue(engine._detect_explicit_reference(
+                    'Luke chapter four verse twenty five.', self.ctrl, parser=engine.parse_eng,
+                ))
+                candidate = engine._dual_explicit_pending[0]
+                partial = ['']
+                engine._process_transcript_blob('to twenty six. Luke.', partial, self.ctrl,
+                                                 parser=engine.parse_eng)
+                self.assertEqual(candidate.get('range_end'), 26)
+                engine._flush_dual_explicit_candidate(candidate['candidate_id'])
+            finally:
+                engine.STT_STREAM_ROLE.reset(token)
+
+        queue.assert_called_once_with('Luke', '4', 25, 26, self.ctrl)
+        self.assertEqual([e['reference'] for e in self.events('COMMAND_ACCEPTED')], ['Luke 4:25'])
+
+    def test_unrelated_numeral_and_generic_malayalam_word_do_not_form_a_fresh_target(self):
+        engine.current_book, engine.current_chapter, engine.current_verse = 'Luke', '4', '1'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter, engine._sermon_anchor_verse = 'Luke', '4', '1'
+        partial = ['']
+        engine._process_transcript_blob('two tablets.', partial, self.ctrl, parser=engine.parse_ml)
+        engine._process_transcript_blob('ദൈവത്തിൻ്റെ വചനം പൂർണ്ണമായി.', partial, self.ctrl,
+                                        parser=engine.parse_ml)
+        self.assertFalse(any(e.get('reference') == 'Luke 4:2'
+                             for e in self.events('COMMAND_ACCEPTED')))
+
+    def test_split_malayalam_ordinal_then_verse_word_resolves_only_joined_target(self):
+        engine.REQUIRE_VERIFY = False
+        engine.REQUIRE_MANUAL_CONFIRM = False
+        engine.COOLDOWN = 0
+        engine.current_book, engine.current_chapter, engine.current_verse = '1 Kings', '17', '12'
+        engine._sermon_anchor_book, engine._sermon_anchor_chapter = '1 Kings', '17'
+        engine._last_presented_verse_num = 12
+        engine._last_presented_verse_book_chap = '1 Kings 17'
+        partial = ['']
+        token = engine.STT_STREAM_ROLE.set('primary')
+        try:
+            engine._process_transcript_blob('16-ാം', partial, self.ctrl, parser=engine.parse_ml)
+            engine._process_transcript_blob('വാക്യം', partial, self.ctrl, parser=engine.parse_ml)
+        finally:
+            engine.STT_STREAM_ROLE.reset(token)
+        self.assertEqual([e['reference'] for e in self.events('COMMAND_ACCEPTED')], ['1 Kings 17:16'])
 
     def test_dual_stream_arbitration_prefers_english_in_both_arrival_orders(self):
         timers = []

@@ -2535,6 +2535,7 @@ verses_cited           = []
 # ── STOP & PANIC ─────────────────────────────────────────────────────────────
 def request_stop():
     global stop_event, engine_loop
+    _clear_split_range_pending('Listening session stopped')
     if engine_loop and stop_event:
         engine_loop.call_soon_threadsafe(stop_event.set)
 
@@ -3289,6 +3290,7 @@ def configure(
     global _onwards_pending_streams, _onwards_stream_offsets, _onwards_total_requests
     global _onwards_request_times, _onwards_accepted_count
     global _onwards_fallback_timers
+    _clear_split_range_pending('A new detector session was configured')
     _force_stopped = False
     _stream_tasks = {'primary': None, 'secondary': None}
     _stream_generations = {'primary': 0, 'secondary': 0}
@@ -4044,6 +4046,7 @@ def set_context(book: str, chapter: str, verse: str):
         _verse = ""
 
     # ── Commit validated state ────────────────────────────────────────────────
+    _clear_split_range_pending('Operator changed passage context')
     current_book    = _book
     current_chapter = _chapter
     current_verse   = _verse or None   # chapter-only → explicit None, never ""
@@ -4176,6 +4179,7 @@ def set_delivery_mode(*, worship, hold=False):
     """Invalidate queued/timed work on either mode transition; never replay it."""
     global WORSHIP_MODE, DELIVERY_HOLD, _delivery_epoch, onwards_active
     old_worship, old_hold = WORSHIP_MODE, DELIVERY_HOLD
+    _clear_split_range_pending('Worship or delivery hold changed')
     _delivery_epoch += 1
     WORSHIP_MODE, DELIVERY_HOLD = bool(worship), bool(hold)
     _cancel_vtc()
@@ -4216,6 +4220,8 @@ def deliver_verse(ref: str, controller, bypass_cooldown=False, confidence=1.0, s
         stream = _safe_stream_role()
     ref = _normalize_delivery_reference(ref)
     candidate_id = _delivery_candidate(ref, source, stream, candidate_id)
+    if 'MANUAL' in str(source).upper():
+        _clear_split_range_pending('An operator manually sent a reference')
     _confidence_evidence = (
         round(float(confidence), 4)
         if isinstance(confidence, (int, float)) and not isinstance(confidence, bool)
@@ -4308,6 +4314,7 @@ def force_stop() -> None:
     decides whether to exit the process.
     """
     global stop_event, engine_loop, _force_stopped
+    _clear_split_range_pending('Listening session force-stopped')
     _force_stopped = True
     if engine_loop and stop_event:
         engine_loop.call_soon_threadsafe(stop_event.set)
@@ -4365,6 +4372,8 @@ def restore_session_snapshot(data: dict) -> None:
     global current_book, current_chapter, current_verse
     global _sermon_anchor_book, _sermon_anchor_chapter, _sermon_anchor_verse
     global _explicit_chapter_anchor_book, _explicit_chapter_anchor_chapter, _explicit_chapter_anchor_time
+
+    _clear_split_range_pending('Session context was restored')
 
     full_sermon_transcript = data.get("transcript", "")
     full_sermon_transcript_secondary = data.get("transcript_secondary", "")
@@ -5403,11 +5412,11 @@ def check_verse_queue(transcript, controller) -> bool:
 
 def check_and_queue_range(text, base_ref, controller):
     if ":" not in base_ref:
-        return
+        return False
     try:
         start_v = int(base_ref.rsplit(":", 1)[1])
     except (TypeError, ValueError, IndexError):
-        return
+        return False
 
     # Keep a numeric dash range beginning at this reference recognizable
     # through number normalization, without treating unrelated dates or
@@ -5433,7 +5442,7 @@ def check_and_queue_range(text, base_ref, controller):
         None,
     )
     if not range_m:
-        return
+        return False
     try:
         end_v                     = int(range_m.group("end"))
         parts                     = base_ref.split()
@@ -5442,8 +5451,10 @@ def check_and_queue_range(text, base_ref, controller):
         start_v                   = int(startv_str)
         if end_v > start_v and end_v <= start_v + 30:
             queue_verse_range(book, chap_str, start_v, end_v, controller)
+            return True
     except Exception:
-        return
+        return False
+    return False
 
 
 # ── DISCORD VERSE NOTIFICATION ────────────────────────────────────────────────
@@ -6588,6 +6599,7 @@ def _explicit_book_chapter(text: str, ref: str):
 def _record_explicit_chapter_context(book: str, chapter: str, text: str, stream=None):
     """Record a spoken chapter target separately from the sermon/xref anchors."""
     global _explicit_chapter_anchor_book, _explicit_chapter_anchor_chapter, _explicit_chapter_anchor_time
+    _clear_split_range_pending('A new explicit chapter was selected')
     _explicit_chapter_anchor_book = book
     _explicit_chapter_anchor_chapter = chapter
     _explicit_chapter_anchor_time = time.time()
@@ -7532,14 +7544,19 @@ def detect_verse_hybrid(text, controller, confidence=1.0, parser=None) -> bool:
                                     guard='ambiguous_chapter_choices')
                     return False
                 logger.info(f"🔍 PARSER: {verse} ({int(confidence*100)}% Acc)")
-                deliver_verse(verse, controller, bypass_cooldown=False, confidence=confidence, source="PARSER", candidate_id=candidate_id)
+                accepted = deliver_verse(verse, controller, bypass_cooldown=False,
+                                         confidence=confidence, source="PARSER", candidate_id=candidate_id)
+                range_queued = check_and_queue_range(text, verse, controller) if accepted and ':' in verse else False
+                if accepted and ':' in verse and not range_queued:
+                    _remember_split_range_start({
+                        'ref': verse, 'sentence': text, 'source': 'PARSER',
+                        'stream': _safe_stream_role() or 'primary',
+                    })
                 if _explicit_chapter and ':' not in verse:
                     _record_explicit_chapter_context(*_explicit_chapter, text=text,
                                                      stream=_safe_stream_role())
                 _last_explicit_ref_time = time.time()
                 trigger_onwards_if_needed(verse, text)
-                if ":" in verse:
-                    check_and_queue_range(text, verse, controller)
                 return True
 
         # Fix 12: Verse range → capture first verse ("verses 7 8 9" or "verse 7 to 9")
@@ -8214,6 +8231,9 @@ def _has_ambiguous_verse_alternative(text: str) -> bool:
 _DUAL_EXPLICIT_ARBITRATION_WINDOW = 2.0
 _dual_explicit_lock = threading.Lock()
 _dual_explicit_pending = None
+_SPLIT_RANGE_ATTACH_WINDOW = 5.0
+_split_range_lock = threading.Lock()
+_split_range_pending = None
 
 
 def _stream_language_for_role(stream):
@@ -8222,6 +8242,12 @@ def _stream_language_for_role(stream):
 
 
 def _dispatch_explicit_candidate(candidate):
+    with _split_range_lock:
+        prior = _split_range_pending
+    if prior and (candidate.get('stream') != prior['stream']
+                  or _normalize_delivery_reference(candidate.get('ref'))
+                  != _normalize_delivery_reference(prior.get('ref'))):
+        _clear_split_range_pending('A different explicit reference arrived')
     accepted = deliver_verse(
         candidate["ref"], candidate["controller"],
         bypass_cooldown=candidate.get("bypass_cooldown", True),
@@ -8230,14 +8256,131 @@ def _dispatch_explicit_candidate(candidate):
         candidate_id=candidate["candidate_id"], explicit_reference=True,
     )
     if accepted:
+        range_queued = False
         if candidate.get("range_end") is not None:
             book_chapter, verse_text = candidate["ref"].rsplit(":", 1)
             book, chapter = book_chapter.rsplit(" ", 1)
             queue_verse_range(book, chapter, int(verse_text), candidate["range_end"], candidate["controller"])
+            range_queued = True
         elif candidate.get("queue_range", True):
-            check_and_queue_range(candidate["sentence"], candidate["ref"], candidate["controller"])
+            range_queued = check_and_queue_range(candidate["sentence"], candidate["ref"], candidate["controller"])
+        if ':' in candidate["ref"] and candidate.get("range_end") is None and not range_queued:
+            _remember_split_range_start(candidate)
         trigger_onwards_if_needed_standalone(candidate["ref"], candidate["sentence"])
     return accepted
+
+
+def _clear_split_range_pending(reason):
+    global _split_range_pending
+    with _split_range_lock:
+        pending, _split_range_pending = _split_range_pending, None
+    if pending:
+        _session_decision('range_attachment', 'CANCELLED', reason,
+                          ref=pending['ref'], stream=pending['stream'],
+                          window_s=_SPLIT_RANGE_ATTACH_WINDOW)
+
+
+def _remember_split_range_start(candidate):
+    """Remember one accepted full reference for a tightly bounded range tail."""
+    global _split_range_pending
+    ref = candidate.get('ref', '')
+    sentence = candidate.get('sentence', '')
+    stream = candidate.get('stream', 'unknown')
+    if (':' not in ref or stream not in ('primary', 'secondary')
+            or candidate.get('source', 'FAST-PATH') not in ('PARSER', 'FAST-PATH')):
+        return
+    try:
+        book_chapter, verse_text = ref.rsplit(':', 1)
+        book, chapter = book_chapter.rsplit(' ', 1)
+        start = int(verse_text)
+    except (ValueError, TypeError):
+        return
+    with _split_range_lock:
+        _split_range_pending = {
+            'ref': ref, 'book': book, 'chapter': chapter, 'start': start,
+            'stream': stream, 'accepted_at': time.monotonic(),
+            'delivery_epoch': _delivery_epoch,
+        }
+
+
+def _split_range_end(text, start, book, chapter):
+    """Accept only a leading, unambiguous spoken range continuation."""
+    normalized = normalize_numbers_only(text or '').strip().lower()
+    match = re.match(r'^\s*(?:to|through|thru|ടു|മുതൽ)\s+(\d{1,3})(?=$|[\s.,!?;:])', normalized)
+    if not match or _is_explicit_full_ref(text):
+        return None
+    numbers = re.findall(r'(?<!\d)(\d{1,3})(?!\d)', normalized)
+    if len(numbers) != 1:
+        return None
+    end = int(match.group(1))
+    if end <= start or end > start + 30:
+        return None
+    try:
+        from bible_metadata import verse_count
+        chapter_size = verse_count(book, chapter)
+    except Exception:
+        chapter_size = None
+    if chapter_size is not None and (start > chapter_size or end > chapter_size):
+        return None
+    following = normalized[match.end():].split()[:3]
+    if {word.strip('.,!?;:') for word in following} & {
+            'people', 'men', 'women', 'points', 'reasons', 'things', 'colors', 'sorrows', 'thousand'}:
+        return None
+    return end
+
+
+def _attach_split_range_tail(text, controller, stream):
+    """Attach an immediate range tail to its accepted same-stream start once."""
+    global _split_range_pending
+    now = time.monotonic()
+    with _split_range_lock:
+        pending = _split_range_pending
+        if pending and (now - pending['accepted_at'] > _SPLIT_RANGE_ATTACH_WINDOW
+                        or pending['delivery_epoch'] != _delivery_epoch):
+            _split_range_pending = None
+            pending = None
+    if pending is None:
+        with _dual_explicit_lock:
+            rows = _dual_explicit_pending if isinstance(_dual_explicit_pending, list) else []
+            row = next((item for item in reversed(rows)
+                        if item.get('stream') == stream and ':' in item.get('ref', '')
+                        and item.get('_arbitration_status') == 'pending'
+                        and now - item.get('_queued_at', now) <= _SPLIT_RANGE_ATTACH_WINDOW), None)
+            if row:
+                try:
+                    book, chapter_verse = row['ref'].rsplit(' ', 1)
+                    chapter, verse_text = chapter_verse.split(':', 1)
+                    start = int(verse_text)
+                except (ValueError, IndexError):
+                    row = None
+                if row:
+                    end = _split_range_end(text, start, book, chapter)
+                    if end is not None:
+                        row['range_end'] = end
+                        _session_decision('range_attachment', 'ATTACHED_PENDING',
+                                          'Range tail bound to same-stream candidate awaiting arbitration',
+                                          ref=row['ref'], stream=stream, end_verse=end,
+                                          window_s=_SPLIT_RANGE_ATTACH_WINDOW,
+                                          correlation_basis='same_stream_candidate')
+                        return True
+        return False
+    if stream != pending['stream']:
+        _clear_split_range_pending('A different STT stream spoke before the split range tail')
+        return False
+    end = _split_range_end(text, pending['start'], pending['book'], pending['chapter'])
+    if end is None:
+        _clear_split_range_pending('Speech did not begin with a valid range continuation')
+        return False
+    with _split_range_lock:
+        if _split_range_pending is not pending:
+            return False
+        _split_range_pending = None
+    _session_decision('range_attachment', 'ATTACHED', 'Bounded same-stream range tail matched accepted start',
+                      ref=pending['ref'], stream=stream, end_verse=end,
+                      window_s=_SPLIT_RANGE_ATTACH_WINDOW,
+                      correlation_basis='same_stream_immediate_range_tail')
+    queue_verse_range(pending['book'], pending['chapter'], pending['start'], end, controller)
+    return True
 
 
 def _arbitrate_contextual_reference(ref, sentence, controller, *, source, confidence=1.0,
@@ -8659,6 +8802,10 @@ def _process_transcript_blob(sentence: str, partial_context_ref: list, controlle
         if check_smart_amen(part, controller):
             partial_context = ""
             smart_amen_handled = True
+            break
+        if _attach_split_range_tail(part, controller, _safe_stream_role() or 'primary'):
+            partial_context = ''
+            found_any = True
             break
         check_verse_queue(part, controller)
         partial_context += " " + part
