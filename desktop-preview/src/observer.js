@@ -299,6 +299,7 @@
     runtime: snapshot=>remoteStatus(snapshot)+status(snapshot)+controlPanel(snapshot)+botPanel(snapshot),
     cloud: snapshot=>window.cloudSettings.render(snapshot,true)+syncPanel(snapshot),
     start: snapshot=>submitAction({disabled:false,dataset:{engineAction:'start',engineSession:snapshot.session.session_id}}),
+    newSession:startNewSession,
     session: sessionView, activity, settings, outline, testGate, controls: controlPanel, updateRecoveryAvailability, connectionNotice });
   const root = document.getElementById('verseview-prototype');
   let approvalDialog, shownCandidate, approvalBusy=false;
@@ -403,10 +404,10 @@
       poll();
     });
   }
-  async function startNewSession(){
-    if(newSessionBusy)return;
+  async function startNewSession(isCurrent=()=>true){
+    if(newSessionBusy)return false;
     const initial=window.previewShell.getObserver(),sessionId=initial.session?.session_id,control=initial.session?.control;
-    if(initial.connection!=='connected'||!sessionId||!['running','stopped'].includes(control?.state))return;
+    if(initial.connection!=='connected'||!sessionId||!['running','stopped'].includes(control?.state))return false;
     newSessionBusy=true;newSessionNotice=control.state==='running'?'Stopping and saving the current session…':'Saving the current session…';
     root.dispatchEvent(new Event('preview:observer'));
     try{
@@ -419,18 +420,22 @@
           return result&&s.session.control.state==='stopped'&&s.session.control.actions.includes('new_session');
         });
       }
+      if(!isCurrent())throw new Error('New session cancelled. The detector may have stopped; check its state.');
       const ready=window.previewShell.getObserver();
       if(ready.session?.session_id!==sessionId||!ready.session?.control?.actions.includes('new_session'))throw new Error('Wait for session saving to finish, then try New session again.');
       newSessionNotice='Preparing a blank session…';root.dispatchEvent(new Event('preview:observer'));
       const submitted=await window.verseviewDesktop.operator(sessionId,'new_session',{});
-      await waitForSession(s=>{
-        if(s.session?.session_id!==sessionId)return true;
+      if(!isCurrent())throw new Error('New session cancelled after submission. Check the saved session status.');
+      const confirmed=await waitForSession(s=>{
+        if(s.session?.control?.id!==control.id)throw new Error('The detector host changed while creating the session. Check its state.');
         const result=s.session?.control?.results.find(row=>row.id===submitted.id);
         if(result&&result.outcome!=='requested')throw new Error(result.reason);
-        return result&&s.session.control.recovery?.status==='none';
+        return result&&s.session.control.recovery?.status==='none'?{sessionId:s.session.session_id,controlId:s.session.control.id}:false;
       });
-      newSessionNotice='New session ready. Press Start listening.';
-    }catch(error){newSessionNotice=error.message;}
+      if(!isCurrent())throw new Error('New session cancelled. Listening remains stopped.');
+      newSessionNotice='New session ready.';
+      return confirmed;
+    }catch(error){newSessionNotice=error.message;return false;}
     finally{newSessionBusy=false;root.dispatchEvent(new Event('preview:observer'));}
   }
   root.addEventListener('click',async event=>{

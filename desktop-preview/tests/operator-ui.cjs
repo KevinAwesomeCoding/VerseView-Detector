@@ -21,6 +21,14 @@ fs.writeFileSync(path.join(source,'settings.json'),JSON.stringify({language:'Eng
     if(['pin','worship','save'].includes(action)&&!await button.isVisible())await page.locator('[data-control-menu] summary').click();
     await button.click();
   };
+  const startThroughChooser=async()=>{
+    await page.locator('[data-consumer-prepare="start"]').click();
+    await page.locator('dialog[open]').waitFor();
+    assert.equal(await page.evaluate(()=>window.previewShell.getObserver().session.control.state),'stopped');
+    await page.locator('[data-operator="new-listen"]').click();
+    await page.waitForFunction(()=>window.previewShell.getObserver().session.control.state==='running',null,{timeout:60000});
+    await page.locator('dialog[open]').waitFor({state:'hidden'});
+  };
   await click('pin');assert.equal(await application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].isAlwaysOnTop()),true);
   await click('pin');assert.equal(await application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].isAlwaysOnTop()),false);
   checks.push('Native Always on top readback toggles both ways; Detector window only.');
@@ -28,7 +36,7 @@ fs.writeFileSync(path.join(source,'settings.json'),JSON.stringify({language:'Eng
   assert.equal(JSON.parse(fs.readFileSync(path.join(profile,'operator-state.json'))).worship,true);
   await page.evaluate(async()=>{const s=window.previewShell.getObserver().session;await window.verseviewDesktop.editOutline(s.session_id,s.control.outline.revision,'Saved operator note');});
   await page.waitForFunction(()=>window.previewShell.getObserver().session.control.outline.text==='Saved operator note');
-  await page.locator('[data-consumer-prepare="start"]').click();await page.waitForFunction(()=>window.previewShell.getObserver().session.control.state==='running');
+  await startThroughChooser();
   await page.waitForFunction(()=>window.previewShell.getObserver().session.delivery_events.some(e=>e.reference==='John 3:17'&&e.stage==='worship'));
   assert.equal(await page.evaluate(()=>window.previewShell.getObserver().session.delivery_events.some(e=>e.outcome==='COMMAND_ACCEPTED')),false);
   assert.ok(await page.locator('[data-speech-stream="secondary"]').innerText());
@@ -48,7 +56,7 @@ fs.writeFileSync(path.join(source,'settings.json'),JSON.stringify({language:'Eng
   await application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(1180,880));
   checks.push('Compact Saved sessions popup reads bilingual originals; narrow dialog remains bounded; native Escape closes and returns focus.');
   await click('worship');await page.waitForFunction(()=>!window.previewShell.getObserver().session.control.operator.worship);
-  await page.locator('[data-consumer-prepare="start"]').click();await page.waitForFunction(()=>window.previewShell.getObserver().session.control.state==='running');
+  await startThroughChooser();
   await page.waitForFunction(()=>window.previewShell.getObserver().session.control.pending.length>0);
   await click('emergency');await page.waitForFunction(()=>window.previewShell.getObserver().session.control.operator.status==='saved'&&window.previewShell.getObserver().session.control.operator.emergency,{timeout:40000});
   let op=await page.evaluate(()=>window.previewShell.getObserver().session.control.operator);
@@ -59,9 +67,9 @@ fs.writeFileSync(path.join(source,'settings.json'),JSON.stringify({language:'Eng
   assert.equal(JSON.stringify(emergency).includes('SYNTHETIC-ONLY'),false);
   await click('open');await page.locator('[data-operator="preview"]').first().click();
   await page.waitForFunction(()=>window.previewShell.getObserver().session.control.operator.library.selected?.id===window.previewShell.getObserver().session.control.operator.saved.id);
-  await page.locator('[data-operator="resume"]').click();await page.waitForFunction(()=>window.previewShell.getObserver().session.control.recovery.status==='staged');
-  assert.equal(await page.evaluate(()=>window.previewShell.getObserver().session.control.state),'stopped');
-  checks.push('Emergency blocks delivery, cancels held approval, stops and confirms an AI-free bilingual saved record. Resume stages it without starting or presenting.');
+  await page.locator('[data-operator="resume-listen"]').click();await page.waitForFunction(()=>window.previewShell.getObserver().session.control.state==='running',null,{timeout:60000});
+  await page.locator('dialog[open]').waitFor({state:'hidden'});
+  checks.push('Emergency blocks delivery, cancels held approval, stops and confirms an AI-free bilingual saved record. Explicit Resume & listen stages the selected revision, waits for readiness and starts once.');
   await page.screenshot({path:path.join(output,'operator-emergency-saved.png')});
   await page.keyboard.press('Escape');
   const environment=await page.evaluate(()=>window.verseviewDesktop.environment());
