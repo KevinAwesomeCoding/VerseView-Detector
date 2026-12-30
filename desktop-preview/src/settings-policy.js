@@ -7,6 +7,8 @@
   const languages = { English: 'en', Malayalam: 'ml', Hindi: 'hi', 'Multi-Language': 'multi' };
   const providers = { deepgram: 'Deepgram', sarvam: 'Sarvam AI', assemblyai_pro: 'AssemblyAI (Universal-3 Pro)',
     assemblyai_multilingual: 'AssemblyAI (Universal-3 Multilingual)', gladia: 'Gladia', gcp: 'Google Cloud STT', local_whisper: 'Local Whisper' };
+  // Operator-reported combinations only; this is provenance, not a benchmark or a credential check.
+  const operatorReported = new Set(['en:deepgram', 'ml:gcp', 'ml:sarvam']);
   const bibles = ['KJV', 'WEB', 'ASV', 'NET', 'NLT', 'NIV', 'ESV', 'NASB', 'NKJV', 'AMP', 'CSB', 'MSG', 'OEB', 'WEBBE'];
   const detectionDefaults = {confidence: .75, manual_confirm: true, verify: true, verse_interrupt: false, spoken_numeral_mode: false, smart_amen: true, auto_clear_verse: true, auto_clear_verse_seconds: 60, auto_save_notes: true};
   const watcherDefaults = {watcher_enabled:false,watcher_provider:'groq',watcher_batch_interval:5,watcher_auto_confidence:.85,watcher_passive_confidence:.60,watcher_window_lines:10,watcher_window_seconds:40,watcher_cooldown:60};
@@ -14,8 +16,8 @@
   const freepiRoleAcks=[['watcher_provider','freepi_watcher_data_ack'],['outline_provider','freepi_outline_data_ack'],['summary_provider','freepi_summary_data_ack']];
   const freepiActive=values=>['onwards_provider','watcher_provider','outline_provider','summary_provider'].some(key=>values?.[key]==='freepi');
   const freepiAckComplete=values=>freepiRoleAcks.every(([route,ack])=>values?.[route]!=='freepi'||values?.[ack]===true);
-  const defaults={...detectionDefaults,...watcherDefaults,...session.defaults,...options.defaults};
-  const fields = ['language', 'stt_engine', 'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine', 'mic_index', 'mic_device_key', 'remote_url', 'bible_translation', ...Object.keys(defaults)];
+  const defaults={stt_model:'auto',secondary_stt_model:'auto',...detectionDefaults,...watcherDefaults,...session.defaults,...options.defaults};
+  const fields = ['language', 'stt_engine', 'stt_model', 'dual_stt_enabled', 'secondary_language', 'secondary_stt_engine', 'secondary_stt_model', 'mic_index', 'mic_device_key', 'remote_url', 'bible_translation', ...Object.keys(defaults)];
   function providersFor(language) {
     const allowed = ['deepgram', 'gladia', 'gcp', 'local_whisper'];
     if (['ml', 'hi'].includes(language)) allowed.splice(1, 0, 'sarvam');
@@ -24,6 +26,7 @@
     if (language === 'multi') allowed.splice(1, 0, 'assemblyai_multilingual');
     return allowed;
   }
+  function providerIsReported(language, provider) { return operatorReported.has(`${language}:${provider}`); }
   function validField(key, value) {
     if(Object.hasOwn(options.defaults,key))return options.valid(key,value);
     if(Object.hasOwn(session.defaults,key))return session.valid(key,value);
@@ -39,6 +42,7 @@
     if (Object.hasOwn(detectionDefaults, key)) return typeof value === 'boolean';
     if (key === 'language') return typeof value === 'string' && Object.hasOwn(languages, value);
     if (['stt_engine', 'secondary_stt_engine'].includes(key)) return typeof value === 'string' && Object.hasOwn(providers, value);
+    if (['stt_model','secondary_stt_model'].includes(key)) return ['auto','nova-3','nova-2'].includes(value);
     if (key === 'dual_stt_enabled') return typeof value === 'boolean';
     if (key === 'secondary_language') return value === null || ['en', 'ml', 'hi'].includes(value);
     if (key === 'mic_index') return Number.isSafeInteger(value) && value >= 0;
@@ -99,7 +103,7 @@
       .filter(item => item && Number.isSafeInteger(item.id) && item.id >= 0 && typeof item.label === 'string')
       .map(item => ({ id: item.id, stable_id: typeof item.stable_id === 'string' && /^[a-f0-9]{32}$/.test(item.stable_id) ? item.stable_id : '', label: item.label.slice(0, 160), is_default: item.is_default === true })) };
   }
-  const api = Object.freeze({ languages, providers, bibles, fields, watcherProviders, freepiRoleAcks, freepiActive, freepiAckComplete, providersFor, validatePatch, decode });
+  const api = Object.freeze({ languages, providers, bibles, fields, watcherProviders, freepiRoleAcks, freepiActive, freepiAckComplete, providersFor, providerIsReported, validatePatch, decode });
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.settingsPolicy = api;
 })(globalThis);

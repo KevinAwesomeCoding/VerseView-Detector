@@ -19,6 +19,12 @@ test('settings boundary allows only typed non-secret fields', () => {
     assert.throws(() => policy.validatePatch(patch));
   }
 });
+test('per-stream recognition models accept only reviewed Deepgram choices and provider defaults',()=>{
+ assert.deepEqual(policy.validatePatch({stt_model:'nova-2',secondary_stt_model:'nova-3'}),{stt_model:'nova-2',secondary_stt_model:'nova-3'});
+ assert.throws(()=>policy.validatePatch({stt_model:'arbitrary-model'}));
+ const decoded=policy.decode({revision:'a'.repeat(32),values:{...values,stt_model:'nova-2'},devices:[]});
+ assert.equal(decoded.values.stt_model,'nova-2');
+});
 test('settings URLs exclude secrets, file schemes and malformed ports', () => {
   for (const url of ['file:///tmp/a', 'http://user:password@host/', 'http://host/?token=private',
     'http://host/#private', 'http://host:0/', 'http://host:99999/', 'http://bad host/']) {
@@ -46,6 +52,13 @@ test('supported provider options depend on language', () => {
   assert.equal(policy.providersFor('ml').includes('gcp'), true);
   assert.equal(policy.providersFor('hi').includes('assemblyai_pro'), false);
   assert.equal(policy.providersFor('multi').includes('assemblyai_multilingual'), true);
+});
+test('provider verification is limited to operator-reported language combinations',()=>{
+ assert.equal(policy.providerIsReported('en','deepgram'),true);
+ assert.equal(policy.providerIsReported('ml','gcp'),true);
+ assert.equal(policy.providerIsReported('ml','sarvam'),true);
+ assert.equal(policy.providerIsReported('en','gladia'),false);
+ assert.equal(policy.providerIsReported('hi','deepgram'),false);
 });
 function setup(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vv-settings-boundary-'));

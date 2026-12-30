@@ -57,6 +57,7 @@ class ObserverPublisher:
                 value = config.get("streams", {}).get(role, {})
                 streams[role] = {"language": _text(value.get("language"), 24),
                                  "provider": _text(value.get("provider"), 64),
+                                 "model": value.get("model") if value.get("model") in ("nova-3", "nova-2") else "",
                                  "enabled": bool(value.get("enabled"))}
             self._data = {"schema": 1, "session_id": uuid.uuid4().hex,
                           "pid": os.getpid(), "origin": "callback-replay" if origin == "callback-replay" else "engine",
@@ -82,7 +83,30 @@ class ObserverPublisher:
                 return
             data = self._data
             role = values.get("stream")
-            if kind == "transcript" and role in ("primary", "secondary"):
+            if kind == "config":
+                incoming = values.get('value', {})
+                incoming_streams = incoming.get('streams', {}) if isinstance(incoming, dict) else {}
+                safe_streams = {}
+                for stream_role in ('primary', 'secondary'):
+                    item = incoming_streams.get(stream_role) if isinstance(incoming_streams, dict) else None
+                    current = data['config']['streams'][stream_role]
+                    if not isinstance(item, dict) or type(item.get('enabled')) is not bool:
+                        safe_streams[stream_role] = dict(current)
+                        continue
+                    model = item.get('model') if item.get('model') in ('nova-3', 'nova-2') else ''
+                    safe_streams[stream_role] = {
+                        'language': _text(item.get('language'), 24),
+                        'provider': _text(item.get('provider'), 64),
+                        'model': model,
+                        'enabled': item['enabled']}
+                translation = incoming.get('bible_translation') if isinstance(incoming, dict) else None
+                config = {'streams': safe_streams,
+                          'bible_translation': _text(translation, 64)
+                          if isinstance(translation, str) else data['config']['bible_translation']}
+                if data['config'] == config:
+                    return
+                data['config'] = config
+            elif kind == "transcript" and role in ("primary", "secondary"):
                 stream = data["config"]["streams"][role]
                 row = {"id": uuid.uuid4().hex, "stream": role, "timestamp": _now(),
                        "language": stream["language"], "provider": stream["provider"],

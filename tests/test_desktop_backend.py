@@ -266,6 +266,27 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(store.read()['apply_effects']['streams'], ['primary', 'secondary'])
         self.assertFalse(store.read()['apply_effects'].get('pending', False))
 
+    def test_engine_reconnect_callback_completes_the_attached_profile_store(self):
+        from concurrent.futures import Future
+        from desktop_backend import EngineRuntime
+        self.state = 'running'
+        runtime = SimpleNamespace(active_settings=lambda: {**settings.DEFAULTS},
+                                  apply_live_settings=Mock(return_value={'pending': True, 'status': 'reconnecting',
+                                                                         'streams': ['secondary']}))
+        store = ProfileStore(settings, lambda: self.state, self.store.devices, runtime=runtime)
+        _, revision = store.load()
+        store.apply({'dual_stt_enabled': True, 'secondary_language': 'en'}, revision)
+        engine_runtime = EngineRuntime.__new__(EngineRuntime)
+        engine_runtime.profile_store = store
+        engine_runtime.settings_lock = threading.RLock()
+        engine_runtime._active_settings = {**settings.DEFAULTS}
+        engine_runtime._reconnect_pending = True
+        future = Future(); future.set_result({'restarted': ['secondary']})
+        engine_runtime._finish_stream_reconnect(future, {'dual_stt_enabled': True, 'secondary_language': 'en'})
+        self.assertEqual(store.read()['apply_effects']['status'], 'applied')
+        self.assertFalse(store.read()['apply_effects']['pending'])
+        self.assertFalse(engine_runtime._reconnect_pending)
+
     def test_runtime_routes_shared_mic_to_both_streams_and_primary_language_only_to_primary(self):
         from desktop_backend import EngineRuntime
         from concurrent.futures import Future

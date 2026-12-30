@@ -2985,7 +2985,7 @@ def configure(
     gui_app=None,
     bridge_ready_callback=None,
     dual_stt_enabled=False, secondary_language=None, secondary_stt_engine="deepgram",
-    assemblyai_api_key="", stt_engine="deepgram",
+    assemblyai_api_key="", stt_engine="deepgram", stt_model="nova-3", secondary_stt_model="nova-3",
     aai_turn_cutoff=5,
     gcp_interim_flush=4,
     malayalam_transliteration=False,
@@ -3530,6 +3530,9 @@ def configure(
         normalize_numbers_only = norm_eng
         AAI_LANGUAGE           = "multi"
 
+    if stt_engine == "deepgram" and stt_model in ("nova-3", "nova-2"):
+        DEEPGRAM_MODEL = stt_model
+
     # ── Dual STT — secondary stream configuration ──
     DUAL_STT_ENABLED   = dual_stt_enabled
     SECONDARY_LANGUAGE = secondary_language
@@ -3553,6 +3556,8 @@ def configure(
             SECONDARY_DEEPGRAM_LANGUAGE = "multi"
             SECONDARY_DEEPGRAM_MODEL    = "nova-3"
             SECONDARY_PARSER            = parse_eng
+        if secondary_stt_engine == "deepgram" and secondary_stt_model in ("nova-3", "nova-2"):
+            SECONDARY_DEEPGRAM_MODEL = secondary_stt_model
 
         # Route secondary stream: Sarvam only for ml+sarvam, AAI for any assemblyai* code, else Deepgram
         # Normalize "assemblyai_pro" / "assemblyai_multilingual" → "assemblyai" so
@@ -3624,8 +3629,10 @@ def configure(
 
     if begin_observer_session:
         _observer_begin({"streams": {
-            "primary": {"language": PRIMARY_LANGUAGE, "provider": _stream_engine(False), "enabled": True},
+            "primary": {"language": PRIMARY_LANGUAGE, "provider": _stream_engine(False),
+                        "model": DEEPGRAM_MODEL if STT_ENGINE == 'deepgram' else '', "enabled": True},
             "secondary": {"language": SECONDARY_LANGUAGE, "provider": _stream_engine(True),
+                          "model": SECONDARY_DEEPGRAM_MODEL if SECONDARY_STT_ENGINE == 'deepgram' else '',
                           "enabled": bool(DUAL_STT_ENABLED and SECONDARY_LANGUAGE)}},
             "bible_translation": BIBLE_TRANSLATION})
 
@@ -8779,6 +8786,8 @@ def install_live_stt_settings(values):
     else:
         USE_SARVAM, DEEPGRAM_LANGUAGE, DEEPGRAM_MODEL = False, 'multi', 'nova-3'
         PRIMARY_PARSER = parse_eng
+    if STT_ENGINE == 'deepgram' and values.get('stt_model') in ('nova-3', 'nova-2'):
+        DEEPGRAM_MODEL = values['stt_model']
     SECONDARY_LANGUAGE = values.get('secondary_language')
     DUAL_STT_ENABLED = values.get('dual_stt_enabled') is True
     raw_secondary = values.get('secondary_stt_engine', 'deepgram')
@@ -8786,6 +8795,8 @@ def install_live_stt_settings(values):
     SECONDARY_USE_SARVAM = SECONDARY_LANGUAGE == 'ml' and raw_secondary == 'sarvam'
     SECONDARY_DEEPGRAM_LANGUAGE = 'en' if SECONDARY_LANGUAGE == 'ml' else (SECONDARY_LANGUAGE or 'en')
     SECONDARY_DEEPGRAM_MODEL = 'nova-3'
+    if SECONDARY_STT_ENGINE == 'deepgram' and values.get('secondary_stt_model') in ('nova-3', 'nova-2'):
+        SECONDARY_DEEPGRAM_MODEL = values['secondary_stt_model']
     SECONDARY_PARSER = parse_ml if SECONDARY_LANGUAGE == 'ml' else parse_hindi if SECONDARY_LANGUAGE == 'hi' else parse_eng
 
 
@@ -8883,9 +8894,11 @@ async def restart_stt_streams(roles, values, *, secondary_enabled=None, rollback
                 logger.error('Live STT replacement and stream recovery both failed. Stop and restart listening.')
         raise RuntimeError('A replacement stream failed to open; previous streams were restored when possible.') from exc
     _observer_emit('config', value={'streams': {
-        'primary': {'enabled': True, 'language': PRIMARY_LANGUAGE, 'provider': _stream_engine(False)},
+        'primary': {'enabled': True, 'language': PRIMARY_LANGUAGE, 'provider': _stream_engine(False),
+                    'model': DEEPGRAM_MODEL if STT_ENGINE == 'deepgram' else ''},
         'secondary': {'enabled': bool(DUAL_STT_ENABLED and SECONDARY_LANGUAGE),
-                      'language': SECONDARY_LANGUAGE, 'provider': _stream_engine(True)}}})
+                      'language': SECONDARY_LANGUAGE, 'provider': _stream_engine(True),
+                      'model': SECONDARY_DEEPGRAM_MODEL if SECONDARY_STT_ENGINE == 'deepgram' else ''}}})
     return {'restarted': selected, 'secondary_enabled': bool(DUAL_STT_ENABLED and SECONDARY_LANGUAGE)}
 
 
@@ -9130,8 +9143,10 @@ def build_stt_provider_for_settings(values: dict, is_secondary: bool = False):
     rate, chunk = values.get('rate', RATE), values.get('chunk', CHUNK)
     tag = _stt_tag(engine_name, is_secondary)
     if engine_name == 'deepgram':
+        model_key = 'secondary_stt_model' if is_secondary else 'stt_model'
+        model = values.get(model_key) if values.get(model_key) in ('nova-3', 'nova-2') else 'nova-3'
         return DeepgramProvider({'api_key': values.get('deepgram_api_key', ''), 'language': 'en' if language == 'ml' else language,
-                                 'model': 'nova-3', 'rate': rate, 'chunk': chunk, 'tag': tag})
+                                 'model': model, 'rate': rate, 'chunk': chunk, 'tag': tag})
     if engine_name == 'assemblyai':
         return AssemblyAIProvider({'api_key': values.get('assemblyai_api_key', ''),
             'language': ('multi' if raw_provider == 'assemblyai_multilingual' else language),

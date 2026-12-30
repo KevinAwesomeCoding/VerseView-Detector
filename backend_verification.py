@@ -69,6 +69,14 @@ def isolated_engine(engine, silent=False, notes_fixture=False):
             if engine.LIVE_POINTS_ENABLED:
                 handler('The next synthetic section adds enough new spoken material to exercise another outline update while an operator corrects the notes.', True)
         await engine.stop_event.wait()
+    def launch_verification_stream(_controller, is_secondary=False, *, prepared_provider=None, generation=None):
+        """Model the readiness contract for an isolated live stream replacement."""
+        role = 'secondary' if is_secondary else 'primary'
+        task = asyncio.create_task(speech(is_secondary))
+        task._verseview_stream_ready = asyncio.Event()
+        task._verseview_stream_ready.set()
+        engine._observer_emit('stream', stream=role, state='running')
+        return task
     with ExitStack() as stack:
         if engine.LIVE_POINTS_ENABLED:
             real_outline_loop=engine.live_points_loop
@@ -100,8 +108,7 @@ def isolated_engine(engine, silent=False, notes_fixture=False):
         for name, value in [('VerseController', lambda: controller), ('reconcile_chromedriver_cache', Mock()),
                             ('multi_fetch', Mock(return_value='Isolated verse text')), ('_trigger_atem_keyer', Mock()),
                             ('send_to_discord', Mock()), ('_start_bot_bridge', None),
-                            ('PANIC_KEY', None),
-                            ('launch_stt_task', lambda _ctrl, is_secondary=False: asyncio.create_task(speech(is_secondary)))]:
+                            ('PANIC_KEY', None), ('launch_stt_task', launch_verification_stream)]:
             stack.enter_context(patch.object(engine, name, value))
         stack.enter_context(patch('requests.sessions.Session.request', side_effect=AssertionError('Live HTTP forbidden in verification')))
         yield
