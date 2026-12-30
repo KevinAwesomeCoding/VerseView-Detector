@@ -5866,7 +5866,8 @@ class VerseController:
                 else:
                     book_chapter_key += " " + parts[-1]
             
-                if (self.last_sent == ref and _last_presented_book_chapter == book_chapter_key and
+            manual_discord_action = source == 'DISCORD-MANUAL'
+            if (not manual_discord_action and self.last_sent == ref and _last_presented_book_chapter == book_chapter_key and
                     (now - _last_presented_time) < 10):
                     logger.debug(f"Skipped duplicate chapter within 10s: {ref}")
                     event("dedup", "SUPPRESSED", "Previously accepted reference is within chapter cooldown",
@@ -5879,15 +5880,21 @@ class VerseController:
                 event("dedup", "SUPPRESSED", "Previous PRESENT click failed with uncertain delivery",
                       guard="uncertain_command", cooldown_remaining_s=max(20, DEDUP_WINDOW) - (now - uncertain_at))
                 return False
-            # Bug 3: 20-second deduplication for exact verse matches (always applies)
+            # Explicit Discord operator actions may intentionally re-present or
+            # backtrack to a verse already shown. Automatic sources keep both
+            # exact-reference dedup windows; uncertain browser delivery remains
+            # guarded for every source.
+            if manual_discord_action:
+                event("manual_repeat", "AUTHORIZED", "Explicit Discord command requested this presentation",
+                      guard="manual_operator_action")
             if ref in self.history:
                 elapsed = now - self.history[ref]
-                if elapsed < 20:
+                if elapsed < 20 and not manual_discord_action:
                     logger.info(f"🔁 Suppressed duplicate: {ref} (within 20s window, {elapsed:.1f}s elapsed)")
                     event("dedup", "SUPPRESSED", "Previously accepted reference is within exact-reference cooldown",
                           guard="exact_reference_dedup", cooldown_remaining_s=20 - elapsed)
                     return False
-            if ref in self.history and (now - self.history[ref]) < DEDUP_WINDOW:
+            if ref in self.history and (now - self.history[ref]) < DEDUP_WINDOW and not manual_discord_action:
                 logger.debug(f"Skipped duplicate: {ref}")
                 event("dedup", "SUPPRESSED", "Previously accepted reference is within configured dedup window",
                       guard="DEDUP_WINDOW", cooldown_remaining_s=DEDUP_WINDOW - (now - self.history[ref]))

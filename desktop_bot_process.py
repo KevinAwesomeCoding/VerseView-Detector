@@ -72,7 +72,7 @@ def verification_main():
                 if 'engine running' in bridge_request(base,'/status')[1].lower():break
                 time.sleep(.1)
             else:raise SystemExit('Synthetic engine did not start')
-            for route,params,expected in [('/goto',{'ref':'John 3:19'},200),('/next',None,200),('/prev',None,409),('/present',None,409),('/version',None,200),('/clear',None,200),('/close',None,200)]:
+            for route,params,expected in [('/goto',{'ref':'John 3:19'},200),('/next',None,200),('/prev',None,200),('/present',None,200),('/version',None,200),('/clear',None,200),('/close',None,200)]:
                 code,_=bridge_request(base,route,params);emit('qa',route=route,code=code)
                 if code!=expected:raise SystemExit('Synthetic route failed')
     for line in sys.stdin:

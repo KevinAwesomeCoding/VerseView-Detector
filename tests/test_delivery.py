@@ -328,6 +328,21 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len({e['candidate_id'] for e in events}), 1)
         self.assertFalse(self.events('PRESENTATION_CONFIRMED'))
 
+    def test_discord_manual_backtracking_bypasses_only_exact_duplicate_windows(self):
+        self.assertTrue(engine.deliver_verse('John 3:16', self.ctrl, bypass_cooldown=True,
+                                             source='DISCORD-MANUAL', stream='unknown', candidate_id='a'*32))
+        self.assertTrue(engine.deliver_verse('John 3:17', self.ctrl, bypass_cooldown=True,
+                                             source='DISCORD-MANUAL', stream='unknown', candidate_id='b'*32))
+        self.assertTrue(engine.deliver_verse('John 3:16', self.ctrl, bypass_cooldown=True,
+                                             source='DISCORD-MANUAL', stream='unknown', candidate_id='c'*32))
+        self.assertFalse(engine.deliver_verse('John 3:16', self.ctrl, bypass_cooldown=True,
+                                              source='PARSER', stream='primary', candidate_id='d'*32))
+        self.assertTrue(any(row['stage']=='manual_repeat' and row['outcome']=='AUTHORIZED'
+                            for row in self.events()))
+        self.ctrl._uncertain_sends['John 3:16']=1000
+        self.assertFalse(engine.deliver_verse('John 3:16', self.ctrl, bypass_cooldown=True,
+                                              source='DISCORD-MANUAL', stream='unknown', candidate_id='e'*32))
+
     def test_changed_verse_in_same_chapter_passes(self):
         self.assertTrue(self.send())
         with patch.object(engine.time, 'time', return_value=1005):
