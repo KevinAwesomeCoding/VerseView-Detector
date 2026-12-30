@@ -27,9 +27,16 @@ class DesktopBot:
         self.proof=None;self.closed=False
         self.logger=logging.getLogger('desktop.bot.'+str(id(self)))
         self.logger.setLevel(logging.INFO);self.logger.propagate=False
-        directory=Path(runtime.profile)/'Logs';directory.mkdir(mode=0o700,parents=True,exist_ok=True)
-        handler=RotatingFileHandler(directory/'discord-bot.log',maxBytes=2*1024*1024,backupCount=2,encoding='utf-8')
-        if os.name!='nt':os.chmod(handler.baseFilename,0o600)
+        handler=None
+        try:
+            directory=Path(runtime.profile)/'Logs';directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+            handler=RotatingFileHandler(directory/'discord-bot.log',maxBytes=2*1024*1024,backupCount=2,encoding='utf-8')
+            if os.name!='nt':os.chmod(handler.baseFilename,0o600)
+        except OSError:
+            # Bot diagnostics are optional; an unwritable log must not prevent
+            # the engine backend from reaching ready when the bot is unused.
+            if handler is not None:handler.close()
+            handler=logging.NullHandler()
         self.logger.addHandler(handler)
 
     def snapshot(self):

@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -26,6 +27,17 @@ class BotTests(unittest.TestCase):
     def runtime(self,path):
         return SimpleNamespace(profile=path,verification=True,state=lambda:'running',stop_requested=threading.Event(),
                                publisher=ObserverPublisher(True,path),engine=engine)
+
+    def test_unavailable_bot_log_does_not_block_backend_construction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch('desktop_bot.RotatingFileHandler', side_effect=PermissionError('log unavailable')):
+                bot=DesktopBot(SimpleNamespace(profile=Path(directory)), lambda: ({}, 'revision'))
+            try:
+                self.assertTrue(any(isinstance(handler, logging.NullHandler) for handler in bot.logger.handlers))
+            finally:
+                for handler in list(bot.logger.handlers):
+                    bot.logger.removeHandler(handler)
+                    handler.close()
 
     def test_navigation_uses_known_canonical_bounds_and_never_guesses_context(self):
         with patch.multiple(engine,current_book='John',current_chapter='3',current_verse='36'):
