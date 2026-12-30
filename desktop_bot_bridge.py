@@ -192,7 +192,8 @@ class _ManagedHandler(_BridgeHandler):
                         current_reference(engine) if self.route=='/present' else stepped_reference(engine,1 if self.route=='/next' else -1))
                     if not reference or len(reference)>128:self._send(409,'Explicit verse required');return
                     ok=self.bridge.present(reference,self.request_id)
-                    reason='Browser command accepted; verify the visible output.' if ok else self.bridge.rejection_reason(engine,self.request_id,reference)
+                    reason=(f'Browser command accepted for {normalized_reference(engine,reference)}. Verify the visible output.'
+                            if ok else self.bridge.rejection_reason(engine,self.request_id,reference))
                     self._send(200 if ok else 409,reason);return
                 if self.route=='/clear':return self._handle_clear({})
                 if self.route=='/close':return self._handle_close({})

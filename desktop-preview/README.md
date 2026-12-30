@@ -94,6 +94,12 @@ and previous use known engine context; send an explicit reference after changing
 presentation elsewhere. See [bot verification](BOT_VERIFICATION.md) for mocks,
 actual artifacts and remaining real Discord/platform checks.
 
+Verse control panels track the canonical reference accepted by the local
+delivery guard. Navigation updates the same panel in place; if Discord refuses
+the edit, the existing panel stays available and the bot gives an explicit
+recovery instruction. Stable button IDs let panels opened before a bot restart
+resume through the newly registered view.
+
 Smart Schedule now shares the legacy local timetable: Saturday Malayalam;
 Sunday English from 09:10, Malayalam from 10:40 and Hindi from 16:40. In the
 standalone preview it resolves when you explicitly press Start. English uses

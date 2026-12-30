@@ -36,6 +36,7 @@ import logging
 import urllib.error
 import urllib.parse
 import urllib.request
+import re
 from desktop_bot_process import bridge_request, emit, owned_lifetime, verification_main
 
 if os.getenv('VV_BOT_VERIFY') == '1':
@@ -122,56 +123,64 @@ def _panel_text(ref: str, note: str = "") -> str:
     return txt
 
 
-async def _repost_panel(interaction: discord.Interaction, ref: str, note: str):
-    """Delete the message the button lives on and post a FRESH panel.
+def _panel_reference(interaction: discord.Interaction, fallback: str = "") -> str:
+    content = getattr(getattr(interaction, "message", None), "content", "") or ""
+    match = re.search(r"Verse control\s+—\s+`([^`]+)`", content)
+    return match.group(1) if match else fallback
 
-    This is the verse-modifier "refresh" behaviour: every action retires the old
-    buttons and posts a new message with a brand-new working set, so the panel
-    never goes stale and the latest action is always reflected at the bottom of
-    the channel.
-    """
+
+def _accepted_reference(body: str, fallback: str) -> str:
+    match = re.search(r"Browser command accepted for (.+?)\. Verify the visible output\.", body or "")
+    return match.group(1) if match else fallback
+
+
+async def _repost_panel(interaction: discord.Interaction, ref: str, note: str):
+    """Edit the active panel in place; retain it if Discord rejects the edit."""
     new_view = VerseControlView(ref)
     try:
-        await interaction.channel.send(content=_panel_text(ref, note), view=new_view)
+        await interaction.message.edit(content=_panel_text(ref, note), view=new_view)
     except Exception as exc:
-        logger.error(f"Could not post refreshed panel: {exc}")
-    try:
-        await interaction.message.delete()
-    except Exception:
-        pass  # already gone, or missing Manage Messages — non-fatal
+        logger.warning('Could not refresh Discord verse panel (%s); preserving existing panel', type(exc).__name__)
+        try:
+            await interaction.followup.send('The action response is above, but the control panel could not be refreshed. Use /verse with an explicit reference to create a current panel.', ephemeral=True)
+        except Exception:
+            pass
 
 
 class VerseControlView(discord.ui.View):
     """Buttons attached to a verse message. timeout=None keeps them live for the
-    whole bot session (they stop working only if the bot process restarts)."""
+    whole bot session. Stable custom IDs allow existing panels to be restored."""
 
-    def __init__(self, ref: str):
+    def __init__(self, ref: str = ""):
         super().__init__(timeout=None)
         self.ref = ref
 
-    @discord.ui.button(label="Re-send", emoji="🔁", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Re-send", emoji="🔁", style=discord.ButtonStyle.success, custom_id="verseview:panel:resend")
     async def resend(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
-        status, body = await _call("/goto", {"ref": self.ref})
-        await _repost_panel(interaction, self.ref, _reply(status, body))
+        ref = _panel_reference(interaction, self.ref)
+        status, body = await _call("/goto", {"ref": ref})
+        await _repost_panel(interaction, _accepted_reference(body, ref) if status == 200 else ref, _reply(status, body))
 
-    @discord.ui.button(label="Clear", emoji="⛔", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Clear", emoji="⛔", style=discord.ButtonStyle.danger, custom_id="verseview:panel:clear")
     async def clear(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         status, body = await _call("/clear")
-        await _repost_panel(interaction, self.ref, _reply(status, body))
+        await _repost_panel(interaction, _panel_reference(interaction, self.ref), _reply(status, body))
 
-    @discord.ui.button(label="Prev", emoji="◀", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Prev", emoji="◀", style=discord.ButtonStyle.secondary, custom_id="verseview:panel:prev")
     async def prev(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         status, body = await _call("/prev")
-        await _repost_panel(interaction, self.ref, _reply(status, body))
+        ref = _panel_reference(interaction, self.ref)
+        await _repost_panel(interaction, _accepted_reference(body, ref) if status == 200 else ref, _reply(status, body))
 
-    @discord.ui.button(label="Next", emoji="▶", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Next", emoji="▶", style=discord.ButtonStyle.secondary, custom_id="verseview:panel:next")
     async def next_verse(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         status, body = await _call("/next")
-        await _repost_panel(interaction, self.ref, _reply(status, body))
+        ref = _panel_reference(interaction, self.ref)
+        await _repost_panel(interaction, _accepted_reference(body, ref) if status == 200 else ref, _reply(status, body))
 
 
 # ── Client factory ─────────────────────────────────────────────────────────────
@@ -186,6 +195,7 @@ def build_client() -> discord.Client:
     intents = discord.Intents.default()
     client  = discord.Client(intents=intents)
     tree    = app_commands.CommandTree(client)
+    client.add_view(VerseControlView())
 
     # ── Engine power ──────────────────────────────────────────────────────────
     @tree.command(name="start", description="Power on the VerseView engine on the host machine")
@@ -214,6 +224,7 @@ def build_client() -> discord.Client:
         status, body = await _call("/goto", {"ref": ref})
         note = _reply(status, body or f"Presented {ref}")
         if status == 200:
+            ref = _accepted_reference(body, ref)
             # Post the verse-modifier control panel with fresh buttons.
             await interaction.followup.send(content=_panel_text(ref, note),
                                             view=VerseControlView(ref))

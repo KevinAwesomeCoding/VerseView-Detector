@@ -128,6 +128,18 @@ class BotTests(unittest.TestCase):
                 self.assertNotIn('command accepted',body.lower())
         finally:bridge.stop()
 
+    def test_accepted_manual_reference_returns_canonical_reference_for_panel(self):
+        runtime=SimpleNamespace(state=lambda:'running',stop_requested=threading.Event(),engine=engine)
+        bridge=ManagedBotBridge(runtime);bridge.start()
+        try:
+            with patch.dict(os.environ,{'VV_BRIDGE_TOKEN':bridge.token}),\
+                 patch.object(engine,'deliver_verse',return_value=True),\
+                 patch.object(engine,'set_context'),patch.object(engine,'add_to_verse_history'):
+                code,body=bridge_request('http://127.0.0.1:'+str(bridge.port),'/goto',{'ref':'john 03:016'})
+            self.assertEqual(code,200)
+            self.assertIn('accepted for John 3:16',body)
+        finally:bridge.stop()
+
     def test_stop_drain_retains_ownership_until_inflight_command_finishes(self):
         runtime=SimpleNamespace(state=lambda:'running',stop_requested=threading.Event())
         bridge=ManagedBotBridge(runtime);entered=threading.Event();release=threading.Event()

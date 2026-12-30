@@ -50,6 +50,40 @@ class DiscordLifecycleTests(unittest.TestCase):
         self.assertEqual(events[0][1]['phase'], 'gateway_disconnected')
         self.assertEqual(events[1][1]['phase'], 'gateway_resumed')
 
+    def test_client_registers_restart_safe_panel_view(self):
+        with patch.object(bot.discord.Client, 'add_view') as add_view:
+            client = bot.build_client()
+        add_view.assert_called_once()
+        view = add_view.call_args.args[0]
+        self.assertIsInstance(view, bot.VerseControlView)
+        self.assertEqual(view.ref, '')
+        self.assertTrue(all(item.custom_id.startswith('verseview:panel:') for item in view.children))
+        self.assertTrue(all(item.is_persistent() for item in view.children))
+
+    def test_panel_navigation_tracks_canonical_accepted_reference(self):
+        view = bot.VerseControlView('John 3:19')
+        interaction = Mock()
+        interaction.message.content = bot._panel_text('John 3:19')
+        interaction.response.defer = AsyncMock()
+        interaction.message.edit = AsyncMock()
+        interaction.followup.send = AsyncMock()
+        with patch.object(bot, '_call', new=AsyncMock(return_value=(200, 'Browser command accepted for John 3:20. Verify the visible output.'))):
+            next_button = next(item for item in view.children if item.custom_id == 'verseview:panel:next')
+            asyncio.run(next_button.callback(interaction))
+        interaction.message.edit.assert_awaited_once()
+        self.assertIn('`John 3:20`', interaction.message.edit.await_args.kwargs['content'])
+        self.assertIsInstance(interaction.message.edit.await_args.kwargs['view'], bot.VerseControlView)
+
+    def test_failed_panel_edit_preserves_original_and_reports_recovery(self):
+        interaction = Mock()
+        interaction.message.edit = AsyncMock(side_effect=RuntimeError('permission denied'))
+        interaction.followup.send = AsyncMock()
+        asyncio.run(bot._repost_panel(interaction, 'John 3:20', 'accepted'))
+        interaction.message.delete.assert_not_called()
+        interaction.channel.send.assert_not_called()
+        interaction.followup.send.assert_awaited_once()
+        self.assertIn('/verse', interaction.followup.send.await_args.args[0])
+
 
 if __name__ == '__main__':
     unittest.main()
