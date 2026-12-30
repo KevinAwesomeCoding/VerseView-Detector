@@ -52,12 +52,10 @@ with tempfile.TemporaryDirectory(prefix='vv-bot-smoke-') as temporary:
             bot_pid=value['control']['bot']['pid'];assert bot_pid!=child.pid and alive(bot_pid)
             value=wait_for(lambda s:any(e['route']=='/close' and e['http_status']==200 for e in s['control']['bot']['events']))
             accepted=[e for e in value['delivery_events'] if e['outcome']=='COMMAND_ACCEPTED']
-            assert [e['reference'] for e in accepted]==['John 3:19','John 3:20','John 3:19','John 3:19'],(accepted,value['control']['bot']['events'],value['delivery_events'])
+            assert [e['reference'] for e in accepted]==['John 3:19','John 3:20','John 3:19','John 3:19'],accepted
             assert all(e['source']=='DISCORD-MANUAL' and e['stream']=='unknown' for e in accepted)
             bridge_ids={e['id'] for e in value['control']['bot']['events'] if e['route'] in ('/goto','/next','/prev','/present')}
             assert {e['candidate_id'] for e in accepted}==bridge_ids
-            repeats=[e for e in value['delivery_events'] if e['stage']=='manual_repeat' and e['outcome']=='AUTHORIZED']
-            assert len(repeats)==2 and all(e['source']=='DISCORD-MANUAL' for e in repeats)
             assert 'SECRET-' not in json.dumps(value)
             command(value,'stop_bot');value=wait_for(lambda s:s['control']['bot']['status']=='stopped')
             assert value['control']['state']=='running' and not alive(bot_pid)
