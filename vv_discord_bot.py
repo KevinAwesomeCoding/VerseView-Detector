@@ -32,6 +32,7 @@ Slash commands:
 import os
 import sys
 import asyncio
+import json
 import logging
 import urllib.error
 import urllib.parse
@@ -396,11 +397,26 @@ async def _run_forever():
         backoff = min(backoff * 2, 60)   # 5 → 10 → 20 → 40 → 60s cap
 
 
+def _verify_bundled_sdk():
+    """Import the packaged SDK and register commands without logging in."""
+    client = build_client()
+    names = sorted(command.name for command in client.tree.get_commands())
+    expected = ['clear', 'close', 'next', 'present', 'prev', 'start', 'status', 'stop', 'verse']
+    if names != expected:
+        raise RuntimeError('Discord command registration differs from the expected offline set')
+    print(json.dumps({'bundled_sdk': True, 'discord_version': discord.__version__,
+                      'commands': names, 'network_used': False}), flush=True)
+    asyncio.run(client.close())
+
+
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     try:
-        asyncio.run(owned_lifetime(_run_forever) if os.getenv('VV_MANAGED_BOT')=='1' else _run_forever())
+        if os.getenv('VV_BOT_SDK_VERIFY') == '1':
+            _verify_bundled_sdk()
+        else:
+            asyncio.run(owned_lifetime(_run_forever) if os.getenv('VV_MANAGED_BOT')=='1' else _run_forever())
     except KeyboardInterrupt:
         pass
     except Exception as exc:

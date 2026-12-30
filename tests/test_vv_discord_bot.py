@@ -1,4 +1,7 @@
 import asyncio
+import contextlib
+import io
+import json
 import os
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -73,6 +76,15 @@ class DiscordLifecycleTests(unittest.TestCase):
         self.assertEqual(view.ref, '')
         self.assertTrue(all(item.custom_id.startswith('verseview:panel:') for item in view.children))
         self.assertTrue(all(item.is_persistent() for item in view.children))
+
+    def test_offline_sdk_probe_registers_expected_commands_without_network(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            bot._verify_bundled_sdk()
+        result = json.loads(output.getvalue())
+        self.assertTrue(result['bundled_sdk'])
+        self.assertFalse(result['network_used'])
+        self.assertEqual(result['commands'], ['clear','close','next','present','prev','start','status','stop','verse'])
 
     def test_panel_navigation_tracks_canonical_accepted_reference(self):
         view = bot.VerseControlView('John 3:19')

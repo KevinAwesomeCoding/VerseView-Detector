@@ -144,3 +144,6 @@ navigation, denied restored-panel interactions, and malformed configuration.
 The real Discord connection and live operator permissions remain unverified.
 Server membership alone does not identify an operator; restrict bot command and
 panel channels to trusted operators.
+The native CI bot smoke also launches the freshly frozen backend with a
+content-free SDK probe. It imports the bundled discord.py, registers all nine
+commands and persistent buttons, and exits before any Discord network request.

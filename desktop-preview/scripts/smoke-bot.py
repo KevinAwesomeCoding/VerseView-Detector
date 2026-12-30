@@ -10,6 +10,11 @@ import uuid
 root=Path(__file__).resolve().parents[1]
 backend=Path((root/'backend-build/latest.txt').read_text(encoding='utf-8').strip())
 executable=backend/('VerseViewBackend.exe' if os.name=='nt' else 'VerseViewBackend')
+sdk_probe=subprocess.run([str(executable)],capture_output=True,text=True,timeout=30,env={**os.environ,
+    'VV_RUN_BOT':'1','VV_BOT_SDK_VERIFY':'1','VV_BOT_TOKEN':'SYNTHETIC-SDK-PROBE',
+    'VV_GUILD_ID':'123456789012345678'})
+if sdk_probe.returncode!=0 or '"bundled_sdk": true' not in sdk_probe.stdout or '"network_used": false' not in sdk_probe.stdout:
+    raise AssertionError(f'Frozen Discord SDK probe failed without connecting: {sdk_probe.stdout[-1000:]} {sdk_probe.stderr[-1000:]}')
 with tempfile.TemporaryDirectory(prefix='vv-bot-smoke-') as temporary:
     directory=Path(temporary);profile=directory/'QA/Backend';profile.mkdir(parents=True)
     settings=dict(language='English',stt_engine='deepgram',deepgram_api_key='SECRET-QA-STT',
@@ -74,7 +79,8 @@ with tempfile.TemporaryDirectory(prefix='vv-bot-smoke-') as temporary:
             assert not alive(bot_pid)
             print(json.dumps(dict(result='PASS',native=os.name,frozenBot=True,guiImported=False,
                 optIn=True,accepted=accepted,privateBridgeIDsMatched=True,stopBotLeavesEngineRunning=True,
-                recoveryStartRejected=True,parentEOFStopsBot=True,discord='SYNTHETIC CHILD — NO DISCORD SDK/NETWORK',
+                recoveryStartRejected=True,parentEOFStopsBot=True,discord='FROZEN SDK IMPORT/COMMAND REGISTRATION + SYNTHETIC CHILD; NO NETWORK',
+                bundledSDKProbe=sdk_probe.stdout.strip(),
                 microphoneSTT='NOT USED',presentation='FAKE CONTROLLER')))
         except Exception:
             evidence=root/'test-results';evidence.mkdir(parents=True,exist_ok=True)
