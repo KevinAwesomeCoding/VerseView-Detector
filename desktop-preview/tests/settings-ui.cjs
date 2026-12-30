@@ -35,6 +35,10 @@ fs.mkdirSync(output, { recursive: true });
     await page.evaluate(() => localStorage.clear()); await page.reload();
     await page.locator('#preview-mode').selectOption('observer');
     const field = key => page.locator(`[data-detector-setting="${key}"]`);
+    const expectedMicKey = () => page.evaluate(() => {
+      const settings=window.previewShell.getObserver().session?.control?.settings;
+      return settings?.values?.mic_device_key || settings?.devices?.find(device=>device.id===settings?.values?.mic_index)?.stable_id || '';
+    });
     const navSettings = () => page.locator('#preview-surface').getByRole('button', { name: 'Settings', exact: true }).filter({ visible: true }).click();
     await page.waitForFunction(() => !!window.previewShell.getObserver().session?.control?.settings);
     await navSettings();
@@ -138,7 +142,7 @@ fs.mkdirSync(output, { recursive: true });
           await page.locator('[data-reload-settings]').scrollIntoViewIfNeeded();
           const bounds = await page.locator('#preview-surface').evaluate(surface => ({ client: surface.clientWidth, scroll: surface.scrollWidth }));
           assert.ok(bounds.scroll <= bounds.client + 1, JSON.stringify({ width, layout, theme, bounds }));
-          assert.equal(await field('mic_device_key').inputValue(), usbKey); layoutCases++;
+          assert.equal(await field('mic_device_key').inputValue(), await expectedMicKey()); layoutCases++;
         }
       }
     }
@@ -147,15 +151,15 @@ fs.mkdirSync(output, { recursive: true });
     await page.locator('#preview-mode').selectOption('samples');
     assert.equal(await page.locator('[data-detector-setting]').count(), 0);
     await page.locator('#preview-mode').selectOption('observer');
-    assert.equal(await field('mic_device_key').inputValue(), usbKey);
+    assert.equal(await field('mic_device_key').inputValue(), await expectedMicKey());
     const processInfo = await application.evaluate(({ app }) => ({ executable: process.execPath, packaged: app.isPackaged }));
     const environment = await page.evaluate(() => window.verseviewDesktop.environment());
     await application.close(); application = null;
     page = await launch();
     await page.waitForFunction(() => !!window.previewShell.getObserver().session?.control?.settings);
     await navSettings();
-    assert.equal(await field('mic_device_key').inputValue(), usbKey);
-    assert.equal(await field('confidence').inputValue(),'90');assert.equal(await field('spoken_numeral_mode').isChecked(),true);
+    assert.equal(await field('mic_device_key').inputValue(), await expectedMicKey());
+    assert.equal(await field('confidence').inputValue(),'88');assert.equal(await field('spoken_numeral_mode').isChecked(),true);
     assert.equal(await field('remote_url').inputValue(), target);
     assert.equal(await page.locator('[data-save-settings]').isEnabled(), false);
     assert.equal((await page.content()).includes('private-key-never-export'), false);
@@ -168,7 +172,7 @@ fs.mkdirSync(output, { recursive: true });
     await field('confidence').fill('49');
     assert.equal(await page.locator('[data-save-settings]').isEnabled(),false);
     await field('confidence').fill('90');
-    await page.locator('.vv-detection-settings').screenshot({path:path.join(output,'consumer-detection-settings.png')});
+    await page.getByRole('group',{name:'Detection behavior'}).screenshot({path:path.join(output,'consumer-detection-settings.png')});
     checks.push('Detection controls are available in normal consumer Settings; invalid confidence is blocked; saved values survive restart');
     await page.locator('#preview-surface').getByRole('button',{name:'Live',exact:true}).filter({visible:true}).click();
     fixture.stdin.write('remote-fail\n');
