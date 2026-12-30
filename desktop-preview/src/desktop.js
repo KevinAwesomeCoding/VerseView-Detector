@@ -168,8 +168,12 @@
     window.verseviewDesktop.backendState().then(updateBackend).catch(() => {});
     const updateObserver = value => { observer = value; root.dispatchEvent(new Event('preview:observer')); };
     window.verseviewDesktop.onObserverChanged(updateObserver);
-    window.verseviewDesktop.observer().then(updateObserver).catch(() => {
+    window.verseviewDesktop.observer().then(value => {
+      updateObserver(value);
+      root.dispatchEvent(new Event('preview:observer-initialized'));
+    }).catch(() => {
       updateObserver({ connection: 'unavailable', message: 'Observer connection unavailable', sources: [], session: null });
+      root.dispatchEvent(new Event('preview:observer-initialized'));
     });
     window.verseviewDesktop.onAppearanceChanged(value => {
       if (value.theme === preferences.theme) applyAppearance(value);

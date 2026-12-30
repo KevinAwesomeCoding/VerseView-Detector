@@ -45,7 +45,5 @@
   window.verseviewDesktop.panicShortcutStatus().then(status=>{shortcutStatus=status;refresh();}).catch(()=>{});
  }
  window.sessionSetup=Object.freeze({settings,banner,cancel});
- // Warm managed settings on normal launch without microphone access or Start.
- window.consumerFlow?.prepare(false);
  setTimeout(init,0);
 })();
