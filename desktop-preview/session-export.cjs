@@ -2,7 +2,7 @@
 // The renderer supplies an opaque packet identity, never file paths or content.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const MAX_BYTES=8*1024*1024,id=x=>typeof x==='string'&&/^[a-f0-9]{32}$/.test(x);
-async function exportSession({reader,manager,sessionId,exportId,chooseDestination,deliver,scope='notes'}){
+async function exportSession({reader,manager,sessionId,exportId,chooseDestination,deliver,scope='notes',passphrase}){
  if(!['notes','connections'].includes(scope))throw new Error('Invalid export scope');
  if(!id(sessionId)||!id(exportId))throw new Error('Invalid session export');
  const current=async()=>{
@@ -16,8 +16,12 @@ async function exportSession({reader,manager,sessionId,exportId,chooseDestinatio
  const handle=await fs.promises.open(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0));let bytes;
  try{const stat=await handle.stat();if(!stat.isFile()||stat.size>MAX_BYTES)throw new Error('Export exceeds its limit');const buffer=Buffer.alloc(MAX_BYTES+1);const result=await handle.read(buffer,0,buffer.length,0);bytes=buffer.subarray(0,result.bytesRead);}finally{await handle.close();}
  if(bytes.length>MAX_BYTES||crypto.createHash('sha256').update(bytes).digest('hex')!==packet.sha256)throw new Error('Export content changed. Prepare it again.');
- if(deliver){await current();return deliver(bytes,packet);}
- const result=await chooseDestination({title:scope==='connections'?'Export settings':'Save captured session',defaultPath:packet.name,filters:[{name:scope==='connections'?'JSON settings':'Text document',extensions:[scope==='connections'?'json':'txt']}],properties:['showOverwriteConfirmation','createDirectory']});
+ let output=bytes;
+ if(scope==='connections'){
+  output=await require('./portable-crypto.cjs').encryptPortable(bytes,passphrase);
+ }
+ if(deliver){await current();return deliver(output,packet);}
+ const result=await chooseDestination({title:scope==='connections'?'Export encrypted settings':'Save captured session',defaultPath:scope==='connections'?'VerseView-settings.vvsecure':packet.name,filters:[{name:scope==='connections'?'Encrypted VerseView settings':'Text document',extensions:[scope==='connections'?'vvsecure':'txt']}],properties:['showOverwriteConfirmation','createDirectory']});
  if(result.canceled||!result.filePath)return {status:'cancelled',message:'Export cancelled. No file was changed.'};
  await current();
  const target=result.filePath,parent=path.dirname(target),temporary=path.join(parent,`.verseview-export-${crypto.randomUUID()}.tmp`);
@@ -25,9 +29,10 @@ async function exportSession({reader,manager,sessionId,exportId,chooseDestinatio
   let existing;try{existing=await fs.promises.lstat(target);}catch(e){if(e.code!=='ENOENT')throw e;}
   if(existing?.isSymbolicLink()||existing&&!existing.isFile())throw new Error('Choose a regular file destination');
   const handle=await fs.promises.open(temporary,'wx',0o600);
-  try{await handle.writeFile(bytes);await handle.sync();}finally{await handle.close();}
+  try{await handle.writeFile(output);await handle.sync();}finally{await handle.close();}
   await fs.promises.rename(temporary,target);
  }catch(error){await fs.promises.unlink(temporary).catch(()=>{});throw new Error('Export was not saved. Existing files were retained.');}
- return {status:'saved',path:target,message:'Saved captured '+packet.kind+' to '+target,bytes:bytes.length,source_id:packet.source_id};
+ if(scope==='connections')await fs.promises.unlink(file).catch(()=>{});
+ return {status:'saved',path:target,message:scope==='connections'?'Saved password-protected settings to '+target:'Saved captured '+packet.kind+' to '+target,bytes:output.length,source_id:packet.source_id};
 }
 module.exports={exportSession};

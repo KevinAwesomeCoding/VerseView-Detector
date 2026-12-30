@@ -274,15 +274,23 @@ ipcMain.handle('preview:export-session',async(event,sessionId,exportId)=>{
   const {exportSession}=require('./session-export.cjs');
   return exportSession({reader:observer,manager,sessionId,exportId,chooseDestination:options=>dialog.showSaveDialog(window,options)});
 });
-ipcMain.handle('preview:profile-transfer',async(event,sessionId,revision,kind,includeCredentials)=>{
+ipcMain.handle('preview:profile-transfer',async(event,sessionId,revision,kind,includeCredentials,passphrase)=>{
   if(!trusted(event))throw new Error('Untrusted profile sender');
   if(kind==='export'){
     const packet=(await observer.poll()).session?.control?.connections?.export;
     if(typeof includeCredentials!=='boolean'||packet?.include_credentials!==includeCredentials)throw new Error('Credential scope changed. Prepare the settings export again.');
     const {exportSession}=require('./session-export.cjs');
-    return exportSession({reader:observer,manager,sessionId,exportId:revision,scope:'connections',chooseDestination:o=>dialog.showSaveDialog(window,o)});
+    return exportSession({reader:observer,manager,sessionId,exportId:revision,scope:'connections',passphrase,chooseDestination:o=>dialog.showSaveDialog(window,o)});
   }
-  return require('./profile-transfer.cjs').importProfile({reader:observer,manager,commands,sessionId,revision,kind,includeCredentials,chooseFile:o=>dialog.showOpenDialog(window,o)});
+  return require('./profile-transfer.cjs').importProfile({reader:observer,manager,commands,sessionId,revision,kind,includeCredentials,passphrase,chooseFile:o=>dialog.showOpenDialog(window,o)});
+});
+ipcMain.handle('preview:choose-ai4bharat-model',async event=>{
+  if(!trusted(event))throw new Error('Untrusted model picker sender');
+  const chosen=await dialog.showOpenDialog(window,{title:'Choose the installed AI4Bharat NeMo model',properties:['openFile'],filters:[{name:'NeMo model',extensions:['nemo']}]});
+  if(chosen.canceled||!chosen.filePaths?.length)return '';
+  const model=chosen.filePaths[0],stat=await fs.promises.lstat(model);
+  if(path.extname(model).toLowerCase()!=='.nemo'||stat.isSymbolicLink()||!stat.isFile()||stat.size>4*1024*1024*1024)throw new Error('Choose a regular local .nemo model file under 4 GB.');
+  return model;
 });
 ipcMain.handle('preview:operator', (event, sessionId, action, value) => {
   if(!trusted(event)||!['list_sessions','preview_session','resume_saved','save_session','set_worship','set_ask_before_sending','emergency_save','set_context','verse_preview','chapter_browse','send_reference','display_suppressed','preview_suggestion','dismiss_suggestion','clear_suggestions','clear_history','grid_preview', 'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear', 'clear_memory', 'new_session', 'refresh_devices', 'test_microphone'].includes(action))throw new Error('Invalid operator request');

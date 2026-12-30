@@ -11,7 +11,8 @@ contextBridge.exposeInMainWorld('verseviewDesktop', Object.freeze({
     return ()=>ipcRenderer.removeListener('preview:update-changed',listener);
   },
   openReleases:()=>ipcRenderer.invoke('preview:releases'),
-  profileTransfer:(sessionId,revision,kind,includeCredentials)=>ipcRenderer.invoke('preview:profile-transfer',sessionId,revision,kind,includeCredentials),
+  profileTransfer:(sessionId,revision,kind,includeCredentials,passphrase)=>ipcRenderer.invoke('preview:profile-transfer',sessionId,revision,kind,includeCredentials,passphrase),
+  chooseAi4BharatModel:()=>ipcRenderer.invoke('preview:choose-ai4bharat-model'),
   startup:(action,enabled)=>ipcRenderer.invoke('preview:startup',action,enabled),
   exportSession:(sessionId,exportId)=>ipcRenderer.invoke('preview:export-session',sessionId,exportId),
   operator:(sessionId,action,value)=>ipcRenderer.invoke('preview:operator',sessionId,action,value),
