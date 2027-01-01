@@ -63,28 +63,48 @@ recovers without a direct `observer()` call. Tests cover first-launch and
 attached-session recovery; ownership loss clears stale session data. Exact
 command results and control IDs still gate session changes and Start completion.
 
-The launch investigation found no 20-second startup in the traced run. The
-apparent delay came from acting on an older window; that run had no launch
-invoke. The old implementation did hold the manager lock while waiting for
-readiness, which could block polling and close for up to the existing 20-second
-deadline. The candidate now publishes one owned pending child, polls the ready
-channel without holding the manager lock, deduplicates concurrent launch calls,
-and cancels a pending child on Close with generation checks. Graceful shutdown
-likewise polls outside the lock and retains an owned timeout state. The
-readiness and shutdown deadlines were not increased. Rust child creation keeps
-the QA console hidden. The fresh UI attempt against this candidate was blocked
-by a foreground window: its trace contains no launch click or native invoke, so
-it does not verify the latest UI flow. Earlier visible acceptance verified the
-session chooser and exact Start/Stop counts. The real source companion test
-continues to verify immediate readiness and clean shutdown; synthetic IPC tests
-cover delayed status and stale results. Deliberately delayed/missing ready,
-duplicate native launches and Close during a delayed launch remain unverified
-with an actual child process.
+The launch investigation found no 20-second startup in the earlier traced run;
+the apparent delay came from acting on an older Tauri window, and that run had
+no launch invoke. The candidate publishes one owned pending child and polls the
+ready channel without holding the manager lock. `READY_TIMEOUT` is the sole
+20-second readiness deadline: the Tauri caller has no competing timeout and
+does not shut down a generation after its own wait. Readiness means the child
+emitted a protocol line that Rust received and validated; it does not prove
+speech capture, provider connection, or audio availability. Shutdown retains
+the child until process exit is observed. Its existing 30-second graceful
+shutdown deadline is separate from a 2-second bounded forced cleanup. Failed
+cleanup retains ownership, reports the problem, blocks replacement launches,
+and can be retried. Close is bound to the current launch generation and cannot
+finish while any child is owned. A stale close completion cannot release a
+newer launch gate. These deadlines were not increased.
+
+The final release-mode no-bundle candidate was launched from its exact
+`target/release/verseview-tauri-ui-experiment.exe` path with a fresh, uniquely
+named profile containing synthetic-only provider sentinels and the no-audio
+verification device. Visible UI interaction saved settings, opened the session
+chooser, submitted exactly one `new_session` and one Start, and the chooser
+closed after the correlated Start acknowledgement. The observer trace recorded
+one transient snapshot read failure during rollover, followed by polling-only
+recovery for the same owned companion and correlated Start. The UI showed
+Listening. One Stop was submitted, the UI showed Stopped and `Stopped session
+saved.`, and the companion then reported `Backend closed cleanly`. The app
+window closed and the owned child exited. No real audio or external delivery
+occurred.
+
+Rust tests cover delayed and absent readiness, duplicate launch, child exit,
+Close during a delayed launch, and stale close generations. The final visible
+trace records the readiness protocol observation, validation/state commit and
+renderer resolve; measured launch-to-ready observation was about 0.63 seconds
+in this run. Trace events are allowlisted and periodic poll entries are
+deduplicated, but each retained event synchronously creates/appends a JSONL
+record. This instrumentation overhead was not separately benchmarked, so this
+trace is lifecycle evidence, not a production latency measurement.
 
 Offline checks on the final candidate worktree: Python `python -m unittest
 discover -s tests` passed 461 tests; desktop-preview `npm test` passed 151 with
 1 skipped, and `npm run check` passed; Tauri `npm test` passed 10, `npm run
-check` passed, `cargo +1.98.1 fmt --check` passed, and `cargo test` passed 5.
+check` passed, `cargo +1.98.1 fmt --check` passed, and `cargo +1.98.1 test`
+passed 10 tests.
 The Electron Playwright session-chooser scenario remains unavailable because
 the Playwright Node dependency is not installed, so Electron chooser UI was not
 re-run end to end in this phase. No claim is made for visible VerseVIEW display,

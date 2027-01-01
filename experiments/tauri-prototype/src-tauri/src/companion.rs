@@ -1,5 +1,6 @@
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const CHILD_TERMINATION_TIMEOUT: Duration = Duration::from_secs(2);
 const DENIED_ENV: [&str; 23] = [
     "VV_RUN_BOT",
     "VV_MANAGED_BOT",
@@ -101,19 +103,23 @@ impl BackendStatus {
     }
 
     pub fn is_failed(&self) -> bool {
-        self.status == "failed" || self.status == "start_timeout"
+        self.status == "failed" || self.status == "start_timeout" || self.status == "cleanup_failed"
     }
 
     pub fn is_start_timeout(&self) -> bool {
         self.status == "start_timeout"
     }
 
+    pub fn is_cleanup_failed(&self) -> bool {
+        self.status == "cleanup_failed"
+    }
+
     pub fn is_closing(&self) -> bool {
         self.status == "closing"
     }
 
-    pub fn is_stop_timeout(&self) -> bool {
-        self.status == "stop_timeout"
+    pub fn is_available(&self) -> bool {
+        self.status == "available"
     }
 
     pub fn message(&self) -> &str {
@@ -141,11 +147,32 @@ pub struct CompanionManager {
     repository: Option<PathBuf>,
     enabled: bool,
     launch_generation: u64,
+    launch_blocked: bool,
 }
 
 pub struct LaunchTrace {
     path: PathBuf,
     started: Instant,
+    periodic_seen: HashSet<String>,
+}
+
+fn terminate_child_bounded(child: &mut Child) -> Result<bool, ()> {
+    if child.try_wait().map_err(|_| ())?.is_some() {
+        return Ok(true);
+    }
+    if child.kill().is_err() && child.try_wait().map_err(|_| ())?.is_none() {
+        return Err(());
+    }
+    let deadline = Instant::now() + CHILD_TERMINATION_TIMEOUT;
+    loop {
+        if child.try_wait().map_err(|_| ())?.is_some() {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 impl Default for LaunchTrace {
@@ -162,13 +189,14 @@ impl Default for LaunchTrace {
                 .join("Logs")
                 .join("tauri-launch.jsonl"),
             started: Instant::now(),
+            periodic_seen: HashSet::new(),
         }
     }
 }
 
 impl LaunchTrace {
     pub fn record(&mut self, event: &str) -> Result<(), String> {
-        const ALLOWED: [&str; 45] = [
+        const ALLOWED: [&str; 46] = [
             "renderer_launch_click",
             "renderer_invoke_begin",
             "renderer_invoke_resolve",
@@ -186,6 +214,7 @@ impl LaunchTrace {
             "launch_ready_received",
             "launch_ready_timeout",
             "launch_ready_invalid",
+            "launch_cleanup_failed",
             "launch_state_committed",
             "launch_handler_return",
             "backend_poll_handler_enter",
@@ -217,6 +246,22 @@ impl LaunchTrace {
         ];
         if !ALLOWED.contains(&event) {
             return Err("Launch trace event is not allowed.".into());
+        }
+        if event == "renderer_launch_click" {
+            self.periodic_seen.clear();
+        }
+        const PERIODIC: [&str; 8] = [
+            "backend_poll_handler_enter",
+            "backend_poll_lock_acquired",
+            "backend_poll_status",
+            "observer_backend_unavailable",
+            "observer_snapshot_valid",
+            "observer_snapshot_missing_same_child",
+            "observer_snapshot_read_failed",
+            "operator_sync_reconnecting",
+        ];
+        if PERIODIC.contains(&event) && !self.periodic_seen.insert(event.to_owned()) {
+            return Ok(());
         }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|_| "Launch trace folder is unavailable.")?;
@@ -279,6 +324,7 @@ impl Default for CompanionManager {
             repository,
             enabled,
             launch_generation: 0,
+            launch_blocked: false,
         }
     }
 }
@@ -338,7 +384,7 @@ impl CompanionManager {
                             "Python companion exited before readiness."
                         };
                         self.fail_startup(message);
-                        if expired {
+                        if expired && self.status.status == "failed" {
                             self.status.status = "start_timeout".into();
                         }
                     }
@@ -399,11 +445,28 @@ impl CompanionManager {
     }
 
     fn fail_startup(&mut self, message: &str) {
-        if let Some(mut process) = self.process.take() {
-            let _ = process.child.kill();
-            let _ = process.child.wait();
+        let mut cleanup_error = None;
+        if let Some(process) = self.process.as_mut() {
+            match terminate_child_bounded(&mut process.child) {
+                Ok(true) => self.process = None,
+                Ok(false) => {
+                    cleanup_error = Some("Python child did not exit before the cleanup deadline.")
+                }
+                Err(()) => {
+                    cleanup_error =
+                        Some("Python child termination could not be confirmed; retry cleanup.")
+                }
+            }
         }
-        self.status = BackendStatus::new("failed", message, None, false, self.launch_generation);
+        if let Some(error) = cleanup_error {
+            self.launch_blocked = true;
+            let pid = self.process.as_ref().map(|process| process.child.id());
+            self.status =
+                BackendStatus::new("cleanup_failed", error, pid, true, self.launch_generation);
+        } else {
+            self.status =
+                BackendStatus::new("failed", message, None, false, self.launch_generation);
+        }
     }
 
     pub fn launch(&mut self, trace: &Arc<Mutex<LaunchTrace>>) -> Result<BackendStatus, String> {
@@ -411,6 +474,9 @@ impl CompanionManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .record("launch_spawn_begin");
+        if self.launch_blocked {
+            return Err("Backend launch is blocked while the owned child is shutting down.".into());
+        }
         if self.process.is_some() {
             return Ok(self.status());
         }
@@ -558,11 +624,25 @@ impl CompanionManager {
 
     pub fn shutdown(&mut self) -> Result<BackendStatus, String> {
         if self.status.is_starting() {
-            if let Some(mut process) = self.process.take() {
-                let _ = process.child.kill();
-                let _ = process.child.wait();
+            let cleanup = self
+                .process
+                .as_mut()
+                .map(|process| terminate_child_bounded(&mut process.child));
+            if self.process.is_some() && !matches!(cleanup, Some(Ok(true))) {
+                let pid = self.process.as_ref().map(|process| process.child.id());
+                self.launch_blocked = true;
+                self.status = BackendStatus::new(
+                    "cleanup_failed",
+                    "Pending backend termination could not be confirmed; retry cleanup.",
+                    pid,
+                    true,
+                    self.launch_generation,
+                );
+                return Err(self.status.message.clone());
             }
+            self.process = None;
             self.launch_generation = self.launch_generation.saturating_add(1);
+            self.launch_blocked = true;
             self.status = BackendStatus::new(
                 "available",
                 "Backend launch cancelled. Recognition remains stopped.",
@@ -573,6 +653,7 @@ impl CompanionManager {
             return Ok(self.status.clone());
         }
         let Some(process) = self.process.as_mut() else {
+            self.launch_blocked = true;
             self.status = BackendStatus::new(
                 "available",
                 "Backend is stopped. Recognition is stopped.",
@@ -585,6 +666,7 @@ impl CompanionManager {
         if self.status.is_closing() {
             return Ok(self.status.clone());
         }
+        self.launch_blocked = true;
         self.status = BackendStatus::new(
             "closing",
             "Stopping and closing the owned verification backend.",
@@ -608,6 +690,19 @@ impl CompanionManager {
             }
         }
         process.shutdown_deadline = Some(Instant::now() + SHUTDOWN_TIMEOUT);
+        Ok(self.status.clone())
+    }
+
+    pub fn finish_close(&mut self, generation: u64) -> Result<BackendStatus, String> {
+        if self.launch_generation != generation
+            || self.process.is_some()
+            || !self.status.is_available()
+        {
+            return Err(
+                "Backend close could not confirm the same generation fully stopped.".into(),
+            );
+        }
+        self.launch_blocked = false;
         Ok(self.status.clone())
     }
     pub fn observer_snapshot(&mut self) -> Result<Option<Value>, String> {
@@ -896,6 +991,48 @@ fn command_id(pid: u32) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    fn stub_child() -> Child {
+        let mut command = Command::new("powershell.exe");
+        command
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+        command.spawn().expect("QA stub child should start")
+    }
+
+    #[cfg(windows)]
+    fn manager_with_stub(
+        ready_deadline: Instant,
+    ) -> (CompanionManager, u32, mpsc::SyncSender<Result<String, ()>>) {
+        let mut child = stub_child();
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        drop(child.stdout.take());
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut manager = CompanionManager::default();
+        manager.launch_generation = 4;
+        manager.process = Some(ChildProcess {
+            child,
+            stdin,
+            ready: Some(receiver),
+            ready_deadline: Some(ready_deadline),
+            shutdown_deadline: None,
+        });
+        manager.status =
+            BackendStatus::new("starting", "Synthetic stub launch.", Some(pid), true, 4);
+        (manager, pid, sender)
+    }
+
     #[test]
     fn identifiers_and_command_allowlist_are_strict() {
         assert!(valid_id("0123456789abcdef0123456789abcdef"));
@@ -970,6 +1107,131 @@ mod tests {
             .expect("pending launch cancellation should succeed");
         assert!(!closed.is_starting());
         assert_eq!(closed.generation(), 9);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delayed_stub_ready_does_not_hold_status_lock_and_duplicate_launch_reuses_child() {
+        let (mut manager, pid, sender) = manager_with_stub(Instant::now() + READY_TIMEOUT);
+        let trace = Arc::new(Mutex::new(LaunchTrace::default()));
+        let before = Instant::now();
+        assert!(manager.status().is_starting());
+        assert!(before.elapsed() < Duration::from_millis(100));
+        let duplicate = manager
+            .launch(&trace)
+            .expect("existing launch should be reused");
+        assert!(duplicate.is_starting());
+        assert_eq!(duplicate.pid, Some(pid));
+        assert_eq!(duplicate.generation(), 4);
+
+        thread::sleep(Duration::from_millis(75));
+        sender
+            .send(Ok(format!(
+                "{{\"ready\":true,\"verification\":true,\"guiImported\":false,\"pid\":{pid},\"frozen\":false}}\n"
+            )))
+            .expect("delayed synthetic ready should be queued");
+        let ready = manager.status();
+        assert!(ready.is_ready());
+        assert_eq!(ready.pid, Some(pid));
+        if let Some(mut process) = manager.process.take() {
+            let _ = process.child.kill();
+            let _ = process.child.wait();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn absent_ready_times_out_and_cleans_up_the_owned_child() {
+        let (mut manager, pid, sender) =
+            manager_with_stub(Instant::now() + Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(60));
+        let failed = manager.status();
+        assert!(failed.is_start_timeout());
+        assert!(
+            manager.process.is_none(),
+            "timed out child is killed and reaped"
+        );
+        assert!(sender
+            .send(Ok(format!(
+                "{{\"ready\":true,\"verification\":true,\"guiImported\":false,\"pid\":{pid},\"frozen\":false}}\n"
+            )))
+            .is_err(), "expired receiver rejects a late ready message");
+        assert!(
+            manager.status().is_start_timeout(),
+            "late ready cannot revive a timed-out generation"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn close_during_launch_cancels_and_reaps_the_stub_child() {
+        let (mut manager, _, _sender) = manager_with_stub(Instant::now() + READY_TIMEOUT);
+        let cancelled = manager
+            .shutdown()
+            .expect("startup cancellation should succeed");
+        assert_eq!(cancelled.generation(), 5);
+        assert!(!cancelled.is_starting());
+        assert!(
+            manager.process.is_none(),
+            "cancelled child is killed and reaped"
+        );
+        assert!(
+            manager.launch_blocked,
+            "the close transaction gates a racing launch"
+        );
+        let trace = Arc::new(Mutex::new(LaunchTrace::default()));
+        let blocked = manager
+            .launch(&trace)
+            .err()
+            .expect("launch must not race pending close");
+        assert!(blocked.contains("shutting down"));
+        manager
+            .finish_close(cancelled.generation())
+            .expect("close should release its gate");
+        assert!(!manager.launch_blocked);
+    }
+
+    #[test]
+    fn stale_close_generation_cannot_release_a_new_launch_gate() {
+        let mut manager = CompanionManager::default();
+        manager.launch_generation = 12;
+        manager.launch_blocked = true;
+        manager.status =
+            BackendStatus::new("available", "Synthetic backend stopped.", None, false, 12);
+        manager
+            .finish_close(12)
+            .expect("the original close can finish with no owned child");
+
+        // Simulate a subsequent launch after close. A delayed completion from
+        // the earlier close must not clear a later generation's close gate.
+        manager.launch_generation = 13;
+        manager.launch_blocked = true;
+        manager.status = BackendStatus::new(
+            "available",
+            "Synthetic replacement is stopping.",
+            None,
+            false,
+            13,
+        );
+        assert!(manager.finish_close(12).is_err());
+        assert!(manager.launch_blocked);
+        assert_eq!(manager.status.generation(), 13);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_exit_before_ready_is_reported_and_reaped() {
+        let (mut manager, _, _sender) = manager_with_stub(Instant::now() + READY_TIMEOUT);
+        if let Some(process) = manager.process.as_mut() {
+            process
+                .child
+                .kill()
+                .expect("QA stub child should be terminable");
+        }
+        thread::sleep(Duration::from_millis(25));
+        let failed = manager.status();
+        assert!(failed.is_failed());
+        assert!(manager.process.is_none(), "exited child handle is reaped");
     }
 
     #[test]

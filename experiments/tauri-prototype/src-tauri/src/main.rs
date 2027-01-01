@@ -9,7 +9,7 @@ use std::sync::{
 };
 use tauri::{Manager, State, WindowEvent};
 
-struct ExitState(AtomicBool);
+struct ExitState(Arc<AtomicBool>);
 struct TraceState(Arc<Mutex<LaunchTrace>>);
 
 fn trace_event(trace: &TraceState, event: &str) {
@@ -27,17 +27,26 @@ fn close_owned_backend(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .shutdown()?;
+    let generation = initial.generation();
     if !initial.is_closing() {
-        return Ok(initial);
+        return manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish_close(generation);
     }
     loop {
         let status = manager.lock().unwrap_or_else(|e| e.into_inner()).status();
+        if status.generation() != generation {
+            return Err(
+                "Backend generation changed during close; the child state is unknown.".into(),
+            );
+        }
         if !status.is_closing() {
-            return if status.is_stop_timeout() || status.is_failed() {
-                Err(status.message().to_string())
-            } else {
-                Ok(status)
-            };
+            return manager
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish_close(generation)
+                .map_err(|_| status.message().to_string());
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -86,13 +95,21 @@ async fn backend_state(
 async fn launch_backend(
     manager: State<'_, Arc<Mutex<CompanionManager>>>,
     trace: State<'_, TraceState>,
+    exit: State<'_, ExitState>,
 ) -> Result<companion::BackendStatus, String> {
+    if exit.0.load(Ordering::Acquire) {
+        return Err("The Tauri window is closing; no backend launch was started.".into());
+    }
     trace_event(&trace, "launch_handler_enter");
     let manager = Arc::clone(manager.inner());
     let trace = Arc::clone(&trace.0);
+    let exit = Arc::clone(&exit.0);
     tauri::async_runtime::spawn_blocking(move || {
         let initial = {
             let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+            if exit.load(Ordering::Acquire) {
+                return Err("The Tauri window is closing; no backend launch was started.".into());
+            }
             let _ = trace
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -115,8 +132,19 @@ async fn launch_backend(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .record("launch_poll_started");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(21);
         loop {
+            if exit.load(Ordering::Acquire) {
+                let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+                let status = manager.status();
+                if status.generation() == launch_generation && status.is_starting() {
+                    let _ = manager.shutdown();
+                }
+                let _ = trace
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record("launch_handler_return");
+                return Err("The Tauri window closed while the backend was starting.".into());
+            }
             let status = manager.lock().unwrap_or_else(|e| e.into_inner()).status();
             if status.generation() != launch_generation {
                 let _ = trace
@@ -141,6 +169,8 @@ async fn launch_backend(
                     let _ = trace.lock().unwrap_or_else(|e| e.into_inner()).record(
                         if status.is_start_timeout() {
                             "launch_ready_timeout"
+                        } else if status.is_cleanup_failed() {
+                            "launch_cleanup_failed"
                         } else {
                             "launch_ready_invalid"
                         },
@@ -155,21 +185,6 @@ async fn launch_backend(
                 } else {
                     Ok(status)
                 };
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = trace
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record("launch_ready_timeout");
-                let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
-                manager.shutdown()?;
-                let _ = trace
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record("launch_handler_return");
-                return Err(
-                    "Python companion did not become ready before the startup deadline.".into(),
-                );
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
@@ -228,7 +243,7 @@ fn main() {
     tauri::Builder::default()
         .manage(Arc::new(Mutex::new(CompanionManager::default())))
         .manage(TraceState(Arc::new(Mutex::new(LaunchTrace::default()))))
-        .manage(ExitState(AtomicBool::new(false)))
+        .manage(ExitState(Arc::new(AtomicBool::new(false))))
         .invoke_handler(tauri::generate_handler![
             record_launch_trace,
             backend_state,
