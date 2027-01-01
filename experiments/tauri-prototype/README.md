@@ -54,8 +54,20 @@ npm test
 npm run check
 ```
 
-This phase reviews UI layout and existing renderer behavior only. It does not
-connect the existing Python companion or claim full product parity. Tauri IPC,
-companion lifecycle, microphone/provider operation, real session persistence,
-secondary native display placement, Mac packaging and physical Mac acceptance
-remain for later phases.
+## Phase 10 QA companion
+
+The Tauri window remains read-only by default. To manually exercise the existing
+Python companion, set `VV_PHASE10_ENABLE_QA_COMPANION=1`,
+`VV_PHASE10_PYTHON` to a Python executable, and `VV_PHASE10_REPO_ROOT` to the
+VerseView repository root before launching the built executable. The adapter
+launches `desktop_backend.py --verify-isolated` with a temporary
+`VerseView-Tauri-Phase10/QA/Backend` profile. It does not copy any source
+profile/settings or run microphone capture, speech recognition or external
+delivery. Only allowlisted Start, Stop and Panic commands can be sent, and the
+verification backend normally reports no authorized actions. Use the visible
+Stop QA companion button and close the app to verify cleanup.
+
+This source-mode QA integration does not bundle Python or the detector runtime,
+and it is not full feature parity. Real microphone/provider use, session
+recovery, settings transactions, notes, outline, bot, second native display,
+macOS packaging and physical Mac acceptance remain unverified.

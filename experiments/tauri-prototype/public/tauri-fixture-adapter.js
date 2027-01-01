@@ -73,21 +73,88 @@
     }
   };
   const snapshot = { connection: 'connected', message: 'Synthetic fixture · no detector or VerseVIEW connection', sources: [], selected: sessionId, session };
-  const publish = () => { for (const callback of listeners) callback(snapshot); };
+  let currentSnapshot = snapshot;
+  let companionReady = false;
+  let previousBackend = '';
+  const backendListeners = new Set();
+  let blockCommands = () => {};
+  const nativeInvoke = window.__TAURI_INTERNALS__?.invoke?.bind(window.__TAURI_INTERNALS__);
+  const observerEnvelope = value => {
+    if (!value || !/^[a-f0-9]{32}$/.test(value.session_id || '')
+      || !Number.isSafeInteger(value.pid) || value.pid <= 0
+      || value.host?.verification !== true
+      || !/^[a-f0-9]{32}$/.test(value.control?.id || '')) return null;
+    return {
+      connection: 'connected',
+      message: 'Isolated Python verification companion · fake devices/providers · no live services.',
+      sources: [{ session_id: value.session_id, pid: value.pid, origin: value.origin,
+        engine_state: value.engine_state || 'unknown', fresh: true }],
+      selected: value.session_id,
+      session: value
+    };
+  };
+  const publish = () => { for (const callback of listeners) callback(currentSnapshot); };
+  const unavailableSnapshot = message => ({ connection: 'unavailable', message, sources: [], selected: null, session: null });
+  const refreshNative = async () => {
+    if (!nativeInvoke) return;
+    try {
+      try {
+        const raw = await nativeInvoke('observer_snapshot');
+        const value = observerEnvelope(raw);
+        if (value) {
+          const signature = JSON.stringify(value);
+          if (signature !== JSON.stringify(currentSnapshot)) {
+            currentSnapshot = value;
+            companionReady = true;
+            publish();
+          }
+        } else if (currentSnapshot !== snapshot) {
+          currentSnapshot = snapshot;
+          publish();
+        }
+      } catch {
+        const unavailable = unavailableSnapshot('Python companion observer feed is stale or unavailable.');
+        if (JSON.stringify(unavailable) !== JSON.stringify(currentSnapshot)) {
+          currentSnapshot = unavailable;
+          publish();
+        }
+      }
+      const backend = await nativeInvoke('backend_state');
+      const signature = JSON.stringify(backend);
+      if (signature !== previousBackend) {
+        previousBackend = signature;
+        companionReady = backend?.status === 'ready';
+        if (!companionReady && currentSnapshot !== snapshot) {
+          currentSnapshot = snapshot;
+          publish();
+        }
+        for (const callback of backendListeners) callback(backend);
+        blockCommands();
+      }
+    } catch { /* Keep the last known backend phase when the host IPC itself is unavailable. */ }
+  };
   const unavailable = name => Promise.reject(new Error(`${name} is unavailable in the isolated, read-only Tauri fixture.`));
   const subscribe = callback => { listeners.add(callback); return () => listeners.delete(callback); };
   const api = {
     isFixture: true,
     environment: async () => ({ platform: 'win32', version: '0.1.0', packaged: false, buildId: 'phase9-fixture', appearance: { mode: 'solid', theme: 'glass', reason: 'Native materials are not wired in this phase.' } }),
-    observer: async () => snapshot,
-    selectObserver: async () => snapshot,
-    backendState: async () => ({ status: 'unavailable', owned: false, message: 'No Python companion is connected in this phase.' }),
+    observer: async () => {
+      if (nativeInvoke) {
+        try {
+          const value = observerEnvelope(await nativeInvoke('observer_snapshot'));
+          if (value) { currentSnapshot = value; companionReady = true; return value; }
+        } catch { /* Keep the visibly synthetic snapshot until QA readiness. */ }
+      }
+      return currentSnapshot;
+    },
+    selectObserver: async () => currentSnapshot,
+    backendState: async () => nativeInvoke ? nativeInvoke('backend_state') : ({ status: 'unavailable', owned: false, message: 'Python companion is disabled.' }),
     updateState: async () => ({ phase: 'unavailable' }),
     checkUpdate: async () => ({ phase: 'unavailable' }),
     setTheme: async theme => ({ mode: 'solid', theme, reason: 'Theme preview only.' }),
     windowState: async () => ({ alwaysOnTop: false }),
     onObserverChanged: subscribe,
-    onBackendChanged: () => () => {},
+    onBackendChanged: callback => { backendListeners.add(callback); return () => backendListeners.delete(callback); },
     onAppearanceChanged: () => () => {},
     onUpdateChanged: () => () => {},
     onPanicShortcutChanged: () => () => {},
@@ -114,9 +181,9 @@
     },
     transcriptPage: async (_id, _offset) => ({ rows: transcript, more: false }),
     closeOutlineOutput: async () => ({ open: false, displays: [], message: 'No separate display was opened.' }),
-    startEngine: () => unavailable('Start listening'),
-    stopEngine: () => unavailable('Stop listening'),
-    clearOutput: () => unavailable('Panic / clear output'),
+    startEngine: async id => submitEngineAction(id, 'start'),
+    stopEngine: async id => submitEngineAction(id, 'stop'),
+    clearOutput: async id => submitEngineAction(id, 'panic'),
     resolveCandidate: () => unavailable('Candidate decision'),
     saveSettings: () => unavailable('Settings save'),
     recoverSession: () => unavailable('Session recovery'),
@@ -130,12 +197,26 @@
     chooseAi4BharatModel: () => unavailable('Local model picker'),
     setAlwaysOnTop: () => unavailable('Always on top'),
     openBackendFolder: () => unavailable('Backend folder'),
-    launchBackend: () => unavailable('Backend launch'),
-    closeBackend: () => unavailable('Backend shutdown'),
+    launchBackend: async () => {
+      if (!nativeInvoke) return unavailable('Backend launch');
+      return nativeInvoke('launch_backend');
+    },
+    closeBackend: async () => {
+      if (!nativeInvoke) return unavailable('Backend shutdown');
+      return nativeInvoke('close_backend');
+    },
     openOutlineOutput: () => unavailable('Outline display')
   };
 
+  async function submitEngineAction(id, action) {
+    if (!nativeInvoke || !companionReady) return unavailable(action);
+    const value = await nativeInvoke('observer_snapshot');
+    if (!value?.control?.id) return unavailable(action);
+    return nativeInvoke('submit_engine_action', { sessionId: id, controlId: value.control.id, action });
+  }
+
   window.verseviewDesktop = Object.freeze(api);
+  if (nativeInvoke) window.setInterval(refreshNative, 300);
   document.addEventListener('DOMContentLoaded', () => {
     const banner = document.createElement('aside');
     banner.className = 'vv-tauri-fixture-banner';
@@ -143,7 +224,46 @@
     banner.textContent = 'TAURI UI FIXTURE · synthetic bilingual content · read only · no microphone, detector, VerseVIEW, cloud, Discord, or saved profile';
     document.getElementById('preview-titlebar')?.after(banner);
     if (fixtureError) banner.textContent += ` · Fixture error: ${fixtureError}`;
-    const blockCommands = () => {
+    if (nativeInvoke) {
+      const controls = document.createElement('div');
+      controls.className = 'vv-tauri-fixture-actions';
+      const launch = document.createElement('button');
+      launch.type = 'button';
+      launch.className = 'vv-btn';
+      launch.textContent = 'Launch isolated Python QA companion';
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'vv-btn';
+      close.textContent = 'Stop QA companion';
+      close.hidden = true;
+      const status = document.createElement('span');
+      status.className = 'vv-caption';
+      status.setAttribute('role', 'status');
+      controls.append(launch, close, status);
+      banner.after(controls);
+      launch.addEventListener('click', async () => {
+        launch.disabled = true;
+        status.textContent = 'Starting verification backend…';
+        try {
+          const value = await api.launchBackend();
+          status.textContent = value.message;
+          close.hidden = value.status !== 'ready';
+          await refreshNative();
+        } catch (error) { status.textContent = error.message; }
+        finally { launch.disabled = false; }
+      });
+      close.addEventListener('click', async () => {
+        close.disabled = true;
+        try {
+          const value = await api.closeBackend();
+          status.textContent = value.message;
+          close.hidden = true;
+        } catch (error) { status.textContent = error.message; }
+        finally { close.disabled = false; }
+      });
+      api.onBackendChanged(value => { status.textContent = value.message; close.hidden = value.status !== 'ready'; });
+    }
+    blockCommands = () => {
       const selectors = [
         '[data-consumer-prepare]', '[data-live-stop]', '[data-engine-action]', '[data-new-session]',
         '[data-save-settings]', '[data-refresh-mics]', '[data-test-mic]', '[data-add-stream]',
@@ -151,9 +271,12 @@
         '[data-open-releases]', '[data-operator="pin"]'
       ];
       for (const button of document.querySelectorAll(selectors.join(','))) {
-        button.disabled = true;
-        button.setAttribute('aria-disabled', 'true');
-        button.title = 'Unavailable in the isolated read-only UI fixture.';
+        const action = button.dataset.engineAction || (button.hasAttribute('data-consumer-prepare') ? 'start' : button.hasAttribute('data-live-stop') ? 'stop' : '');
+        const available = companionReady && ['start', 'stop', 'panic'].includes(action)
+          && currentSnapshot?.session?.control?.actions?.includes(action);
+        button.disabled = !available;
+        button.setAttribute('aria-disabled', String(!available));
+        if (!available) button.title = 'Unavailable in the isolated read-only UI fixture.';
       }
     };
     blockCommands();

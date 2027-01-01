@@ -24,6 +24,23 @@ function fixture() {
   return { api: window.verseviewDesktop, listeners, storage };
 }
 
+function nativeFixture(invoke) {
+  const listeners = {};
+  let refresh;
+  const document = {
+    addEventListener: (name, callback) => { listeners[name] = callback; },
+    createElement: () => ({ setAttribute() {}, textContent: '', className: '', append() {} }),
+    getElementById: () => ({ after() {} }),
+    querySelectorAll: () => []
+  };
+  const window = { __TAURI_INTERNALS__: { invoke }, setInterval: callback => { refresh = callback; } };
+  vm.runInNewContext(adapter, {
+    window, document, localStorage: { getItem: () => null, setItem() {} },
+    MutationObserver: class { observe() {} }, Date, Promise, Error, Set, JSON
+  });
+  return { api: window.verseviewDesktop, listeners, refresh: () => refresh?.() };
+}
+
 test('fixture adapter exposes only synthetic observer data and read-only session browsing', async () => {
   const { api } = fixture();
   const snapshot = await api.observer();
@@ -55,4 +72,48 @@ test('fixture adapter keeps production updater and credential methods unavailabl
   assert.equal((await api.checkUpdate()).phase, 'unavailable');
   await assert.rejects(api.profileTransfer('session', 'revision', 'export', true, 'not-a-secret'), /unavailable/);
   await assert.rejects(api.botControl('session', 'start_bot'), /unavailable/);
+});
+
+test('native QA bridge requires a ready companion and submits only current guarded actions', async () => {
+  const sent = [];
+  let backendReady = true;
+  let feedError = false;
+  const observed = {
+    pid: 4321, origin: 'engine', engine_state: 'stopped', host: { verification: true },
+    session_id: 'a'.repeat(32), control: { id: 'b'.repeat(32), actions: ['start', 'stop', 'panic'] }
+  };
+  const invoke = async (command, args) => {
+    if (command === 'backend_state') return { status: backendReady ? 'ready' : 'available', owned: backendReady, verification: true, message: 'QA state' };
+    if (command === 'observer_snapshot') {
+      if (feedError) throw new Error('stale');
+      return backendReady ? observed : null;
+    }
+    if (command === 'submit_engine_action') {
+      if (args.sessionId !== observed.session_id || args.controlId !== observed.control.id || !observed.control.actions.includes(args.action)) {
+        throw new Error('Session changed or action is no longer authorized.');
+      }
+      sent.push({ command, args }); return 'c'.repeat(32);
+    }
+    throw new Error(`unexpected command ${command}`);
+  };
+  const { api, refresh } = nativeFixture(invoke);
+  await refresh();
+  const envelope = await api.observer();
+  assert.equal(envelope.connection, 'connected');
+  assert.equal(envelope.session.pid, 4321);
+  feedError = true;
+  await refresh();
+  assert.equal((await api.observer()).connection, 'unavailable');
+  feedError = false;
+  await refresh();
+  assert.equal(await api.startEngine(observed.session_id), 'c'.repeat(32));
+  assert.equal(await api.stopEngine(observed.session_id), 'c'.repeat(32));
+  assert.equal(await api.clearOutput(observed.session_id), 'c'.repeat(32));
+  assert.deepEqual(sent.map(row => row.args.action), ['start', 'stop', 'panic']);
+  assert.equal(sent[0].args.sessionId, observed.session_id);
+  assert.equal(sent[0].args.controlId, observed.control.id);
+  await assert.rejects(api.startEngine('d'.repeat(32)), /no longer authorized/);
+  backendReady = false;
+  await refresh();
+  assert.equal((await api.observer()).session.origin, 'tauri-fixture');
 });

@@ -8,3 +8,12 @@
   letter-spacing: .02em;
   text-align: center;
 }
+
+.vv-tauri-fixture-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 auto 12px;
+  max-width: 1320px;
+}
