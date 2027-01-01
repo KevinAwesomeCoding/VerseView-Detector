@@ -4,6 +4,8 @@ import unittest
 from unittest.mock import patch
 
 from stt_providers.base import STTProvider
+from stream_lifecycle import (capture_timeout_expired, stream_callback_is_current,
+                              stream_generation_is_current, valid_stream_lifecycle_state)
 
 
 class FakeProvider(STTProvider):
@@ -54,6 +56,38 @@ class ProviderLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(STTProvider.is_permanent_error('HTTP 403 authorization failed'))
         self.assertTrue(STTProvider.is_permanent_error('RESOURCE_EXHAUSTED'))
         self.assertFalse(STTProvider.is_permanent_error('socket closed'))
+
+
+class StreamLifecyclePolicyTests(unittest.TestCase):
+    def test_state_and_generation_policy_accept_only_current_stream_callbacks(self):
+        generations = {'primary': 3, 'secondary': 8}
+        self.assertTrue(valid_stream_lifecycle_state('primary', 'receiving_audio'))
+        self.assertFalse(valid_stream_lifecycle_state('other', 'connected'))
+        self.assertFalse(valid_stream_lifecycle_state('primary', 'provider_exception'))
+        self.assertTrue(stream_generation_is_current('secondary', 8, generations))
+        self.assertFalse(stream_generation_is_current('secondary', 7, generations))
+        self.assertFalse(stream_generation_is_current('other', 8, generations))
+
+        class Stop:
+            stopped = False
+            def is_set(self): return self.stopped
+
+        stop = Stop()
+        self.assertTrue(stream_callback_is_current('primary', 3, generations, stop))
+        stop.stopped = True
+        self.assertFalse(stream_callback_is_current('primary', 3, generations, stop))
+        self.assertFalse(stream_callback_is_current('primary', 3, generations, None))
+
+    def test_capture_timeout_policy_keeps_pending_stream_and_requires_all_active_stale(self):
+        self.assertFalse(capture_timeout_expired(20, 0, ['primary'],
+            {'primary': 'receiving_audio'}, {'primary': 19}, 10))
+        self.assertTrue(capture_timeout_expired(20, 0, ['primary'],
+            {'primary': 'receiving_audio'}, {'primary': 9}, 10))
+        self.assertFalse(capture_timeout_expired(200, 0, ['primary'],
+            {'primary': 'reconnecting'}, {'primary': None}, 10))
+        self.assertFalse(capture_timeout_expired(20, 0, ['primary', 'secondary'],
+            {'primary': 'receiving_audio', 'secondary': 'connected'},
+            {'primary': 9, 'secondary': 19}, 10))
 
 
 class EngineLifecycleTests(unittest.TestCase):

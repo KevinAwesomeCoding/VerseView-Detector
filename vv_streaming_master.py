@@ -24,6 +24,10 @@ import uuid
 import hashlib
 from free_cloud import FreeCloudRouter, UsageLedger, CloudError
 from observer_feed import begin as _observer_begin, emit as _observer_emit
+from stream_lifecycle import (capture_timeout_expired as _capture_timeout_expired,
+                              stream_callback_is_current as _stream_callback_is_current,
+                              stream_generation_is_current as _stream_generation_is_current,
+                              valid_stream_lifecycle_state as _valid_stream_lifecycle_state)
 from collections import deque
 import subprocess
 import shutil
@@ -9032,17 +9036,6 @@ def _drop_if_degenerate(text: str, tag: str) -> bool:
 
 
 # ── SILENCE WATCHDOG (Feature 6) ──────────────────────────────────────────────
-def _capture_timeout_expired(now, started, roles, states, last_audio, timeout):
-    if timeout <= 0 or any(state in ('starting', 'capture_ready', 'connecting', 'reconnecting', 'degraded')
-                           for state in states.values()):
-        return False
-    active_roles = [role for role in roles
-                    if states.get(role) in ('connected', 'receiving_audio', 'transcript_received')]
-    return bool(active_roles) and all(
-        now - (last_audio.get(role) if last_audio.get(role) is not None else started) > timeout
-        for role in active_roles)
-
-
 async def _silence_watchdog():
     """Stop after capture stalls, while treating quiet audio as valid activity."""
     global _last_transcript_time
@@ -9068,18 +9061,11 @@ async def _silence_watchdog():
 
 # ── STT LAUNCH HELPERS ────────────────────────────────────────────────────────
 
-_STREAM_LIFECYCLE_VALUES = {
-    'configured', 'disabled', 'starting', 'capture_ready', 'connecting',
-    'connected', 'receiving_audio', 'transcript_received', 'reconnecting',
-    'degraded', 'failed', 'stopped',
-}
-
-
 def _emit_stream_lifecycle(role, generation, state, details=None):
     """Publish a generation-bound stream state without provider error payloads."""
-    if role not in ('primary', 'secondary') or state not in _STREAM_LIFECYCLE_VALUES:
+    if not _valid_stream_lifecycle_state(role, state):
         return False
-    if generation != _stream_generations.get(role):
+    if not _stream_generation_is_current(role, generation, _stream_generations):
         return False
     details = details if isinstance(details, dict) else {}
     safe = {}
@@ -9346,8 +9332,7 @@ def launch_stt_task(controller, is_secondary: bool = False, *, prepared_provider
     )
 
     def generation_guard(sentence, is_final, metadata=None):
-        if (_stream_generations.get(role) == generation and stop_event is not None
-                and not stop_event.is_set()):
+        if _stream_callback_is_current(role, generation, _stream_generations, stop_event):
             result = handler(sentence, is_final, metadata)
             if sentence and sentence.strip():
                 _emit_stream_lifecycle(role, generation, 'transcript_received')
@@ -9359,21 +9344,21 @@ def launch_stt_task(controller, is_secondary: bool = False, *, prepared_provider
         # attributed to the correct pane via STT_STREAM_ROLE.
         STT_STREAM_ROLE.set(role)
         _emit_stream_lifecycle(role, generation, 'starting')
-        while not stop_event.is_set() and generation == _stream_generations.get(role):
+        while not stop_event.is_set() and _stream_generation_is_current(role, generation, _stream_generations):
             try:
                 await provider.stream_audio(MIC_INDEX, stop_event, generation_guard)
             except asyncio.CancelledError:
                 _emit_stream_lifecycle(role, generation, 'stopped')
                 raise
             except Exception as exc:
-                if stop_event.is_set() or generation != _stream_generations.get(role):
+                if stop_event.is_set() or not _stream_generation_is_current(role, generation, _stream_generations):
                     break
                 if provider._permanent_failure:
                     _emit_stream_lifecycle(role, generation, 'failed', {'permanent': True})
                     return
                 logger.warning("Speech stream ended with a recoverable %s (%s).", role, type(exc).__name__)
             else:
-                if stop_event.is_set() or generation != _stream_generations.get(role):
+                if stop_event.is_set() or not _stream_generation_is_current(role, generation, _stream_generations):
                     break
                 if provider._permanent_failure:
                     _emit_stream_lifecycle(role, generation, 'failed', {'permanent': True})
@@ -9390,7 +9375,7 @@ def launch_stt_task(controller, is_secondary: bool = False, *, prepared_provider
 
 
 def _record_input_level(role, generation, sample):
-    if _stream_generations.get(role) != generation or stop_event is None or stop_event.is_set():
+    if not _stream_callback_is_current(role, generation, _stream_generations, stop_event):
         return
     with _input_levels_lock:
         _input_levels[role] = dict(sample, generation=generation)
