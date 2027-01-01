@@ -126,6 +126,7 @@ def main():
             note_revision = running["control"]["notes"]["revision"]
             submit(running, "generate_notes", revision=note_revision)
             rejected = wait_for(lambda value: any(row.get("action") == "generate_notes"
+                                                 and row.get("outcome") in ("rejected", "failed")
                                                  for row in value.get("control", {}).get("results", [])))
             note_result = next(row for row in rejected["control"]["results"] if row.get("action") == "generate_notes")
             assert note_result["outcome"] == "rejected" and "100 characters" in note_result["reason"]

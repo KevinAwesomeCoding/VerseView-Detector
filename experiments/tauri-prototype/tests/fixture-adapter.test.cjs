@@ -95,7 +95,7 @@ test('native QA bridge requires a ready companion and submits only current guard
     ] }
   };
   const invoke = async (command, args) => {
-    if (command === 'backend_state') return { status: backendReady ? 'ready' : 'available', owned: backendReady, verification: true, message: 'QA state' };
+    if (command === 'backend_state') return { status: backendReady ? 'ready' : 'available', owned: backendReady, verification: true, pid: backendReady ? 4321 : null, launchGeneration: 1, message: 'QA state' };
     if (command === 'observer_snapshot') {
       if (feedError) throw new Error('stale');
       return backendReady ? observed : null;
@@ -132,9 +132,10 @@ test('native QA bridge requires a ready companion and submits only current guard
   await assert.rejects(api.transcriptPage('d'.repeat(32), 0), /session changed/);
   feedError = true;
   await refresh();
-  assert.equal((await api.observer()).connection, 'unavailable');
+  assert.equal((await api.observer()).connection, 'reconnecting', 'a transient snapshot read failure pauses controls while the same owned child remains ready');
   feedError = false;
   await refresh();
+  assert.equal((await api.observer()).connection, 'connected', 'periodic polling recovers without a manual observer request');
   const started = await api.startEngine(observed.session_id);
   assert.deepEqual({ action: started.action, outcome: started.outcome, id: started.id },
     { action: 'start', outcome: 'submitted', id: 'c'.repeat(32) });
@@ -179,7 +180,7 @@ test('native refresh polls never overlap while host IPC is delayed', async () =>
     if (command === 'observer_snapshot') return observed;
     if (command === 'backend_state') {
       backendCalls += 1;
-      return new Promise(resolve => { release = () => resolve({ status: 'ready', owned: true, verification: true }); });
+      return new Promise(resolve => { release = () => resolve({ status: 'ready', owned: true, verification: true, pid: 4322, launchGeneration: 1 }); });
     }
     throw new Error(`unexpected command ${command}`);
   };
@@ -204,6 +205,7 @@ test('native refresh checks ownership before reading a session and stale submiss
   const invoke = async command => {
     if (command === 'backend_state') return {
       status: backendReady ? 'ready' : 'failed', owned: backendReady, verification: true,
+      pid: 4323, launchGeneration: 1,
       message: backendReady ? 'QA ready' : 'QA exited before acknowledgement.'
     };
     if (command === 'observer_snapshot') { observerCalls += 1; return observed; }
@@ -227,18 +229,19 @@ test('native refresh checks ownership before reading a session and stale submiss
   assert.equal(current.session, null);
 });
 
-test('native periodic polling recovers from transient observer errors with unchanged ready state', async () => {
-  let failNextSnapshot = true;
+test('native periodic polling recovers from a missing snapshot only for the same owned generation', async () => {
+  let returnMissingSnapshot = true;
   let observerCalls = 0;
+  let backend = { status: 'ready', owned: true, verification: true, pid: 4324, launchGeneration: 1, message: 'QA ready' };
   const observed = {
     pid: 4324, origin: 'engine', engine_state: 'stopped', host: { verification: true },
     session_id: '3'.repeat(32), control: { id: '4'.repeat(32), actions: ['start'] }
   };
   const invoke = async command => {
-    if (command === 'backend_state') return { status: 'ready', owned: true, verification: true, message: 'QA ready' };
+    if (command === 'backend_state') return backend;
     if (command === 'observer_snapshot') {
       observerCalls += 1;
-      if (failNextSnapshot) { failNextSnapshot = false; throw new Error('snapshot temporarily unavailable'); }
+      if (returnMissingSnapshot) { returnMissingSnapshot = false; return null; }
       return observed;
     }
     throw new Error(`unexpected command ${command}`);
@@ -254,17 +257,60 @@ test('native periodic polling recovers from transient observer errors with uncha
   assert.equal(observerCalls, 2, 'same ready backend signature still retries the observer read');
   assert.equal(published.at(-1).session.session_id, observed.session_id);
 
-  failNextSnapshot = true;
+  returnMissingSnapshot = true;
   await refresh();
-  assert.equal(published.at(-1).connection, 'unavailable');
+  assert.equal(published.at(-1).connection, 'reconnecting');
+  assert.equal(published.at(-1).session.session_id, observed.session_id, 'only stale display context is retained; the shared renderer disables actions');
+  assert.equal(published.at(-1).companionInstance, '4324:1');
   await refresh();
   assert.equal(observerCalls, 4, 'polling alone recovers the attached native session');
   assert.equal(published.at(-1).connection, 'connected');
   assert.equal(published.at(-1).session.session_id, observed.session_id);
+
+  returnMissingSnapshot = true;
+  backend = { ...backend, pid: 7324, launchGeneration: 2 };
+  await refresh();
+  assert.equal(published.at(-1).connection, 'unavailable', 'a replacement child cannot inherit the prior child continuity');
+  assert.equal(published.at(-1).session, null);
+});
+
+test('native snapshot read errors pause controls and recover only while the same child remains ready', async () => {
+  let invalid = false;
+  let childReady = true;
+  const observed = {
+    pid: 4326, origin: 'engine', engine_state: 'stopped', host: { verification: true },
+    session_id: '7'.repeat(32), control: { id: '8'.repeat(32), actions: ['start'] }
+  };
+  const invoke = async command => {
+    if (command === 'backend_state') return { status: childReady ? 'ready' : 'failed', owned: childReady, verification: true, pid: childReady ? 4326 : null, launchGeneration: 3, message: 'QA state' };
+    if (command === 'observer_snapshot') {
+      if (invalid) throw new Error('snapshot failed validation');
+      return observed;
+    }
+    throw new Error(`unexpected command ${command}`);
+  };
+  const { api, refresh } = nativeFixture(invoke);
+  const published = [];
+  api.onObserverChanged(value => published.push(value));
+  await refresh();
+  invalid = true;
+  await refresh();
+  assert.equal(published.at(-1).connection, 'reconnecting');
+  assert.equal(published.at(-1).session.session_id, observed.session_id);
+  invalid = false;
+  await refresh();
+  assert.equal(published.at(-1).connection, 'connected');
+  invalid = true;
+  await refresh();
+  assert.equal(published.at(-1).connection, 'reconnecting');
+  childReady = false;
+  await refresh();
+  assert.equal(published.at(-1).connection, 'unavailable');
+  assert.equal(published.at(-1).session, null, 'ownership loss clears stale continuity');
 });
 
 test('QA launch and cleanup buttons follow the latest owned backend state', async () => {
-  let backend = { status: 'available', owned: false, verification: true, message: 'Stopped' };
+  let backend = { status: 'available', owned: false, verification: true, pid: null, launchGeneration: 0, message: 'Stopped' };
   const observed = {
     pid: 4325, origin: 'engine', engine_state: 'stopped', host: { verification: true },
     session_id: '5'.repeat(32), control: { id: '6'.repeat(32), actions: ['start'] }
@@ -273,11 +319,11 @@ test('QA launch and cleanup buttons follow the latest owned backend state', asyn
     if (command === 'backend_state') return backend;
     if (command === 'observer_snapshot') return observed;
     if (command === 'launch_backend') {
-      backend = { status: 'ready', owned: true, verification: true, message: 'Ready' };
+      backend = { status: 'ready', owned: true, verification: true, pid: 4325, launchGeneration: 1, message: 'Ready' };
       return backend;
     }
     if (command === 'close_backend') {
-      backend = { status: 'available', owned: false, verification: true, message: 'Closed cleanly' };
+      backend = { status: 'available', owned: false, verification: true, pid: null, launchGeneration: 1, message: 'Closed cleanly' };
       return backend;
     }
     throw new Error(`unexpected command ${command}`);

@@ -5,8 +5,27 @@
   const escape=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   let dialog=null,opener=null,pending=null,notice='',signature='',pinned=false,startBusy=false,startEpoch=0,startIdentity=null;
   const refresh=()=>root.dispatchEvent(new Event('preview:observer'));
+  const trace=event=>window.verseviewDesktop?.traceLaunch?.(event)?.catch(()=>{});
   const get=()=>window.previewShell.getObserver();
   const ready=(s,action)=>s.connection==='connected'&&s.session?.control?.actions.includes(action);
+  const sameCompanion=(s,identity)=>Boolean(identity?.companionInstance&&s?.companionInstance===identity.companionInstance&&s.session?.pid===identity.pid);
+  const verifiedReconnect=(s,identity)=>s?.connection==='reconnecting'&&sameCompanion(s,identity);
+  const matchingResult=(control,id,action)=>control?.results?.find(row=>row.id===id&&row.action===action);
+  const sameOwnedInstance=(s,identity)=>s?.connection==='connected'&&s.session?.control?.id===identity?.hostId&&(!identity?.companionInstance||(s.companionInstance===identity.companionInstance&&s.session?.pid===identity.pid));
+  const awaitingCorrelatedTransition=(s,identity,action)=>sameOwnedInstance(s,identity)&&(
+    (action==='new_session'&&identity.newSessionOutcomePending===true)
+    ||(action==='start'&&identity.startOutcomePending===true)
+  );
+  const correlatedSessionTransition=(s,identity,action)=>{
+    if(!sameOwnedInstance(s,identity)||s.session?.session_id===identity.sessionId)return false;
+    if(action==='new_session'&&identity.allowNewSessionRotation){
+      return matchingResult(s.session.control,identity.newSessionCommandId,'new_session')?.outcome==='requested';
+    }
+    if(action==='start'&&identity.allowStartRotation&&!identity.startSessionRotationUsed){
+      return matchingResult(s.session.control,identity.startCommandId,'start')?.outcome==='requested'&&s.session.control.state==='running';
+    }
+    return false;
+  };
   const canStartNew=s=>ready(s,'new_session')||(ready(s,'stop')&&ready(s,'save_session'));
   function sessionRows(rows,disabled){
     if(!rows?.length)return '<p class="vv-caption">No saved sessions yet. You can start a new session above.</p>';
@@ -61,10 +80,21 @@
   }
   function sync(){
     const s=get(),c=s.session?.control,op=c?.operator;
-    if(startBusy&&startIdentity&&(startIdentity.allowNewSessionRotation||startIdentity.allowStartRotation)&&s.connection==='connected'&&c?.id===startIdentity.hostId&&s.session?.session_id!==startIdentity.sessionId){
-      startIdentity.sessionId=s.session.session_id;
-    }else if(startBusy&&startIdentity&&(s.connection!=='connected'||s.session?.session_id!==startIdentity.sessionId||c?.id!==startIdentity.hostId)){
-      startEpoch++;startBusy=false;startIdentity=null;notice='The detector connection or session changed. Check its state before trying again.';
+    if(startBusy&&startIdentity&&verifiedReconnect(s,startIdentity))trace('operator_sync_reconnecting');
+    if(startBusy&&startIdentity&&!verifiedReconnect(s,startIdentity)){
+      const sameOwner=sameOwnedInstance(s,startIdentity);
+      const pendingSubmission=sameOwner&&(startIdentity.newSessionSubmissionPending||startIdentity.startSubmissionPending
+        ||awaitingCorrelatedTransition(s,startIdentity,'new_session')||awaitingCorrelatedTransition(s,startIdentity,'start'));
+      if(correlatedSessionTransition(s,startIdentity,'new_session')){
+        trace('operator_sync_correlated_new_session');
+        startIdentity.sessionId=s.session.session_id;startIdentity.newSessionCommandId=null;startIdentity.newSessionRotationUsed=true;
+      }else if(correlatedSessionTransition(s,startIdentity,'start')){
+        trace('operator_sync_correlated_start');
+        startIdentity.sessionId=s.session.session_id;startIdentity.startSessionRotationUsed=true;
+      }else if(!pendingSubmission&&(s.connection!=='connected'||!sameOwner||s.session?.session_id!==startIdentity.sessionId)){
+        trace(s.connection==='reconnecting'?'operator_sync_invalid_reconnect':s.connection!=='connected'?'operator_sync_invalid_connection':!sameOwner?'operator_sync_invalid_owner':'operator_sync_invalid_session');
+        startEpoch++;startBusy=false;startIdentity=null;notice='The detector connection or session changed. Check its state before trying again.';
+      }else if(pendingSubmission&&s.session?.session_id!==startIdentity.sessionId)trace('operator_sync_pending_transition');
     }
     if(pending?.id){
       const result=c?.results.find(r=>r.id===pending.id);
@@ -93,10 +123,24 @@
       const poll=()=>{
         if(epoch!==startEpoch)return reject(new Error('Start cancelled. Listening status may still be changing; check the detector.'));
         const s=get(),c=s.session?.control;
+        if(verifiedReconnect(s,startIdentity)){
+          if(Date.now()>=deadline)return reject(new Error('The detector connection did not recover before the Start deadline. Listening status is unknown.'));
+          setTimeout(poll,250);return;
+        }
         if(s.connection!=='connected'||c?.id!==startIdentity?.hostId)return reject(new Error('Detector connection or host changed. Listening status is unknown.'));
-        const failure=c.results?.find(row=>row.id===startIdentity.startCommandId);
+        if(startIdentity.companionInstance&&(s.companionInstance!==startIdentity.companionInstance||s.session?.pid!==startIdentity.pid))return reject(new Error('Verification backend instance changed. Listening status is unknown.'));
+        if(s.session?.session_id!==startIdentity.sessionId&&startIdentity.startOutcomePending===true
+          &&sameOwnedInstance(s,startIdentity)&&!matchingResult(c,startIdentity.startCommandId,'start')){
+          if(Date.now()>=deadline)return reject(new Error('Start session transition was not acknowledged before the deadline. Listening status is unknown.'));
+          setTimeout(poll,250);return;
+        }
+        if(s.session?.session_id!==startIdentity.sessionId){
+          if(correlatedSessionTransition(s,startIdentity,'start')){startIdentity.sessionId=s.session.session_id;startIdentity.startSessionRotationUsed=true;}
+          else return reject(new Error('Session changed without the submitted Start acknowledgement. Listening status is unknown.'));
+        }
+        const failure=matchingResult(c,startIdentity.startCommandId,'start');
         if(failure&&['failed','rejected'].includes(failure.outcome))return reject(new Error(failure.reason||'The detector rejected Start.'));
-        if(failure&&c.state==='running'){startIdentity.sessionId=s.session.session_id;return resolve(true);}
+        if(failure&&failure.outcome==='requested'&&c.state==='running'&&s.session?.session_id===startIdentity.sessionId)return resolve(true);
         if(Date.now()>=deadline)return reject(new Error('Listening did not become ready. Check the detector before trying again.'));
         setTimeout(poll,250);
       };
@@ -109,13 +153,21 @@
     if(initial.connection!=='connected'||!sessionId){notice='Connect to the detector before starting.';refresh();return;}
     if(mode==='resume'&&(!control?.operator?.library?.selected?.resumable||!control.actions.includes('resume_saved'))){notice='Select a resumable saved session first.';refresh();return;}
     if(mode==='new'&&!canStartNew(initial)){notice='The detector is not ready to create a new session.';refresh();return;}
-    startBusy=true;const epoch=++startEpoch;startIdentity={sessionId,hostId:control.id,allowNewSessionRotation:mode==='new'};notice='';refresh();
+    startBusy=true;const epoch=++startEpoch;startIdentity={sessionId,hostId:control.id,pid:initial.session?.pid,companionInstance:initial.companionInstance||null,allowNewSessionRotation:mode==='new'};trace('operator_start_transaction');notice='';refresh();
     try{
       if(mode==='new'){
-        const prepared=await window.observerView.newSession(()=>epoch===startEpoch);
+        const prepared=await window.observerView.newSession(()=>epoch===startEpoch,
+          ()=>{if(epoch===startEpoch){startIdentity.newSessionSubmissionPending=true;trace('operator_new_session_pending');}},
+          submitted=>{if(epoch===startEpoch){startIdentity.newSessionSubmissionPending=false;startIdentity.newSessionOutcomePending=true;startIdentity.newSessionCommandId=submitted.id;trace('operator_new_session_submitted');}});
         if(!prepared||typeof prepared!=='object')throw new Error(window.previewShell.getObserver().session?.control?.operator?.message||'The new session could not be prepared.');
         if(prepared.controlId!==startIdentity.hostId)throw new Error('The detector host changed while creating the session. Check its state.');
-        startIdentity.sessionId=prepared.sessionId;startIdentity.allowNewSessionRotation=false;
+        if(prepared.sessionId!==startIdentity.sessionId){
+          const confirmed=get();
+          if(!sameOwnedInstance(confirmed,startIdentity)||confirmed.session?.session_id!==prepared.sessionId||matchingResult(confirmed.session.control,prepared.commandId,'new_session')?.outcome!=='requested')throw new Error('New-session result did not match the confirmed session identity.');
+          startIdentity.sessionId=prepared.sessionId;startIdentity.newSessionRotationUsed=true;
+        }
+        startIdentity.newSessionOutcomePending=false;
+        startIdentity.newSessionCommandId=null;startIdentity.allowNewSessionRotation=false;
       }else{
         const current=get(),selected=current.session?.control?.operator?.library?.selected;
         if(current.connection!=='connected'||current.session?.session_id!==sessionId||current.session.control.id!==startIdentity.hostId||!selected?.resumable)throw new Error('The selected session or detector changed. Refresh the session list.');
@@ -129,8 +181,13 @@
       if(current.connection!=='connected'||current.session?.session_id!==startIdentity.sessionId||c?.id!==startIdentity.hostId||c.state!=='stopped'||!c.actions.includes('start'))throw new Error('Session preparation completed, but Start is unavailable. Review the session state.');
       notice='Starting listening…';refresh();
       startIdentity.allowStartRotation=true;
-      const command=await window.verseviewDesktop.startEngine(startIdentity.sessionId);startIdentity.startCommandId=command.id;
+      startIdentity.startSubmissionPending=true;
+      const command=await window.verseviewDesktop.startEngine(startIdentity.sessionId);
+      if(!command?.id||command.action!=='start'||command.outcome!=='submitted')throw new Error('The Start command was not acknowledged for the prepared session. Check the detector state.');
+      startIdentity.startCommandId=command.id;startIdentity.startSubmissionPending=false;
+      startIdentity.startOutcomePending=true;
       await waitForStarted(epoch);
+      startIdentity.startOutcomePending=false;
       startIdentity.allowStartRotation=false;
       if(dialog?.open)dialog.close();notice='Listening.';
     }catch(error){if(epoch===startEpoch)notice=error.message||'Could not start listening.';}
@@ -142,7 +199,12 @@
       const poll=()=>{
         if(epoch!==startEpoch)return reject(new Error('Start cancelled. Check the saved session status.'));
         const s=get(),c=s.session?.control;
+        if(verifiedReconnect(s,startIdentity)){
+          if(Date.now()>=deadline)return reject(new Error('The detector connection did not recover before the session deadline. Check its state.'));
+          setTimeout(poll,250);return;
+        }
         if(s.connection!=='connected'||s.session?.session_id!==startIdentity?.sessionId||c?.id!==startIdentity?.hostId)return reject(new Error('Detector connection or session changed.'));
+        if(startIdentity.companionInstance&&(s.companionInstance!==startIdentity.companionInstance||s.session?.pid!==startIdentity.pid))return reject(new Error('Verification backend instance changed.'));
         const result=c.results?.find(row=>row.id===commandId);
         if(result&&['failed','rejected'].includes(result.outcome))return reject(new Error(result.reason||'Resume was rejected.'));
         if(result&&c.recovery?.status==='staged')return resolve(true);
@@ -179,5 +241,5 @@
     if(action==='live-stop'&&startBusy){startEpoch++;startBusy=false;startIdentity=null;notice='Start cancelled. Checking Stop…';}
   });
   window.verseviewDesktop?.windowState?.().then(value=>{pinned=value.alwaysOnTop===true;refresh();}).catch(()=>{});
-  window.operatorTools=Object.freeze({render,safety,header,navigation,recoveryNotice,openSessions:()=>open(null)});
+  window.operatorTools=Object.freeze({render,safety,header,navigation,recoveryNotice,openSessions:()=>open(null),verifiedReconnect,correlatedSessionTransition,awaitingCorrelatedTransition});
 })();

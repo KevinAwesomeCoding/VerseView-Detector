@@ -4,9 +4,10 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -70,23 +71,66 @@ pub struct BackendStatus {
     pid: Option<u32>,
     owned: bool,
     verification: bool,
+    launch_generation: u64,
 }
 
 impl BackendStatus {
-    fn new(status: &str, message: &str, pid: Option<u32>, owned: bool) -> Self {
+    fn new(
+        status: &str,
+        message: &str,
+        pid: Option<u32>,
+        owned: bool,
+        launch_generation: u64,
+    ) -> Self {
         Self {
             status: status.into(),
             message: message.into(),
             pid,
             owned,
             verification: true,
+            launch_generation,
         }
+    }
+
+    pub fn is_starting(&self) -> bool {
+        self.status == "starting"
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.status == "ready"
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.status == "failed" || self.status == "start_timeout"
+    }
+
+    pub fn is_start_timeout(&self) -> bool {
+        self.status == "start_timeout"
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.status == "closing"
+    }
+
+    pub fn is_stop_timeout(&self) -> bool {
+        self.status == "stop_timeout"
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.launch_generation
     }
 }
 
 struct ChildProcess {
     child: Child,
     stdin: Option<ChildStdin>,
+    ready: Option<Receiver<Result<String, ()>>>,
+    ready_deadline: Option<Instant>,
+    shutdown_deadline: Option<Instant>,
 }
 
 pub struct CompanionManager {
@@ -96,6 +140,100 @@ pub struct CompanionManager {
     python: Option<PathBuf>,
     repository: Option<PathBuf>,
     enabled: bool,
+    launch_generation: u64,
+}
+
+pub struct LaunchTrace {
+    path: PathBuf,
+    started: Instant,
+}
+
+impl Default for LaunchTrace {
+    fn default() -> Self {
+        let profile_name = std::env::var("VV_PHASE11_PROFILE_NAME")
+            .ok()
+            .filter(|value| valid_profile_name(value))
+            .unwrap_or_else(|| format!("trace-{}", std::process::id()));
+        Self {
+            path: std::env::temp_dir()
+                .join("VerseView-Tauri-Phase11")
+                .join("QA")
+                .join(profile_name)
+                .join("Logs")
+                .join("tauri-launch.jsonl"),
+            started: Instant::now(),
+        }
+    }
+}
+
+impl LaunchTrace {
+    pub fn record(&mut self, event: &str) -> Result<(), String> {
+        const ALLOWED: [&str; 45] = [
+            "renderer_launch_click",
+            "renderer_invoke_begin",
+            "renderer_invoke_resolve",
+            "renderer_invoke_reject",
+            "renderer_refresh_begin",
+            "renderer_refresh_resolve",
+            "renderer_refresh_reject",
+            "launch_handler_enter",
+            "launch_lock_acquired",
+            "launch_lock_released",
+            "launch_poll_started",
+            "launch_spawn_begin",
+            "launch_child_spawned",
+            "launch_stdout_reader_started",
+            "launch_ready_received",
+            "launch_ready_timeout",
+            "launch_ready_invalid",
+            "launch_state_committed",
+            "launch_handler_return",
+            "backend_poll_handler_enter",
+            "backend_poll_lock_acquired",
+            "backend_poll_status",
+            "renderer_status_ready",
+            "renderer_status_nonready",
+            "operator_start_transaction",
+            "operator_new_session_pending",
+            "operator_new_session_submitted",
+            "operator_sync_reconnecting",
+            "operator_sync_correlated_new_session",
+            "operator_sync_correlated_start",
+            "operator_sync_pending_transition",
+            "operator_sync_invalid_connection",
+            "operator_sync_invalid_reconnect",
+            "operator_sync_invalid_owner",
+            "operator_sync_invalid_session",
+            "operator_sync_unverified_reconnect",
+            "operator_sync_unavailable",
+            "operator_sync_other_connection",
+            "observer_backend_status_failed",
+            "observer_backend_unavailable",
+            "observer_snapshot_missing_same_child",
+            "observer_snapshot_missing_other_child",
+            "observer_snapshot_read_failed",
+            "observer_snapshot_identity_mismatch",
+            "observer_snapshot_valid",
+        ];
+        if !ALLOWED.contains(&event) {
+            return Err("Launch trace event is not allowed.".into());
+        }
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|_| "Launch trace folder is unavailable.")?;
+        }
+        let row = serde_json::json!({
+            "elapsed_ms": self.started.elapsed().as_millis(),
+            "event": event,
+        });
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|_| "Launch trace file is unavailable.")?;
+        serde_json::to_writer(&mut file, &row).map_err(|_| "Launch trace could not be encoded.")?;
+        file.write_all(b"\n")
+            .map_err(|_| "Launch trace could not be written.".to_string())
+    }
 }
 
 impl Default for CompanionManager {
@@ -119,6 +257,7 @@ impl Default for CompanionManager {
                 "Verification-only Python companion is configured; it will use a temporary QA profile.",
                 None,
                 false,
+                0,
             )
         } else {
             BackendStatus::new(
@@ -126,6 +265,7 @@ impl Default for CompanionManager {
                 "Python companion is disabled. Enable the explicit Phase 10 QA environment to use the isolated fake backend.",
                 None,
                 false,
+                0,
             )
         };
         Self {
@@ -138,21 +278,95 @@ impl Default for CompanionManager {
             python,
             repository,
             enabled,
+            launch_generation: 0,
         }
     }
 }
 
 impl CompanionManager {
     pub fn status(&mut self) -> BackendStatus {
+        if self.status.is_starting() {
+            let readiness = self
+                .process
+                .as_ref()
+                .and_then(|process| process.ready.as_ref().map(|receiver| receiver.try_recv()));
+            match readiness {
+                Some(Ok(Ok(line))) => {
+                    let pid = self.process.as_ref().map(|process| process.child.id());
+                    let ready = serde_json::from_str::<Value>(&line).ok();
+                    let valid = ready.as_ref().is_some_and(|value| {
+                        value.get("ready") == Some(&Value::Bool(true))
+                            && value.get("verification") == Some(&Value::Bool(true))
+                            && value.get("guiImported") == Some(&Value::Bool(false))
+                            && value.get("pid").and_then(Value::as_u64) == pid.map(u64::from)
+                            && value.get("frozen").and_then(Value::as_bool).is_some()
+                    });
+                    if valid {
+                        if let Some(process) = self.process.as_mut() {
+                            process.ready = None;
+                            process.ready_deadline = None;
+                        }
+                        self.status = BackendStatus::new(
+                            "ready",
+                            "Verification backend ready · fake devices/providers · no live services.",
+                            pid,
+                            true,
+                            self.launch_generation,
+                        );
+                    } else {
+                        self.fail_startup("Python companion did not return the expected isolated readiness protocol.");
+                    }
+                }
+                Some(Ok(Err(()))) | Some(Err(TryRecvError::Disconnected)) => {
+                    self.fail_startup("Python companion exited before readiness.");
+                }
+                Some(Err(TryRecvError::Empty)) => {
+                    let expired = self
+                        .process
+                        .as_ref()
+                        .and_then(|process| process.ready_deadline)
+                        .is_some_and(|deadline| Instant::now() >= deadline);
+                    let exited = self
+                        .process
+                        .as_mut()
+                        .and_then(|process| process.child.try_wait().ok().flatten())
+                        .is_some();
+                    if expired || exited {
+                        let message = if expired {
+                            "Python companion did not become ready before the startup deadline."
+                        } else {
+                            "Python companion exited before readiness."
+                        };
+                        self.fail_startup(message);
+                        if expired {
+                            self.status.status = "start_timeout".into();
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
         if let Some(process) = self.process.as_mut() {
             match process.child.try_wait() {
-                Ok(Some(_)) => {
+                Ok(Some(exit)) => {
+                    let stopping = self.status.is_closing();
                     self.process = None;
                     self.status = BackendStatus::new(
-                        "failed",
-                        "Verification backend exited. It was not restarted automatically.",
+                        if stopping && exit.success() {
+                            "available"
+                        } else {
+                            "failed"
+                        },
+                        if stopping && exit.success() {
+                            "Backend closed cleanly. Recognition is stopped."
+                        } else if stopping {
+                            "Backend exited during shutdown. Inspect its private log."
+                        } else {
+                            "Verification backend exited. It was not restarted automatically."
+                        },
                         None,
                         false,
+                        self.launch_generation,
                     );
                 }
                 Err(_) => {
@@ -161,21 +375,50 @@ impl CompanionManager {
                         "Verification backend status could not be checked.",
                         None,
                         true,
+                        self.launch_generation,
                     );
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if self.status.is_closing()
+                        && process
+                            .shutdown_deadline
+                            .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        self.status = BackendStatus::new(
+                            "stop_timeout",
+                            "Backend is still owned but shutdown timed out. Keep the app open and retry cleanup.",
+                            Some(process.child.id()),
+                            true,
+                            self.launch_generation,
+                        );
+                    }
+                }
             }
         }
         self.status.clone()
     }
 
-    pub fn launch(&mut self) -> Result<BackendStatus, String> {
+    fn fail_startup(&mut self, message: &str) {
+        if let Some(mut process) = self.process.take() {
+            let _ = process.child.kill();
+            let _ = process.child.wait();
+        }
+        self.status = BackendStatus::new("failed", message, None, false, self.launch_generation);
+    }
+
+    pub fn launch(&mut self, trace: &Arc<Mutex<LaunchTrace>>) -> Result<BackendStatus, String> {
+        let _ = trace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record("launch_spawn_begin");
         if self.process.is_some() {
             return Ok(self.status());
         }
         if !self.enabled {
             return Err("Enable the explicit Phase 11 QA companion environment first.".into());
         }
+        self.launch_generation = self.launch_generation.saturating_add(1).max(1);
+        let launch_generation = self.launch_generation;
         let python = self
             .python
             .as_ref()
@@ -219,6 +462,7 @@ impl CompanionManager {
             "Starting the verification-only Python companion; recognition remains stopped.",
             None,
             false,
+            launch_generation,
         );
         let mut command = Command::new(python);
         command
@@ -232,26 +476,56 @@ impl CompanionManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
         for key in ["PYTHONHOME", "PYTHONPATH"] {
             command.env_remove(key);
         }
         for key in DENIED_ENV {
             command.env_remove(key);
         }
-        let mut child = command
-            .spawn()
-            .map_err(|_| "Python verification backend could not start.")?;
+        let mut child = match command.spawn() {
+            Ok(value) => value,
+            Err(_) => {
+                self.status = BackendStatus::new(
+                    "failed",
+                    "Python verification backend could not start.",
+                    None,
+                    false,
+                    launch_generation,
+                );
+                return Err(self.status.message.clone());
+            }
+        };
         let pid = child.id();
+        let _ = trace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record("launch_child_spawned");
         let stdin = child.stdin.take();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("Backend stdout was unavailable.")?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.status = BackendStatus::new(
+                "failed",
+                "Backend stdout was unavailable.",
+                None,
+                false,
+                launch_generation,
+            );
+            return Err(self.status.message.clone());
+        };
         let (send, receive) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
-            let first = reader.read_line(&mut line).map(|_| line.clone());
+            let first = reader
+                .read_line(&mut line)
+                .map(|_| line.clone())
+                .map_err(|_| ());
             let _ = send.send(first);
             loop {
                 line.clear();
@@ -261,112 +535,81 @@ impl CompanionManager {
                 }
             }
         });
-        let ready = match receive.recv_timeout(READY_TIMEOUT) {
-            Ok(Ok(line)) => serde_json::from_str::<Value>(&line).ok(),
-            _ => None,
-        };
-        let valid = ready.as_ref().is_some_and(|value| {
-            value.get("ready") == Some(&Value::Bool(true))
-                && value.get("verification") == Some(&Value::Bool(true))
-                && value.get("guiImported") == Some(&Value::Bool(false))
-                && value.get("pid").and_then(Value::as_u64) == Some(pid as u64)
-                && value.get("frozen").and_then(Value::as_bool).is_some()
+        let _ = trace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record("launch_stdout_reader_started");
+        self.process = Some(ChildProcess {
+            child,
+            stdin,
+            ready: Some(receive),
+            ready_deadline: Some(Instant::now() + READY_TIMEOUT),
+            shutdown_deadline: None,
         });
-        if !valid {
-            let _ = child.kill();
-            let _ = child.wait();
-            self.status = BackendStatus::new(
-                "failed",
-                "Python companion did not return the expected isolated readiness protocol.",
-                None,
-                false,
-            );
-            return Err(self.status.message.clone());
-        }
-        self.process = Some(ChildProcess { child, stdin });
         self.status = BackendStatus::new(
-            "ready",
-            "Verification backend ready · fake devices/providers · no live services.",
+            "starting",
+            "Starting the verification-only Python companion; recognition remains stopped.",
             Some(pid),
             true,
+            launch_generation,
         );
         Ok(self.status.clone())
     }
 
     pub fn shutdown(&mut self) -> Result<BackendStatus, String> {
+        if self.status.is_starting() {
+            if let Some(mut process) = self.process.take() {
+                let _ = process.child.kill();
+                let _ = process.child.wait();
+            }
+            self.launch_generation = self.launch_generation.saturating_add(1);
+            self.status = BackendStatus::new(
+                "available",
+                "Backend launch cancelled. Recognition remains stopped.",
+                None,
+                false,
+                self.launch_generation,
+            );
+            return Ok(self.status.clone());
+        }
         let Some(process) = self.process.as_mut() else {
             self.status = BackendStatus::new(
                 "available",
                 "Backend is stopped. Recognition is stopped.",
                 None,
                 false,
+                self.launch_generation,
             );
             return Ok(self.status.clone());
         };
+        if self.status.is_closing() {
+            return Ok(self.status.clone());
+        }
         self.status = BackendStatus::new(
             "closing",
             "Stopping and closing the owned verification backend.",
             Some(process.child.id()),
             true,
+            self.launch_generation,
         );
         if let Some(mut stdin) = process.stdin.take() {
-            stdin
+            let sent = stdin
                 .write_all(b"{\"action\":\"shutdown\"}\n")
-                .map_err(|_| "Shutdown request could not be written to the backend.")?;
-            stdin
-                .flush()
-                .map_err(|_| "Shutdown request could not be flushed.")?;
-        }
-        let deadline = std::time::Instant::now() + SHUTDOWN_TIMEOUT;
-        loop {
-            if let Some(process) = self.process.as_mut() {
-                match process.child.try_wait() {
-                    Ok(Some(status)) if status.success() => {
-                        self.process = None;
-                        self.status = BackendStatus::new(
-                            "available",
-                            "Backend closed cleanly. Recognition is stopped.",
-                            None,
-                            false,
-                        );
-                        return Ok(self.status.clone());
-                    }
-                    Ok(Some(_)) => {
-                        self.process = None;
-                        self.status = BackendStatus::new(
-                            "failed",
-                            "Backend exited during shutdown. Inspect its private log.",
-                            None,
-                            false,
-                        );
-                        return Err(self.status.message.clone());
-                    }
-                    Err(_) => {
-                        self.status = BackendStatus::new(
-                            "failed",
-                            "Backend is still owned but shutdown status could not be read.",
-                            Some(process.child.id()),
-                            true,
-                        );
-                        return Err(self.status.message.clone());
-                    }
-                    Ok(None) => {}
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                let pid = self.process.as_ref().map(|p| p.child.id());
+                .and_then(|()| stdin.flush());
+            if sent.is_err() {
                 self.status = BackendStatus::new(
-                    "stop_timeout",
-                    "Backend is still stopping. Keep the app open and retry cleanup.",
-                    pid,
+                    "failed",
+                    "Shutdown request could not be sent; backend ownership is retained.",
+                    Some(process.child.id()),
                     true,
+                    self.launch_generation,
                 );
                 return Err(self.status.message.clone());
             }
-            thread::sleep(Duration::from_millis(50));
         }
+        process.shutdown_deadline = Some(Instant::now() + SHUTDOWN_TIMEOUT);
+        Ok(self.status.clone())
     }
-
     pub fn observer_snapshot(&mut self) -> Result<Option<Value>, String> {
         let Some(pid) = self.status.pid else {
             return Ok(None);
@@ -375,8 +618,11 @@ impl CompanionManager {
             .profile
             .join("Observer")
             .join(format!("engine-{pid}.json"));
-        let metadata =
-            fs::symlink_metadata(&path).map_err(|_| "Observer snapshot is not ready.")?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("Observer snapshot could not be inspected.".into()),
+        };
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err("Observer snapshot path is invalid.".into());
         }
@@ -385,9 +631,13 @@ impl CompanionManager {
             .unwrap_or(Duration::MAX)
             > Duration::from_secs(6)
         {
-            return Err("Observer snapshot is stale; no command was sent.".into());
+            return Ok(None);
         }
-        let bytes = fs::read(path).map_err(|_| "Observer snapshot could not be read.")?;
+        let bytes = match fs::read(path) {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("Observer snapshot could not be read.".into()),
+        };
         if bytes.len() > 2 * 1024 * 1024 {
             return Err("Observer snapshot exceeded its size limit.".into());
         }
@@ -703,6 +953,23 @@ mod tests {
         let second = command_id(7);
         assert_eq!(first.len(), 32);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn pending_launch_status_is_pollable_and_close_invalidates_its_generation() {
+        let mut manager = CompanionManager::default();
+        manager.launch_generation = 8;
+        manager.status =
+            BackendStatus::new("starting", "Synthetic pending launch.", None, false, 8);
+        let before = Instant::now();
+        assert!(manager.status().is_starting());
+        assert!(before.elapsed() < Duration::from_millis(100));
+
+        let closed = manager
+            .shutdown()
+            .expect("pending launch cancellation should succeed");
+        assert!(!closed.is_starting());
+        assert_eq!(closed.generation(), 9);
     }
 
     #[test]

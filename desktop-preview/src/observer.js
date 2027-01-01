@@ -408,12 +408,17 @@
     }
     root.dispatchEvent(new Event('preview:observer'));
   }
-  function waitForSession(check, timeout=60000){
+  function waitForSession(check, timeout=60000, companionInstance=null){
     return new Promise((resolve,reject)=>{
       const deadline=Date.now()+timeout;
       const poll=()=>{
         const snapshot=window.previewShell.getObserver();
+        if(snapshot.connection==='reconnecting'&&companionInstance&&snapshot.companionInstance===companionInstance){
+          if(Date.now()>=deadline)return reject(new Error('The detector connection did not recover before the session deadline. Check its state before trying again.'));
+          setTimeout(poll,250);return;
+        }
         if(snapshot.connection!=='connected')return reject(new Error('Detector connection was lost. Check the saved session before trying again.'));
+        if(companionInstance&&snapshot.companionInstance!==companionInstance)return reject(new Error('Verification backend instance changed. Check the saved session before trying again.'));
         try{const value=check(snapshot);if(value)return resolve(value);}catch(error){return reject(error);}
         if(Date.now()>=deadline)return reject(new Error('The new session could not be confirmed. Check Saved sessions before trying again.'));
         setTimeout(poll,250);
@@ -421,7 +426,7 @@
       poll();
     });
   }
-  async function startNewSession(isCurrent=()=>true){
+  async function startNewSession(isCurrent=()=>true, onSubmissionPending=()=>{}, onSubmitted=()=>{}){
     if(newSessionBusy)return false;
     const initial=window.previewShell.getObserver(),sessionId=initial.session?.session_id,control=initial.session?.control;
     if(initial.connection!=='connected'||!sessionId||!['running','stopped'].includes(control?.state))return false;
@@ -433,22 +438,25 @@
         await waitForSession(s=>{
           if(s.session?.session_id!==sessionId)throw new Error('The detector session changed. Check Saved sessions before trying again.');
           const result=s.session.control?.results.find(row=>row.id===stopped.id);
-          if(result&&result.outcome!=='requested')throw new Error(result.reason);
+          if(result&&(result.action!=='stop'||result.outcome!=='requested'))throw new Error(result.reason||'Stop acknowledgement did not match the submitted action.');
           return result&&s.session.control.state==='stopped'&&s.session.control.actions.includes('new_session');
-        });
+        },60000,initial.companionInstance||null);
       }
       if(!isCurrent())throw new Error('New session cancelled. The detector may have stopped; check its state.');
       const ready=window.previewShell.getObserver();
       if(ready.session?.session_id!==sessionId||!ready.session?.control?.actions.includes('new_session'))throw new Error('Wait for session saving to finish, then try New session again.');
       newSessionNotice='Preparing a blank session…';root.dispatchEvent(new Event('preview:observer'));
+      onSubmissionPending();
       const submitted=await window.verseviewDesktop.operator(sessionId,'new_session',{});
+      if(!submitted?.id||submitted.action!=='new_session'||submitted.outcome!=='submitted')throw new Error('The new-session command was not acknowledged as submitted.');
+      onSubmitted(submitted);
       if(!isCurrent())throw new Error('New session cancelled after submission. Check the saved session status.');
       const confirmed=await waitForSession(s=>{
         if(s.session?.control?.id!==control.id)throw new Error('The detector host changed while creating the session. Check its state.');
         const result=s.session?.control?.results.find(row=>row.id===submitted.id);
-        if(result&&result.outcome!=='requested')throw new Error(result.reason);
-        return result&&s.session.control.recovery?.status==='none'?{sessionId:s.session.session_id,controlId:s.session.control.id}:false;
-      });
+        if(result&&(result.action!=='new_session'||result.outcome!=='requested'))throw new Error(result.reason||'New-session acknowledgement did not match the submitted action.');
+        return result&&s.session.control.recovery?.status==='none'?{sessionId:s.session.session_id,controlId:s.session.control.id,commandId:submitted.id}:false;
+      },60000,initial.companionInstance||null);
       if(!isCurrent())throw new Error('New session cancelled. Listening remains stopped.');
       newSessionNotice='New session ready.';
       return confirmed;

@@ -38,32 +38,56 @@ remains a build-time-only test input; the packaged default opens the dashboard.
 
 ## Phase 12 matched checks
 
-On the same Windows host, the Tauri QA host used the existing renderer and a
-fresh, unique, pre-provisioned synthetic profile. The profile contained a
-synthetic provider sentinel and fake device identity. The actual Tauri-to-Rust-
-to-Python bridge acknowledged settings save, `new_session`, Start, and Stop;
-the observer reached `running`, returned a synthetic candidate for approval,
-then reached `stopped`. The child exited cleanly. No candidate was approved or
-displayed. During this run, the session chooser showed a transient
-“connection or session changed” notice and stayed open even though the backend
-later showed Start acknowledged and running. This remains a UI reliability gap;
-the run does not establish clean Start-flow parity.
+On the same Windows host, the actual built Tauri executable hosted the existing
+renderer against a fresh, uniquely named, pre-provisioned synthetic profile.
+The profile used fake devices/providers and a no-capture microphone. Through the
+visible UI and Rust-to-Python command bridge, the run saved a changed confidence
+setting (75% to 76%), opened the session chooser, submitted one `new_session`
+and one Start, closed the chooser, showed `Listening`, then submitted one Stop
+and showed `Stopped`. The observer recorded exactly one request each for
+settings save, `new_session`, Start and Stop. The owned companion and Tauri app
+then closed cleanly. No real speech, microphone, provider, VerseVIEW display or
+Discord action was involved.
 
-The adapter now recomputes readiness on every periodic poll and retries an
-observer read after a transient failure without requiring another direct
-`observer()` call. A regression test covers recovery both before and after a
-native session is observed. QA launch/close controls follow the latest owned
-backend state. Rust commands that can wait on child readiness, snapshots,
-command staging, or shutdown run off the Tauri UI thread. This was checked by
-the fixture suite and an isolated child start/stop, but no deliberate
-multi-second blocked-child responsiveness or close-during-staging race was
-measured end to end.
+The earlier visible acceptance trace records UI invoke, Rust handler entry and
+manager lock acquisition, child spawn, ready-channel receipt, state commit, IPC
+resolve, and renderer-ready update. In that built executable, ready arrived
+1.37 seconds after the UI launch click; earlier actual builds reached ready in
+0.64 and 2.4 seconds. The reported
+more-than-20-second wait was not reproduced: it came from observing/clicking an
+older Tauri window (PID 12020) while the new build was PID 28568. That attempt
+contained no launch event and is excluded. The adapter recomputes readiness on
+every periodic poll and retries a failed observer read only while independent
+backend status confirms the same owned ready child generation and PID. It
+recovers without a direct `observer()` call. Tests cover first-launch and
+attached-session recovery; ownership loss clears stale session data. Exact
+command results and control IDs still gate session changes and Start completion.
 
-Offline results on the candidate worktree: Tauri Node tests 9 passed; Tauri
-embedded-asset/check passed; Rust tests 4 passed and `cargo fmt --check` passed;
-root Python suite 461 passed; desktop-preview Node suite 147 passed, 1 skipped;
-desktop-preview `npm run check` passed. The Electron Playwright session-chooser
-scenario was unavailable because the Playwright Node dependency is not
-installed in this environment. Therefore Electron UI was not re-run end to end
-during this phase. Shell and fixture tests are not equivalent visible UI
-acceptance.
+The launch investigation found no 20-second startup in the traced run. The
+apparent delay came from acting on an older window; that run had no launch
+invoke. The old implementation did hold the manager lock while waiting for
+readiness, which could block polling and close for up to the existing 20-second
+deadline. The candidate now publishes one owned pending child, polls the ready
+channel without holding the manager lock, deduplicates concurrent launch calls,
+and cancels a pending child on Close with generation checks. Graceful shutdown
+likewise polls outside the lock and retains an owned timeout state. The
+readiness and shutdown deadlines were not increased. Rust child creation keeps
+the QA console hidden. The fresh UI attempt against this candidate was blocked
+by a foreground window: its trace contains no launch click or native invoke, so
+it does not verify the latest UI flow. Earlier visible acceptance verified the
+session chooser and exact Start/Stop counts. The real source companion test
+continues to verify immediate readiness and clean shutdown; synthetic IPC tests
+cover delayed status and stale results. Deliberately delayed/missing ready,
+duplicate native launches and Close during a delayed launch remain unverified
+with an actual child process.
+
+Offline checks on the final candidate worktree: Python `python -m unittest
+discover -s tests` passed 461 tests; desktop-preview `npm test` passed 151 with
+1 skipped, and `npm run check` passed; Tauri `npm test` passed 10, `npm run
+check` passed, `cargo +1.98.1 fmt --check` passed, and `cargo test` passed 5.
+The Electron Playwright session-chooser scenario remains unavailable because
+the Playwright Node dependency is not installed, so Electron chooser UI was not
+re-run end to end in this phase. No claim is made for visible VerseVIEW display,
+actual microphone/audio, external STT, paid/cloud AI, Discord, macOS, packaging
+or installer parity. Shell and fixture tests do not replace those platform or
+service checks.

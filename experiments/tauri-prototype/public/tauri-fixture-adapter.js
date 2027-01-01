@@ -80,14 +80,17 @@
   let refreshBusy = false;
   const backendListeners = new Set();
   const nativeInvoke = window.__TAURI_INTERNALS__?.invoke?.bind(window.__TAURI_INTERNALS__);
-  const observerEnvelope = value => {
+  const trace = event => nativeInvoke ? nativeInvoke('record_launch_trace', { event }).catch(() => {}) : Promise.resolve();
+  const observerEnvelope = (value, companionInstance) => {
     if (!value || !/^[a-f0-9]{32}$/.test(value.session_id || '')
       || !Number.isSafeInteger(value.pid) || value.pid <= 0
       || value.host?.verification !== true
       || !/^[a-f0-9]{32}$/.test(value.control?.id || '')) return null;
+    if (value.pid !== companionInstance.pid) return null;
     return {
       connection: 'connected',
       message: 'Isolated Python verification companion · fake devices/providers · no live services.',
+      companionInstance: companionInstance.token,
       sources: [{ session_id: value.session_id, pid: value.pid, origin: value.origin,
         engine_state: value.engine_state || 'unknown', fresh: true }],
       selected: value.session_id,
@@ -96,50 +99,96 @@
   };
   const publish = () => { for (const callback of listeners) callback(currentSnapshot); };
   const unavailableSnapshot = message => ({ connection: 'unavailable', message, sources: [], selected: null, session: null });
-  const refreshNative = async () => {
-    if (!nativeInvoke || refreshBusy) return;
-    refreshBusy = true;
+  const reconnectingSnapshot = (message, companionInstance) => ({
+    ...currentSnapshot,
+    connection: 'reconnecting',
+    companionInstance: companionInstance.token,
+    message
+  });
+  const readyCompanionInstance = backend => {
+    if (backend?.status !== 'ready' || backend?.owned !== true || backend?.verification !== true
+      || !Number.isSafeInteger(backend?.pid) || backend.pid <= 0
+      || !Number.isSafeInteger(backend?.launchGeneration) || backend.launchGeneration <= 0) return null;
+    return { pid: backend.pid, token: `${backend.pid}:${backend.launchGeneration}` };
+  };
+  const transientObserverRead = (message, companionInstance) => {
+    if (!nativeSessionSeen) return;
+    if (nativeSessionSeen && currentSnapshot?.session
+      && currentSnapshot.companionInstance === companionInstance.token
+      && currentSnapshot.session.pid === companionInstance.pid) {
+      void trace('observer_snapshot_missing_same_child');
+      const reconnecting = reconnectingSnapshot(message, companionInstance);
+      if (JSON.stringify(reconnecting) !== JSON.stringify(currentSnapshot)) {
+        currentSnapshot = reconnecting;
+        publish();
+      }
+      return;
+    }
+    void trace('observer_snapshot_missing_other_child');
+    currentSnapshot = unavailableSnapshot(message);
+    publish();
+  };
+  const readNativeSnapshot = async () => {
+    if (!nativeInvoke) return currentSnapshot;
+    let backend;
     try {
-      const backend = await nativeInvoke('backend_state');
-      const signature = JSON.stringify(backend);
-      if (signature !== previousBackend) {
-        previousBackend = signature;
-        for (const callback of backendListeners) callback(backend);
-      }
-      companionReady = backend?.status === 'ready' && backend?.owned === true && backend?.verification === true;
-      if (!companionReady) {
-        if (nativeSessionSeen) {
-          currentSnapshot = unavailableSnapshot(backend?.message || 'Python verification companion is not running.');
-          publish();
-        } else if (currentSnapshot !== snapshot) {
-          currentSnapshot = snapshot;
-          publish();
-        }
-      }
-      if (!companionReady) return;
-      const raw = await nativeInvoke('observer_snapshot');
-      const value = observerEnvelope(raw);
-      if (value) {
-        nativeSessionSeen = true;
-        const observerSignature = JSON.stringify(value);
-        if (observerSignature !== JSON.stringify(currentSnapshot)) {
-          currentSnapshot = value;
-          publish();
-        }
-      } else {
-        const unavailable = unavailableSnapshot('Python companion observer feed is stale or unavailable.');
-        if (JSON.stringify(unavailable) !== JSON.stringify(currentSnapshot)) {
-          currentSnapshot = unavailable;
-          publish();
-        }
-      }
+      backend = await nativeInvoke('backend_state');
     } catch {
+      void trace('observer_backend_status_failed');
       companionReady = false;
       if (nativeSessionSeen) {
         currentSnapshot = unavailableSnapshot('Tauri backend status is unavailable; session controls are paused.');
         publish();
       }
+      return currentSnapshot;
     }
+    const signature = JSON.stringify(backend);
+    if (signature !== previousBackend) {
+      previousBackend = signature;
+      for (const callback of backendListeners) callback(backend);
+    }
+    const instance = readyCompanionInstance(backend);
+    companionReady = Boolean(instance);
+    if (!instance) {
+      void trace('observer_backend_unavailable');
+      if (nativeSessionSeen) {
+        currentSnapshot = unavailableSnapshot(backend?.message || 'Python verification companion is not running.');
+        publish();
+      }
+      return currentSnapshot;
+    }
+    let raw;
+    try {
+      raw = await nativeInvoke('observer_snapshot');
+    } catch {
+      void trace('observer_snapshot_read_failed');
+      transientObserverRead('Observer snapshot is temporarily unavailable; stale controls are disabled.', instance);
+      return currentSnapshot;
+    }
+    if (raw === null) {
+      transientObserverRead('Reconnecting to the same verification backend; stale controls are disabled.', instance);
+      return currentSnapshot;
+    }
+    const value = observerEnvelope(raw, instance);
+    if (!value) {
+      companionReady = false;
+      void trace('observer_snapshot_identity_mismatch');
+      currentSnapshot = unavailableSnapshot('Observer snapshot did not match the current verification backend.');
+      publish();
+      return currentSnapshot;
+    }
+    void trace('observer_snapshot_valid');
+    nativeSessionSeen = true;
+    if (JSON.stringify(value) !== JSON.stringify(currentSnapshot)) {
+      currentSnapshot = value;
+      publish();
+    }
+    return currentSnapshot;
+  };
+  const refreshNative = async () => {
+    if (!nativeInvoke || refreshBusy) return;
+    refreshBusy = true;
+    try { await readNativeSnapshot(); }
     finally { refreshBusy = false; }
   };
   const unavailable = name => Promise.reject(new Error(`${name} is unavailable in this ${nativeInvoke ? 'isolated QA session' : 'read-only Tauri fixture'}.`));
@@ -147,26 +196,10 @@
   const api = {
     isFixture: true,
     environment: async () => ({ platform: 'win32', version: '0.1.0', packaged: false, buildId: 'phase9-fixture', appearance: { mode: 'solid', theme: 'glass', reason: 'Native materials are not wired in this phase.' } }),
-    observer: async () => {
-      if (nativeInvoke) {
-        try {
-          const backend = await nativeInvoke('backend_state');
-          companionReady = backend?.status === 'ready' && backend?.owned === true && backend?.verification === true;
-          if (companionReady) {
-            const value = observerEnvelope(await nativeInvoke('observer_snapshot'));
-            if (value) { currentSnapshot = value; nativeSessionSeen = true; return value; }
-            currentSnapshot = unavailableSnapshot('Python QA observer feed is unavailable; review backend status before acting.');
-            return currentSnapshot;
-          } else if (nativeSessionSeen) {
-            currentSnapshot = unavailableSnapshot(backend?.message || 'Python verification companion is not running.');
-            return currentSnapshot;
-          }
-        } catch { /* Keep the visibly synthetic snapshot until QA readiness. */ }
-      }
-      return currentSnapshot;
-    },
+    observer: async () => nativeInvoke ? readNativeSnapshot() : currentSnapshot,
     selectObserver: async () => currentSnapshot,
     backendState: async () => nativeInvoke ? nativeInvoke('backend_state') : ({ status: 'unavailable', owned: false, message: 'Python companion is disabled.' }),
+    traceLaunch: event => nativeInvoke ? nativeInvoke('record_launch_trace', { event }) : Promise.resolve(),
     updateState: async () => ({ phase: 'unavailable' }),
     checkUpdate: async () => ({ phase: 'unavailable' }),
     setTheme: async theme => ({ mode: 'solid', theme, reason: 'Theme preview only.' }),
@@ -279,19 +312,27 @@
       const updateBackendControls = value => {
         latestBackend = value;
         status.textContent = value.message;
+        void trace(value.status === 'ready' ? 'renderer_status_ready' : 'renderer_status_nonready');
         close.hidden = !value.owned;
         launch.disabled = ['starting', 'ready', 'closing', 'stop_timeout'].includes(value.status);
       };
       launch.addEventListener('click', async () => {
         launch.disabled = true;
         status.textContent = 'Starting verification backend…';
+        void trace('renderer_launch_click');
+        void trace('renderer_invoke_begin');
         try {
           const value = await api.launchBackend();
+          void trace('renderer_invoke_resolve');
           updateBackendControls(value);
+          void trace('renderer_refresh_begin');
           await refreshNative();
-        } catch (error) { status.textContent = error.message; }
+          void trace('renderer_refresh_resolve');
+        } catch (error) { void trace('renderer_invoke_reject'); status.textContent = error.message; }
         finally {
+          void trace('renderer_refresh_begin');
           const actual = await api.backendState().catch(() => latestBackend);
+          void trace(actual ? 'renderer_refresh_resolve' : 'renderer_refresh_reject');
           if (actual) updateBackendControls(actual);
           else launch.disabled = false;
         }
