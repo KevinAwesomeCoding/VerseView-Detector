@@ -76,7 +76,9 @@ test('reader handles waiting, malformed files, heartbeat loss, recovery, and ses
     clock += FRESH_MS + 1;
     assert.equal((await reader.poll()).connection, 'stale');
     const replacement = { ...fixture(100, 'b'.repeat(32)), updated_at: new Date(clock).toISOString() };
-    fs.writeFileSync(target, JSON.stringify(replacement));
+    const temporary = `${target}.replacement`;
+    fs.writeFileSync(temporary, JSON.stringify(replacement));
+    fs.renameSync(temporary, target);
     assert.equal((await reader.poll()).session.session_id, 'b'.repeat(32));
     assert.equal(reader.snapshot.connection, 'connected');
     fs.writeFileSync(target, 'x'.repeat(2 * 1024 * 1024 + 1));
