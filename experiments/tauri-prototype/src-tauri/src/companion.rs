@@ -10,7 +10,57 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-const ALLOWED_ACTIONS: [&str; 3] = ["start", "stop", "panic"];
+const DENIED_ENV: [&str; 23] = [
+    "VV_RUN_BOT",
+    "VV_MANAGED_BOT",
+    "VV_BOT_TOKEN",
+    "VV_GUILD_ID",
+    "VV_BRIDGE_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_API_KEY",
+    "DEEPGRAM_API_KEY",
+    "SARVAM_API_KEY",
+    "SARVAM_API_KEY_BACKUP",
+    "ASSEMBLYAI_API_KEY",
+    "GLADIA_API_KEY",
+    "AZURE_SPEECH_KEY",
+    "GROQ_API_KEY",
+    "CEREBRAS_API_KEY",
+    "MISTRAL_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENAI_API_KEY",
+    "ONWARDS_FREEPI_API_KEY",
+    "FREEPI_API_KEY",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID",
+];
+const ALLOWED_ACTIONS: [&str; 24] = [
+    "start",
+    "stop",
+    "panic",
+    "new_session",
+    "resume_saved",
+    "list_sessions",
+    "preview_session",
+    "save_session",
+    "emergency_save",
+    "set_worship",
+    "set_ask_before_sending",
+    "save_settings",
+    "retry_stream",
+    "set_context",
+    "verse_preview",
+    "chapter_browse",
+    "send_reference",
+    "generate_notes",
+    "cancel_notes",
+    "edit_outline",
+    "clear_history",
+    "grid_preview",
+    "restore_session",
+    "discard_session",
+];
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,9 +100,9 @@ pub struct CompanionManager {
 
 impl Default for CompanionManager {
     fn default() -> Self {
-        let enabled = std::env::var("VV_PHASE10_ENABLE_QA_COMPANION").as_deref() == Ok("1");
-        let python = std::env::var_os("VV_PHASE10_PYTHON").map(PathBuf::from);
-        let repository = std::env::var_os("VV_PHASE10_REPO_ROOT").map(PathBuf::from);
+        let enabled = std::env::var("VV_PHASE11_ENABLE_QA_COMPANION").as_deref() == Ok("1");
+        let python = std::env::var_os("VV_PHASE11_PYTHON").map(PathBuf::from);
+        let repository = std::env::var_os("VV_PHASE11_REPO_ROOT").map(PathBuf::from);
         let status = if enabled && python.is_some() && repository.is_some() {
             BackendStatus::new(
                 "available",
@@ -72,7 +122,7 @@ impl Default for CompanionManager {
             process: None,
             status,
             profile: std::env::temp_dir()
-                .join("VerseView-Tauri-Phase10")
+                .join("VerseView-Tauri-Phase11")
                 .join("QA")
                 .join("Backend"),
             python,
@@ -114,7 +164,7 @@ impl CompanionManager {
             return Ok(self.status());
         }
         if !self.enabled {
-            return Err("Enable the explicit Phase 10 QA companion environment first.".into());
+            return Err("Enable the explicit Phase 11 QA companion environment first.".into());
         }
         let python = self
             .python
@@ -155,7 +205,10 @@ impl CompanionManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        for key in ["PYTHONHOME", "PYTHONPATH", "VV_RUN_BOT"] {
+        for key in ["PYTHONHOME", "PYTHONPATH"] {
+            command.env_remove(key);
+        }
+        for key in DENIED_ENV {
             command.env_remove(key);
         }
         let mut child = command
@@ -326,9 +379,15 @@ impl CompanionManager {
         session_id: &str,
         control_id: &str,
         action: &str,
+        payload: Value,
     ) -> Result<String, String> {
-        if !ALLOWED_ACTIONS.contains(&action) || !valid_id(session_id) || !valid_id(control_id) {
+        if !valid_id(session_id) || !valid_id(control_id) {
             return Err("Invalid session, control, or action.".into());
+        }
+        if !payload_valid(action, &payload) {
+            return Err(
+                "This action or its fields are unavailable in the isolated QA companion.".into(),
+            );
         }
         let snapshot = self
             .observer_snapshot()?
@@ -347,13 +406,20 @@ impl CompanionManager {
             return Err("Command inbox path is invalid.".into());
         }
         let id = command_id(pid);
-        let packet = serde_json::json!({
+        let mut packet = serde_json::json!({
             "id": id,
             "control_id": control_id,
             "session_id": session_id,
             "action": action,
             "created_at": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
         });
+        if let (Some(fields), Some(values)) = (packet.as_object_mut(), payload.as_object()) {
+            fields.extend(
+                values
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
         let temporary = directory.join(format!(".command-{id}.tmp"));
         let target = directory.join(format!("command-{id}.json"));
         let data = serde_json::to_vec(&packet).map_err(|_| "Command could not be encoded.")?;
@@ -391,6 +457,132 @@ fn authorized_action(snapshot: &Value, session_id: &str, control_id: &str, actio
             .is_some_and(|actions| actions.iter().any(|value| value.as_str() == Some(action)))
 }
 
+fn has_only_fields(payload: &Value, allowed: &[&str], required: &[&str]) -> bool {
+    let Some(fields) = payload.as_object() else {
+        return false;
+    };
+    fields.keys().all(|key| allowed.contains(&key.as_str()))
+        && required.iter().all(|key| fields.contains_key(*key))
+}
+
+fn payload_valid(action: &str, payload: &Value) -> bool {
+    if !ALLOWED_ACTIONS.contains(&action) || payload.to_string().len() > 16_384 {
+        return false;
+    }
+    match action {
+        "start" | "stop" | "panic" | "new_session" | "save_session" | "emergency_save"
+        | "cancel_notes" => has_only_fields(payload, &[], &[]),
+        "list_sessions" => {
+            has_only_fields(payload, &["page"], &["page"])
+                && payload["page"].as_u64().is_some_and(|page| page <= 499)
+        }
+        "preview_session" => {
+            has_only_fields(payload, &["record_id", "page"], &["record_id", "page"])
+                && payload["record_id"].as_str().is_some_and(valid_id)
+                && payload["page"]
+                    .as_u64()
+                    .is_some_and(|page| page <= 8_388_608)
+        }
+        "resume_saved" => {
+            has_only_fields(
+                payload,
+                &["record_id", "record_revision"],
+                &["record_id", "record_revision"],
+            ) && payload["record_id"].as_str().is_some_and(valid_id)
+                && payload["record_revision"].as_str().is_some_and(valid_id)
+        }
+        "restore_session" | "discard_session" => {
+            has_only_fields(payload, &["recovery_revision"], &["recovery_revision"])
+                && payload["recovery_revision"].as_str().is_some_and(valid_id)
+        }
+        "set_worship" | "set_ask_before_sending" => {
+            has_only_fields(payload, &["enabled"], &["enabled"]) && payload["enabled"].is_boolean()
+        }
+        "save_settings" => {
+            const SAFE_SETTINGS: [&str; 17] = [
+                "language",
+                "stt_engine",
+                "stt_model",
+                "dual_stt_enabled",
+                "secondary_language",
+                "secondary_stt_engine",
+                "secondary_stt_model",
+                "bible_translation",
+                "confidence",
+                "manual_confirm",
+                "verify",
+                "verse_interrupt",
+                "spoken_numeral_mode",
+                "smart_amen",
+                "auto_clear_verse",
+                "auto_clear_verse_seconds",
+                "auto_save_notes",
+            ];
+            has_only_fields(
+                payload,
+                &["settings_revision", "changes"],
+                &["settings_revision", "changes"],
+            ) && payload["settings_revision"].as_str().is_some_and(valid_id)
+                && payload["changes"].as_object().is_some_and(|changes| {
+                    !changes.is_empty()
+                        && changes.len() <= SAFE_SETTINGS.len()
+                        && changes
+                            .keys()
+                            .all(|key| SAFE_SETTINGS.contains(&key.as_str()))
+                })
+        }
+        "retry_stream" => {
+            has_only_fields(payload, &["role"], &["role"])
+                && matches!(payload["role"].as_str(), Some("primary" | "secondary"))
+        }
+        "set_context" | "grid_preview" => {
+            has_only_fields(
+                payload,
+                &["reference", "context_revision"],
+                &["reference", "context_revision"],
+            ) && payload["reference"].as_str().is_some_and(|value| {
+                !value.trim().is_empty() && value.len() <= 128 && !value.contains('\0')
+            }) && payload["context_revision"].as_str().is_some_and(valid_id)
+        }
+        "verse_preview" => {
+            has_only_fields(payload, &["reference"], &["reference"])
+                && payload["reference"].as_str().is_some_and(|value| {
+                    !value.trim().is_empty() && value.len() <= 128 && !value.contains('\0')
+                })
+        }
+        "chapter_browse" => {
+            has_only_fields(payload, &["reference", "page"], &["reference", "page"])
+                && payload["reference"].as_str().is_some_and(|value| {
+                    !value.trim().is_empty() && value.len() <= 128 && !value.contains('\0')
+                })
+                && payload["page"].as_u64().is_some_and(|page| page <= 24)
+        }
+        "send_reference" => {
+            has_only_fields(payload, &["selection_id"], &["selection_id"])
+                && payload["selection_id"].as_str().is_some_and(valid_id)
+        }
+        "generate_notes" => {
+            has_only_fields(payload, &["revision"], &["revision"])
+                && payload["revision"].as_str().is_some_and(valid_id)
+        }
+        "edit_outline" => {
+            has_only_fields(
+                payload,
+                &["outline_revision", "outline_text"],
+                &["outline_revision", "outline_text"],
+            ) && payload["outline_revision"].as_str().is_some_and(valid_id)
+                && payload["outline_text"]
+                    .as_str()
+                    .is_some_and(|text| text.len() <= 4000 && !text.contains('\0'))
+        }
+        "clear_history" => {
+            has_only_fields(payload, &["history_revision"], &["history_revision"])
+                && payload["history_revision"].as_str().is_some_and(valid_id)
+        }
+        _ => false,
+    }
+}
+
 fn command_id(pid: u32) -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let time = SystemTime::now()
@@ -415,7 +607,11 @@ mod tests {
         assert!(!valid_id("0123456789ABCDEF0123456789ABCDEF"));
         assert!(!valid_id("../outside"));
         assert!(ALLOWED_ACTIONS.contains(&"start"));
-        assert!(!ALLOWED_ACTIONS.contains(&"send_reference"));
+        assert!(ALLOWED_ACTIONS.contains(&"send_reference"));
+        assert!(!ALLOWED_ACTIONS.contains(&"start_bot"));
+        assert!(DENIED_ENV.contains(&"VV_BOT_TOKEN"));
+        assert!(DENIED_ENV.contains(&"GOOGLE_APPLICATION_CREDENTIALS"));
+        assert!(DENIED_ENV.contains(&"GROQ_API_KEY"));
     }
 
     #[test]
@@ -459,5 +655,81 @@ mod tests {
         let second = command_id(7);
         assert_eq!(first.len(), 32);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn command_payloads_are_typed_bounded_and_credential_free() {
+        let revision = "a".repeat(32);
+        assert!(payload_valid("new_session", &serde_json::json!({})));
+        assert!(payload_valid(
+            "set_worship",
+            &serde_json::json!({"enabled":true})
+        ));
+        assert!(payload_valid(
+            "save_settings",
+            &serde_json::json!({
+                "settings_revision":revision,
+                "changes":{"dual_stt_enabled":true,"secondary_language":"ml"}
+            })
+        ));
+        assert!(!payload_valid(
+            "save_settings",
+            &serde_json::json!({
+                "settings_revision":revision,
+                "changes":{"groq_api_key":"never"}
+            })
+        ));
+        assert!(!payload_valid(
+            "save_settings",
+            &serde_json::json!({
+                "settings_revision":revision,
+                "changes":{"cloud_settings":{"groq_api_key":"never"}}
+            })
+        ));
+        assert!(!payload_valid(
+            "save_settings",
+            &serde_json::json!({
+                "settings_revision":revision,
+                "changes":{"mic_index":0}
+            })
+        ));
+        assert!(!payload_valid(
+            "save_settings",
+            &serde_json::json!({
+                "settings_revision":revision,
+                "changes":{"remote_url":"https://example.invalid"}
+            })
+        ));
+        assert!(!payload_valid(
+            "save_settings",
+            &serde_json::json!({
+                "settings_revision":revision,
+                "changes":{"watcher_enabled":true}
+            })
+        ));
+        assert!(!payload_valid(
+            "save_settings",
+            &serde_json::json!({
+                "settings_revision":revision,
+                "changes":{}
+            })
+        ));
+        assert!(!payload_valid(
+            "save_settings",
+            &serde_json::json!({
+                "settings_revision":revision,
+                "changes":{"confidence":"x".repeat(17_000)}
+            })
+        ));
+        assert!(!payload_valid(
+            "edit_outline",
+            &serde_json::json!({
+                "outline_revision":revision,"outline_text":"x".repeat(4001)
+            })
+        ));
+        assert!(!payload_valid(
+            "new_session",
+            &serde_json::json!({"path":"C:/private"})
+        ));
     }
 }

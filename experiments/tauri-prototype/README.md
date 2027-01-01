@@ -6,13 +6,14 @@ business logic remains in the existing source tree. Vite embeds those files
 into `dist`; the Tauri release executable loads only the embedded assets and
 does not need a Vite server at runtime.
 
-`public/tauri-fixture-adapter.js` supplies a deterministic, read-only snapshot
-for visual UI review. The English/Malayalam text, saved sessions and accepted
-command are synthetic. All backend, microphone, provider, saving, delivery,
-outline-output, Discord, credential and updater actions are unavailable. The
-UI labels the synthetic state, and the visible accepted command does not claim
-that VerseVIEW displayed a verse. See [PARITY.md](PARITY.md) for the source and
-contract inventory.
+`public/tauri-fixture-adapter.js` defaults to deterministic in-memory fixtures.
+Its opt-in Phase 11 mode can launch the existing Python companion with
+`--verify-isolated` in a dedicated temporary QA profile. That mode exercises
+only the Python verification harness: stream tasks and VerseVIEW controller
+are mocks, network requests are blocked or replaced, and transcript content is
+synthetic. It does not open a microphone or connect to a provider, VerseVIEW,
+Discord, or any profile outside the QA directory. See
+[PARITY.md](PARITY.md) for the action and integration limits.
 
 ## Build
 
@@ -54,20 +55,25 @@ npm test
 npm run check
 ```
 
-## Phase 10 QA companion
+## Phase 11 QA companion
 
-The Tauri window remains read-only by default. To manually exercise the existing
-Python companion, set `VV_PHASE10_ENABLE_QA_COMPANION=1`,
-`VV_PHASE10_PYTHON` to a Python executable, and `VV_PHASE10_REPO_ROOT` to the
-VerseView repository root before launching the built executable. The adapter
-launches `desktop_backend.py --verify-isolated` with a temporary
-`VerseView-Tauri-Phase10/QA/Backend` profile. It does not copy any source
-profile/settings or run microphone capture, speech recognition or external
-delivery. Only allowlisted Start, Stop and Panic commands can be sent, and the
-verification backend normally reports no authorized actions. Use the visible
-Stop QA companion button and close the app to verify cleanup.
+The deterministic fixture remains the default. To launch the existing Python
+companion from the built executable, set `VV_PHASE11_ENABLE_QA_COMPANION=1`,
+`VV_PHASE11_PYTHON` to a Python executable, and `VV_PHASE11_REPO_ROOT` to the
+VerseView repository root. The companion runs `desktop_backend.py
+--verify-isolated` with a temporary `VerseView-Tauri-Phase11/QA/Backend`
+profile. It does not copy settings or credentials from the source profile.
+The Rust command bridge checks the latest observer PID, session, control ID,
+action allowlist and bounded payload before atomically staging a command for
+Python's existing guards.
 
-This source-mode QA integration does not bundle Python or the detector runtime,
-and it is not full feature parity. Real microphone/provider use, session
-recovery, settings transactions, notes, outline, bot, second native display,
-macOS packaging and physical Mac acceptance remain unverified.
+Synthetic verification covers safe settings changes, dual stream configuration,
+Start/Stop, session rollover, outline editing, guarded session listing, and the
+minimum transcript requirement for notes. The fake stream tasks emit only
+synthetic text; the VerseView controller is a mock and cannot display anything.
+Provider integrations, audio capture, actual runtime stream switching, manual
+or automatic VerseVIEW delivery, ONWARDS/Auto, transcript webhook, bot controls,
+credential/connection editing, profile transfer, device tests and the separate
+outline window remain unavailable or unverified. This source-mode integration
+does not bundle Python and is not full live feature parity. Physical mic and Mac
+acceptance remain unverified.

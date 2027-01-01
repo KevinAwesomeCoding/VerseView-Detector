@@ -133,8 +133,25 @@
       }
     } catch { /* Keep the last known backend phase when the host IPC itself is unavailable. */ }
   };
-  const unavailable = name => Promise.reject(new Error(`${name} is unavailable in the isolated, read-only Tauri fixture.`));
+  const unavailable = name => Promise.reject(new Error(`${name} is unavailable in this ${nativeInvoke ? 'isolated QA session' : 'read-only Tauri fixture'}.`));
   const subscribe = callback => { listeners.add(callback); return () => listeners.delete(callback); };
+  const uiAction = button => {
+    if (button.dataset.engineAction) return button.dataset.engineAction;
+    if (button.hasAttribute('data-consumer-prepare')) return 'start';
+    if (button.hasAttribute('data-new-session')) return 'new_session';
+    if (button.hasAttribute('data-live-stop')) return 'stop';
+    if (button.hasAttribute('data-save-settings')) return 'save_settings';
+    if (button.hasAttribute('data-outline-save')) return 'edit_outline';
+    const operator = {
+      open: 'list_sessions', recovery: 'list_sessions', list: 'list_sessions', preview: 'preview_session',
+      'text-page': 'preview_session', resume: 'resume_saved', 'resume-listen': 'resume_saved',
+      worship: 'set_worship', save: 'save_session', emergency: 'emergency_save', 'new-listen': 'new_session'
+    }[button.dataset.operator];
+    if (operator) return operator;
+    const notes = { generate: 'generate_notes', cancel: 'cancel_notes' }[button.dataset.notes];
+    if (notes) return notes;
+    return '';
+  };
   const api = {
     isFixture: true,
     environment: async () => ({ platform: 'win32', version: '0.1.0', packaged: false, buildId: 'phase9-fixture', appearance: { mode: 'solid', theme: 'glass', reason: 'Native materials are not wired in this phase.' } }),
@@ -162,6 +179,7 @@
     onOutlineOutputChanged: () => () => {},
     outlineOutputState: async () => ({ open: false, displays: [], message: 'Separate native display is not connected in this fixture.' }),
     operator: async (_id, action, payload = {}) => {
+      if (nativeInvoke) return submitEngineAction(_id, action, payload);
       if (_id !== sessionId) return unavailable('Session action');
       if (action === 'list_sessions') {
         session.control.operator.library = { rows: fixtureRows, page: 0, more: false, selected: null, message: 'Synthetic session fixture · no session store connected.' };
@@ -185,10 +203,10 @@
     stopEngine: async id => submitEngineAction(id, 'stop'),
     clearOutput: async id => submitEngineAction(id, 'panic'),
     resolveCandidate: () => unavailable('Candidate decision'),
-    saveSettings: () => unavailable('Settings save'),
-    recoverSession: () => unavailable('Session recovery'),
+    saveSettings: (id, revision, changes) => submitEngineAction(id, 'save_settings', { settings_revision: revision, changes }),
+    recoverSession: (id, revision, restore) => submitEngineAction(id, restore ? 'restore_session' : 'discard_session', { recovery_revision: revision }),
     sendSuggestion: () => unavailable('Suggestion delivery'),
-    editOutline: () => unavailable('Outline editing'),
+    editOutline: (id, revision, text) => submitEngineAction(id, 'edit_outline', { outline_revision: revision, outline_text: text }),
     botControl: () => unavailable('Discord bot controls'),
     pullSettings: () => unavailable('Credential sync'),
     startup: () => unavailable('Startup preference'),
@@ -208,11 +226,11 @@
     openOutlineOutput: () => unavailable('Outline display')
   };
 
-  async function submitEngineAction(id, action) {
+  async function submitEngineAction(id, action, payload = {}) {
     if (!nativeInvoke || !companionReady) return unavailable(action);
     const value = await nativeInvoke('observer_snapshot');
     if (!value?.control?.id) return unavailable(action);
-    return nativeInvoke('submit_engine_action', { sessionId: id, controlId: value.control.id, action });
+    return nativeInvoke('submit_engine_action', { sessionId: id, controlId: value.control.id, action, payload });
   }
 
   window.verseviewDesktop = Object.freeze(api);
@@ -221,7 +239,9 @@
     const banner = document.createElement('aside');
     banner.className = 'vv-tauri-fixture-banner';
     banner.setAttribute('role', 'status');
-    banner.textContent = 'TAURI UI FIXTURE · synthetic bilingual content · read only · no microphone, detector, VerseVIEW, cloud, Discord, or saved profile';
+    banner.textContent = nativeInvoke
+      ? 'TAURI PHASE 11 QA · optional isolated Python verification companion · synthetic streams only · no microphone, provider, VerseVIEW, Discord, or source profile'
+      : 'TAURI UI FIXTURE · synthetic bilingual content · read only · no microphone, detector, VerseVIEW, cloud, Discord, or saved profile';
     document.getElementById('preview-titlebar')?.after(banner);
     if (fixtureError) banner.textContent += ` · Fixture error: ${fixtureError}`;
     if (nativeInvoke) {
@@ -268,15 +288,18 @@
         '[data-consumer-prepare]', '[data-live-stop]', '[data-engine-action]', '[data-new-session]',
         '[data-save-settings]', '[data-refresh-mics]', '[data-test-mic]', '[data-add-stream]',
         '[data-outline-save]', '[data-outline-open]', '[data-outline-close]', '[data-notes]',
-        '[data-open-releases]', '[data-operator="pin"]'
+        '[data-open-releases]', '[data-operator="open"]', '[data-operator="recovery"]',
+        '[data-operator="list"]', '[data-operator="preview"]', '[data-operator="text-page"]',
+        '[data-operator="resume"]', '[data-operator="resume-listen"]', '[data-operator="new-listen"]',
+        '[data-operator="worship"]', '[data-operator="save"]', '[data-operator="emergency"]', '[data-operator="pin"]'
       ];
       for (const button of document.querySelectorAll(selectors.join(','))) {
-        const action = button.dataset.engineAction || (button.hasAttribute('data-consumer-prepare') ? 'start' : button.hasAttribute('data-live-stop') ? 'stop' : '');
-        const available = companionReady && ['start', 'stop', 'panic'].includes(action)
+        const action = uiAction(button);
+        const available = companionReady && Boolean(action)
           && currentSnapshot?.session?.control?.actions?.includes(action);
         button.disabled = !available;
         button.setAttribute('aria-disabled', String(!available));
-        if (!available) button.title = 'Unavailable in the isolated read-only UI fixture.';
+        if (!available) button.title = 'This action is not currently offered by the isolated Python QA companion.';
       }
     };
     blockCommands();

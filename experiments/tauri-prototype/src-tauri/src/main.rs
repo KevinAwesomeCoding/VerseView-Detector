@@ -46,11 +46,14 @@ fn submit_engine_action(
     session_id: String,
     control_id: String,
     action: String,
+    payload: serde_json::Value,
 ) -> Result<String, String> {
-    manager
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .submit(&session_id, &control_id, &action)
+    manager.lock().unwrap_or_else(|e| e.into_inner()).submit(
+        &session_id,
+        &control_id,
+        &action,
+        payload,
+    )
 }
 
 fn main() {
