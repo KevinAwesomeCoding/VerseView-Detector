@@ -61,8 +61,10 @@ The deterministic fixture remains the default. To launch the existing Python
 companion from the built executable, set `VV_PHASE11_ENABLE_QA_COMPANION=1`,
 `VV_PHASE11_PYTHON` to a Python executable, and `VV_PHASE11_REPO_ROOT` to the
 VerseView repository root. The companion runs `desktop_backend.py
---verify-isolated` with a temporary `VerseView-Tauri-Phase11/QA/Backend`
-profile. It does not copy settings or credentials from the source profile.
+--verify-isolated` with a unique per-process temporary directory under
+`VerseView-Tauri-Phase11/QA/Backend-<pid>-<nonce>`. Tests may set the validated,
+single-segment `VV_PHASE11_PROFILE_NAME`. It does not copy settings or
+credentials from the source profile.
 The Rust command bridge checks the latest observer PID, session, control ID,
 action allowlist and bounded payload before atomically staging a command for
 Python's existing guards.

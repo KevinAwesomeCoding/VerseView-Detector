@@ -12,7 +12,8 @@ import threading
 
 def main():
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-    profile = os.path.join(tempfile.gettempdir(), "VerseView-Tauri-Phase11", "QA", f"Backend-{os.getpid()}")
+    profile = os.path.join(tempfile.gettempdir(), "VerseView-Tauri-Phase11", "QA",
+                           f"Backend-{os.getpid()}-{uuid.uuid4().hex[:10]}")
     os.makedirs(profile, exist_ok=True)
     # This non-secret sentinel passes the ordinary configured-provider check;
     # backend_verification replaces stream launch and forbids all HTTP.
@@ -67,6 +68,8 @@ def main():
         assert initial["engine_state"] in ("configured", "stopped")
         assert "start" in initial["control"]["actions"]
         assert "save_settings" in initial["control"]["actions"]
+        assert len(initial["control"]["settings"]["devices"]) == 1
+        synthetic_device = initial["control"]["settings"]["devices"][0]["stable_id"]
 
         def submit(value, action, **fields):
             command_id = uuid.uuid4().hex
@@ -80,12 +83,27 @@ def main():
             os.replace(temporary, target)
 
         submit(initial, "save_settings", settings_revision=initial["control"]["settings"]["revision"],
-               changes={"dual_stt_enabled": True, "secondary_language": "ml", "secondary_stt_engine": "sarvam"})
-        wait_for(lambda value: (value.get("control", {}).get("results") or [{}])[0].get("outcome") == "saved")
+               changes={"confidence": 0.72, "mic_device_key": synthetic_device})
+        scalar = wait_for(lambda value: (value.get("control", {}).get("results") or [{}])[0].get("outcome") == "saved"
+                          and value.get("control", {}).get("settings", {}).get("revision") != initial["control"]["settings"]["revision"])
+        saved = json.loads(pathlib.Path(profile, "settings.json").read_text(encoding="utf-8"))
+        assert saved["confidence"] == 0.72
+        assert saved["mic_device_key"] == synthetic_device
+        assert saved["deepgram_api_key"] == "SYNTHETIC-ONLY-NOT-A-CREDENTIAL"
+        assert saved["sarvam_api_key"] == "SYNTHETIC-ONLY-NOT-A-CREDENTIAL"
+
+        submit(scalar, "save_settings", settings_revision=scalar["control"]["settings"]["revision"],
+               changes={"dual_stt_enabled": True, "secondary_language": "ml",
+                        "secondary_stt_engine": "sarvam", "mic_device_key": synthetic_device})
+        wait_for(lambda value: value.get("control", {}).get("settings", {}).get("values", {}).get("dual_stt_enabled") is True
+                 and (value.get("control", {}).get("results") or [{}])[0].get("outcome") == "saved")
         saved = json.loads(pathlib.Path(profile, "settings.json").read_text(encoding="utf-8"))
         assert saved["dual_stt_enabled"] is True
         assert saved["secondary_language"] == "ml"
         assert saved["secondary_stt_engine"] == "sarvam"
+        assert saved["mic_device_key"] == synthetic_device
+        assert saved["deepgram_api_key"] == "SYNTHETIC-ONLY-NOT-A-CREDENTIAL"
+        assert saved["sarvam_api_key"] == "SYNTHETIC-ONLY-NOT-A-CREDENTIAL"
         dual = snapshot()
 
         submit(dual, "start")

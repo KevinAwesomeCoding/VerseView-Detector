@@ -106,32 +106,114 @@ test('native QA bridge requires a ready companion and submits only current guard
     dataset: { operator }, disabled: false, title: '', attributes: {},
     hasAttribute: () => false, setAttribute(name, value) { this.attributes[name] = value; }
   }));
+  controls[1].disabled = true;
   const { api, refresh, listeners } = nativeFixture(invoke, controls);
   await refresh();
   listeners.DOMContentLoaded();
   assert.equal(controls[0].disabled, false);
-  assert.equal(controls[1].disabled, false);
+  assert.equal(controls[1].disabled, true, 'selection and pending renderer restrictions are preserved');
   assert.equal(controls[2].disabled, false, 'dialog dismissal remains available without a backend command');
   const envelope = await api.observer();
   assert.equal(envelope.connection, 'connected');
   assert.equal(envelope.session.pid, 4321);
+  assert.deepEqual(JSON.parse(JSON.stringify(await api.transcriptPage(observed.session_id, 0))), {
+    rows: [], more: false, available: false,
+    message: 'Full transcript history is unavailable in the isolated Tauri QA host.'
+  });
+  await assert.rejects(api.transcriptPage('d'.repeat(32), 0), /session changed/);
   feedError = true;
   await refresh();
   assert.equal((await api.observer()).connection, 'unavailable');
   feedError = false;
   await refresh();
-  assert.equal(await api.startEngine(observed.session_id), 'c'.repeat(32));
-  assert.equal(await api.stopEngine(observed.session_id), 'c'.repeat(32));
-  assert.equal(await api.clearOutput(observed.session_id), 'c'.repeat(32));
-  await api.operator(observed.session_id, 'new_session');
-  await api.saveSettings(observed.session_id, 'd'.repeat(32), { dual_stt_enabled: true });
-  await api.editOutline(observed.session_id, 'e'.repeat(32), 'Synthetic QA notes');
-  assert.deepEqual(sent.map(row => row.args.action), ['start', 'stop', 'panic', 'new_session', 'save_settings', 'edit_outline']);
+  const started = await api.startEngine(observed.session_id);
+  assert.deepEqual({ action: started.action, outcome: started.outcome, id: started.id },
+    { action: 'start', outcome: 'submitted', id: 'c'.repeat(32) });
+  assert.equal((await api.stopEngine(observed.session_id)).outcome, 'submitted');
+  assert.equal((await api.clearOutput(observed.session_id)).action, 'panic');
+  assert.equal((await api.operator(observed.session_id, 'new_session')).action, 'new_session');
+  assert.equal((await api.saveSettings(observed.session_id, 'd'.repeat(32), {
+    mic_device_key: '0123456789abcdef0123456789abcdef', language: 'en', stt_engine: 'deepgram'
+  })).action, 'save_settings');
+  assert.equal((await api.saveSettings(observed.session_id, 'e'.repeat(32), {
+    mic_device_key: '0123456789abcdef0123456789abcdef', dual_stt_enabled: true,
+    secondary_language: 'ml', secondary_stt_engine: 'sarvam'
+  })).action, 'save_settings');
+  assert.equal((await api.editOutline(observed.session_id, 'e'.repeat(32), 'Synthetic QA notes')).action, 'edit_outline');
+  assert.deepEqual(sent.map(row => row.args.action), ['start', 'stop', 'panic', 'new_session', 'save_settings', 'save_settings', 'edit_outline']);
+  assert.deepEqual(sent[4].args.payload.changes, {
+    mic_device_key: '0123456789abcdef0123456789abcdef', language: 'en', stt_engine: 'deepgram'
+  });
+  assert.deepEqual(sent[5].args.payload.changes, {
+    mic_device_key: '0123456789abcdef0123456789abcdef', dual_stt_enabled: true,
+    secondary_language: 'ml', secondary_stt_engine: 'sarvam'
+  });
   assert.equal(sent[0].args.sessionId, observed.session_id);
   assert.equal(sent[0].args.controlId, observed.control.id);
-  await assert.rejects(api.startEngine('d'.repeat(32)), /no longer authorized/);
+  await assert.rejects(api.startEngine('d'.repeat(32)), /session or action changed/i);
   await assert.rejects(api.saveSettings(observed.session_id, 'd'.repeat(32), { groq_api_key: 'synthetic' }), /not exposed/);
   backendReady = false;
   await refresh();
-  assert.equal((await api.observer()).session.origin, 'tauri-fixture');
+  const disconnected = await api.observer();
+  assert.equal(disconnected.connection, 'unavailable');
+  assert.equal(disconnected.session, null, 'a stale native session cannot fall back to fixture content');
+});
+
+test('native refresh polls never overlap while host IPC is delayed', async () => {
+  let release;
+  let backendCalls = 0;
+  const observed = {
+    pid: 4322, origin: 'engine', engine_state: 'stopped', host: { verification: true },
+    session_id: 'f'.repeat(32), control: { id: 'e'.repeat(32), actions: ['start'] }
+  };
+  const invoke = async command => {
+    if (command === 'observer_snapshot') return observed;
+    if (command === 'backend_state') {
+      backendCalls += 1;
+      return new Promise(resolve => { release = () => resolve({ status: 'ready', owned: true, verification: true }); });
+    }
+    throw new Error(`unexpected command ${command}`);
+  };
+  const { refresh } = nativeFixture(invoke);
+  const first = refresh();
+  const second = refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(backendCalls, 1);
+  release();
+  await Promise.all([first, second]);
+  assert.equal(backendCalls, 1);
+});
+
+test('native refresh checks ownership before reading a session and stale submissions fail closed', async () => {
+  let backendReady = true;
+  let observerCalls = 0;
+  let submissionCalls = 0;
+  const observed = {
+    pid: 4323, origin: 'engine', engine_state: 'stopped', host: { verification: true },
+    session_id: '1'.repeat(32), control: { id: '2'.repeat(32), actions: ['start'] }
+  };
+  const invoke = async command => {
+    if (command === 'backend_state') return {
+      status: backendReady ? 'ready' : 'failed', owned: backendReady, verification: true,
+      message: backendReady ? 'QA ready' : 'QA exited before acknowledgement.'
+    };
+    if (command === 'observer_snapshot') { observerCalls += 1; return observed; }
+    if (command === 'submit_engine_action') {
+      submissionCalls += 1;
+      backendReady = false;
+      throw new Error('Verification backend exited; command not staged.');
+    }
+    throw new Error(`unexpected command ${command}`);
+  };
+  const { api, refresh } = nativeFixture(invoke);
+  await refresh();
+  assert.equal(observerCalls, 1);
+  await assert.rejects(api.startEngine(observed.session_id), /exited; command not staged/);
+  assert.equal(submissionCalls, 1);
+  const observerCallsBeforeDeadRefresh = observerCalls;
+  await refresh();
+  assert.equal(observerCalls, observerCallsBeforeDeadRefresh, 'a dead child is never queried for a potentially stale observer snapshot');
+  const current = await api.observer();
+  assert.equal(current.connection, 'unavailable');
+  assert.equal(current.session, null);
 });

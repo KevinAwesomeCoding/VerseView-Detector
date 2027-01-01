@@ -103,6 +103,16 @@ impl Default for CompanionManager {
         let enabled = std::env::var("VV_PHASE11_ENABLE_QA_COMPANION").as_deref() == Ok("1");
         let python = std::env::var_os("VV_PHASE11_PYTHON").map(PathBuf::from);
         let repository = std::env::var_os("VV_PHASE11_REPO_ROOT").map(PathBuf::from);
+        let profile_name = std::env::var("VV_PHASE11_PROFILE_NAME")
+            .ok()
+            .filter(|value| valid_profile_name(value))
+            .unwrap_or_else(|| {
+                let nonce = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros();
+                format!("Backend-{}-{nonce}", std::process::id())
+            });
         let status = if enabled && python.is_some() && repository.is_some() {
             BackendStatus::new(
                 "available",
@@ -124,7 +134,7 @@ impl Default for CompanionManager {
             profile: std::env::temp_dir()
                 .join("VerseView-Tauri-Phase11")
                 .join("QA")
-                .join("Backend"),
+                .join(profile_name),
             python,
             repository,
             enabled,
@@ -178,15 +188,32 @@ impl CompanionManager {
         if !script.is_file() {
             return Err("Python desktop backend source was not found.".into());
         }
-        fs::create_dir_all(&self.profile)
-            .map_err(|_| "Isolated QA profile could not be created.")?;
-        if !self
+        let qa_root = std::env::temp_dir()
+            .join("VerseView-Tauri-Phase11")
+            .join("QA");
+        fs::create_dir_all(&qa_root).map_err(|_| "Isolated QA profile could not be created.")?;
+        let qa_root = fs::canonicalize(&qa_root)
+            .map_err(|_| "Isolated QA directory could not be verified.")?;
+        let profile_name = self
             .profile
-            .components()
-            .any(|part| part.as_os_str() == "QA")
-        {
-            return Err("Verification profile must remain under QA.".into());
+            .file_name()
+            .and_then(|value| value.to_str())
+            .filter(|value| valid_profile_name(value))
+            .ok_or("Verification profile name is invalid.")?;
+        let profile = qa_root.join(profile_name);
+        if let Ok(metadata) = fs::symlink_metadata(&profile) {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err("Verification profile path is invalid.".into());
+            }
+        } else {
+            fs::create_dir(&profile).map_err(|_| "Isolated QA profile could not be created.")?;
         }
+        let profile = fs::canonicalize(&profile)
+            .map_err(|_| "Verification profile could not be verified.")?;
+        if profile.parent() != Some(qa_root.as_path()) {
+            return Err("Verification profile escaped the isolated QA directory.".into());
+        }
+        self.profile = profile;
         self.status = BackendStatus::new(
             "starting",
             "Starting the verification-only Python companion; recognition remains stopped.",
@@ -381,6 +408,10 @@ impl CompanionManager {
         action: &str,
         payload: Value,
     ) -> Result<String, String> {
+        let ready = self.status();
+        if ready.status != "ready" || !ready.owned {
+            return Err("Verification backend is not currently ready; no command was sent.".into());
+        }
         if !valid_id(session_id) || !valid_id(control_id) {
             return Err("Invalid session, control, or action.".into());
         }
@@ -396,6 +427,10 @@ impl CompanionManager {
             return Err("Session changed or action is no longer authorized.".into());
         }
         let pid = self.status.pid.ok_or("Backend is not owned.")?;
+        let current = self.status();
+        if current.status != "ready" || !current.owned || current.pid != Some(pid) {
+            return Err("Verification backend changed before the command was staged.".into());
+        }
         let directory = self
             .profile
             .join("Observer")
@@ -445,6 +480,15 @@ fn valid_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn valid_profile_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 fn authorized_action(snapshot: &Value, session_id: &str, control_id: &str, action: &str) -> bool {
@@ -499,7 +543,7 @@ fn payload_valid(action: &str, payload: &Value) -> bool {
             has_only_fields(payload, &["enabled"], &["enabled"]) && payload["enabled"].is_boolean()
         }
         "save_settings" => {
-            const SAFE_SETTINGS: [&str; 17] = [
+            const SAFE_SETTINGS: [&str; 18] = [
                 "language",
                 "stt_engine",
                 "stt_model",
@@ -507,6 +551,7 @@ fn payload_valid(action: &str, payload: &Value) -> bool {
                 "secondary_language",
                 "secondary_stt_engine",
                 "secondary_stt_model",
+                "mic_device_key",
                 "bible_translation",
                 "confidence",
                 "manual_confirm",
@@ -612,6 +657,9 @@ mod tests {
         assert!(DENIED_ENV.contains(&"VV_BOT_TOKEN"));
         assert!(DENIED_ENV.contains(&"GOOGLE_APPLICATION_CREDENTIALS"));
         assert!(DENIED_ENV.contains(&"GROQ_API_KEY"));
+        assert!(valid_profile_name("qa-run_42"));
+        assert!(!valid_profile_name("../outside"));
+        assert!(!valid_profile_name(""));
     }
 
     #[test]
@@ -672,6 +720,20 @@ mod tests {
                 "changes":{"dual_stt_enabled":true,"secondary_language":"ml"}
             })
         ));
+        assert!(payload_valid(
+            "save_settings",
+            &serde_json::json!({
+                "settings_revision":revision,
+                "changes":{"language":"en","stt_engine":"deepgram","mic_device_key":"0123456789abcdef0123456789abcdef"}
+            })
+        ));
+        assert!(payload_valid(
+            "save_settings",
+            &serde_json::json!({
+                "settings_revision":revision,
+                "changes":{"dual_stt_enabled":true,"secondary_language":"ml","secondary_stt_engine":"sarvam","mic_device_key":"0123456789abcdef0123456789abcdef"}
+            })
+        ));
         assert!(!payload_valid(
             "save_settings",
             &serde_json::json!({
@@ -691,6 +753,13 @@ mod tests {
             &serde_json::json!({
                 "settings_revision":revision,
                 "changes":{"mic_index":0}
+            })
+        ));
+        assert!(payload_valid(
+            "save_settings",
+            &serde_json::json!({
+                "settings_revision":revision,
+                "changes":{"mic_device_key":"0123456789abcdef0123456789abcdef"}
             })
         ));
         assert!(!payload_valid(

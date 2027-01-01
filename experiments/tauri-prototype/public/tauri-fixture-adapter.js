@@ -76,8 +76,9 @@
   let currentSnapshot = snapshot;
   let companionReady = false;
   let previousBackend = '';
+  let nativeSessionSeen = false;
+  let refreshBusy = false;
   const backendListeners = new Set();
-  let blockCommands = () => {};
   const nativeInvoke = window.__TAURI_INTERNALS__?.invoke?.bind(window.__TAURI_INTERNALS__);
   const observerEnvelope = value => {
     if (!value || !/^[a-f0-9]{32}$/.test(value.session_id || '')
@@ -96,70 +97,68 @@
   const publish = () => { for (const callback of listeners) callback(currentSnapshot); };
   const unavailableSnapshot = message => ({ connection: 'unavailable', message, sources: [], selected: null, session: null });
   const refreshNative = async () => {
-    if (!nativeInvoke) return;
+    if (!nativeInvoke || refreshBusy) return;
+    refreshBusy = true;
     try {
-      try {
-        const raw = await nativeInvoke('observer_snapshot');
-        const value = observerEnvelope(raw);
-        if (value) {
-          const signature = JSON.stringify(value);
-          if (signature !== JSON.stringify(currentSnapshot)) {
-            currentSnapshot = value;
-            companionReady = true;
-            publish();
-          }
-        } else if (currentSnapshot !== snapshot) {
+      const backend = await nativeInvoke('backend_state');
+      const signature = JSON.stringify(backend);
+      if (signature !== previousBackend) {
+        previousBackend = signature;
+        companionReady = backend?.status === 'ready' && backend?.owned === true && backend?.verification === true;
+        if (!companionReady && nativeSessionSeen) {
+          currentSnapshot = unavailableSnapshot(backend?.message || 'Python verification companion is not running.');
+          publish();
+        } else if (!nativeSessionSeen && !companionReady && currentSnapshot !== snapshot) {
           currentSnapshot = snapshot;
           publish();
         }
-      } catch {
+        for (const callback of backendListeners) callback(backend);
+      }
+      if (!companionReady) return;
+      const raw = await nativeInvoke('observer_snapshot');
+      const value = observerEnvelope(raw);
+      if (value) {
+        nativeSessionSeen = true;
+        const observerSignature = JSON.stringify(value);
+        if (observerSignature !== JSON.stringify(currentSnapshot)) {
+          currentSnapshot = value;
+          publish();
+        }
+      } else {
         const unavailable = unavailableSnapshot('Python companion observer feed is stale or unavailable.');
         if (JSON.stringify(unavailable) !== JSON.stringify(currentSnapshot)) {
           currentSnapshot = unavailable;
           publish();
         }
       }
-      const backend = await nativeInvoke('backend_state');
-      const signature = JSON.stringify(backend);
-      if (signature !== previousBackend) {
-        previousBackend = signature;
-        companionReady = backend?.status === 'ready';
-        if (!companionReady && currentSnapshot !== snapshot) {
-          currentSnapshot = snapshot;
-          publish();
-        }
-        for (const callback of backendListeners) callback(backend);
-        blockCommands();
+    } catch {
+      companionReady = false;
+      if (nativeSessionSeen) {
+        currentSnapshot = unavailableSnapshot('Tauri backend status is unavailable; session controls are paused.');
+        publish();
       }
-    } catch { /* Keep the last known backend phase when the host IPC itself is unavailable. */ }
+    }
+    finally { refreshBusy = false; }
   };
   const unavailable = name => Promise.reject(new Error(`${name} is unavailable in this ${nativeInvoke ? 'isolated QA session' : 'read-only Tauri fixture'}.`));
   const subscribe = callback => { listeners.add(callback); return () => listeners.delete(callback); };
-  const uiAction = button => {
-    if (button.dataset.engineAction) return button.dataset.engineAction;
-    if (button.hasAttribute('data-consumer-prepare')) return 'start';
-    if (button.hasAttribute('data-new-session')) return 'new_session';
-    if (button.hasAttribute('data-live-stop')) return 'stop';
-    if (button.hasAttribute('data-save-settings')) return 'save_settings';
-    if (button.hasAttribute('data-outline-save')) return 'edit_outline';
-    const operator = {
-      open: 'list_sessions', recovery: 'list_sessions', list: 'list_sessions', preview: 'preview_session',
-      'text-page': 'preview_session', resume: 'resume_saved', 'resume-listen': 'resume_saved',
-      worship: 'set_worship', save: 'save_session', emergency: 'emergency_save', 'new-listen': 'new_session'
-    }[button.dataset.operator];
-    if (operator) return operator;
-    const notes = { generate: 'generate_notes', cancel: 'cancel_notes' }[button.dataset.notes];
-    if (notes) return notes;
-    return '';
-  };
   const api = {
     isFixture: true,
     environment: async () => ({ platform: 'win32', version: '0.1.0', packaged: false, buildId: 'phase9-fixture', appearance: { mode: 'solid', theme: 'glass', reason: 'Native materials are not wired in this phase.' } }),
     observer: async () => {
       if (nativeInvoke) {
         try {
-          const value = observerEnvelope(await nativeInvoke('observer_snapshot'));
-          if (value) { currentSnapshot = value; companionReady = true; return value; }
+          const backend = await nativeInvoke('backend_state');
+          companionReady = backend?.status === 'ready' && backend?.owned === true && backend?.verification === true;
+          if (companionReady) {
+            const value = observerEnvelope(await nativeInvoke('observer_snapshot'));
+            if (value) { currentSnapshot = value; nativeSessionSeen = true; return value; }
+            currentSnapshot = unavailableSnapshot('Python QA observer feed is unavailable; review backend status before acting.');
+            return currentSnapshot;
+          } else if (nativeSessionSeen && !backend?.owned) {
+            currentSnapshot = unavailableSnapshot(backend?.message || 'Python verification companion is not running.');
+            return currentSnapshot;
+          }
         } catch { /* Keep the visibly synthetic snapshot until QA readiness. */ }
       }
       return currentSnapshot;
@@ -197,7 +196,13 @@
       publish();
       return { id };
     },
-    transcriptPage: async (_id, _offset) => ({ rows: transcript, more: false }),
+    transcriptPage: async (id, offset) => {
+      if (!nativeInvoke) return { rows: transcript, more: false };
+      const value = await nativeInvoke('observer_snapshot');
+      if (!value || value.session_id !== id) throw new Error('Transcript session changed; no history was loaded.');
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Transcript page is invalid.');
+      return { rows: [], more: false, available: false, message: 'Full transcript history is unavailable in the isolated Tauri QA host.' };
+    },
     closeOutlineOutput: async () => ({ open: false, displays: [], message: 'No separate display was opened.' }),
     startEngine: async id => submitEngineAction(id, 'start'),
     stopEngine: async id => submitEngineAction(id, 'stop'),
@@ -228,9 +233,16 @@
 
   async function submitEngineAction(id, action, payload = {}) {
     if (!nativeInvoke || !companionReady) return unavailable(action);
+    const backend = await nativeInvoke('backend_state');
+    if (backend?.status !== 'ready' || backend?.owned !== true || backend?.verification !== true) {
+      throw new Error('Python QA companion is no longer ready; no command was sent.');
+    }
     const value = await nativeInvoke('observer_snapshot');
-    if (!value?.control?.id) return unavailable(action);
-    return nativeInvoke('submit_engine_action', { sessionId: id, controlId: value.control.id, action, payload });
+    if (!value?.control?.id || value.session_id !== id || !value.control.actions?.includes(action)) {
+      throw new Error('Session or action changed; review the current Python QA state.');
+    }
+    const commandId = await nativeInvoke('submit_engine_action', { sessionId: id, controlId: value.control.id, action, payload });
+    return { id: commandId, action, outcome: 'submitted', reason: 'Queued to the isolated Python QA companion; verify its acknowledged result.' };
   }
 
   window.verseviewDesktop = Object.freeze(api);
@@ -267,7 +279,8 @@
         try {
           const value = await api.launchBackend();
           status.textContent = value.message;
-          close.hidden = value.status !== 'ready';
+          close.hidden = !value.owned;
+          launch.disabled = ['starting', 'ready', 'closing', 'stop_timeout'].includes(value.status);
           await refreshNative();
         } catch (error) { status.textContent = error.message; }
         finally { launch.disabled = false; }
@@ -277,32 +290,16 @@
         try {
           const value = await api.closeBackend();
           status.textContent = value.message;
-          close.hidden = true;
+          close.hidden = !value.owned;
+          launch.disabled = ['starting', 'ready', 'closing', 'stop_timeout'].includes(value.status);
         } catch (error) { status.textContent = error.message; }
         finally { close.disabled = false; }
       });
-      api.onBackendChanged(value => { status.textContent = value.message; close.hidden = value.status !== 'ready'; });
+      api.onBackendChanged(value => {
+        status.textContent = value.message;
+        close.hidden = !value.owned;
+        launch.disabled = ['starting', 'ready', 'closing', 'stop_timeout'].includes(value.status);
+      });
     }
-    blockCommands = () => {
-      const selectors = [
-        '[data-consumer-prepare]', '[data-live-stop]', '[data-engine-action]', '[data-new-session]',
-        '[data-save-settings]', '[data-refresh-mics]', '[data-test-mic]', '[data-add-stream]',
-        '[data-outline-save]', '[data-outline-open]', '[data-outline-close]', '[data-notes]',
-        '[data-open-releases]', '[data-operator="open"]', '[data-operator="recovery"]',
-        '[data-operator="list"]', '[data-operator="preview"]', '[data-operator="text-page"]',
-        '[data-operator="resume"]', '[data-operator="resume-listen"]', '[data-operator="new-listen"]',
-        '[data-operator="worship"]', '[data-operator="save"]', '[data-operator="emergency"]', '[data-operator="pin"]'
-      ];
-      for (const button of document.querySelectorAll(selectors.join(','))) {
-        const action = uiAction(button);
-        const available = companionReady && Boolean(action)
-          && currentSnapshot?.session?.control?.actions?.includes(action);
-        button.disabled = !available;
-        button.setAttribute('aria-disabled', String(!available));
-        if (!available) button.title = 'This action is not currently offered by the isolated Python QA companion.';
-      }
-    };
-    blockCommands();
-    new MutationObserver(blockCommands).observe(document.getElementById('preview-surface'), { childList: true, subtree: true });
   }, { once: true });
 })();
