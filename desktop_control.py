@@ -78,8 +78,13 @@ class DesktopControl:
                 if recovery['status'] != 'staged': actions.remove('start')
                 actions.append('discard_session')
                 if recovery['status'] == 'available': actions.append('restore_session')
-            if state == 'running' and self.panic:
-                actions.append('panic')
+            if state == 'running':
+                if self.panic: actions.append('panic')
+                streams = (self.publisher.snapshot() or {}).get('streams', {})
+                if any(role in streams and (streams[role].get('state') in ('failed', 'degraded')
+                                             or streams[role].get('degraded') is True)
+                       for role in ('primary', 'secondary')):
+                    actions.append('retry_stream')
             if state in ('stopped', 'running') and self.engine is not None:
                 actions.append('set_ask_before_sending')
             suggestions = self.suggestions.snapshot() if self.suggestions else None
@@ -213,6 +218,7 @@ class DesktopControl:
                 'save_settings': {'settings_revision', 'changes'},
                 'refresh_devices': set(),
                 'test_microphone': {'mic_index', 'mic_device_key'},
+                'retry_stream': {'role'},
                 'restore_session': {'recovery_revision'}, 'discard_session': {'recovery_revision'},
                 'grid_preview': {'reference', 'context_revision'}, 'preview_suggestion': {'suggestion_id'}, 'dismiss_suggestion': {'suggestion_id'}, 'clear_suggestions': {'revision'}, 'clear_history': {'history_revision'},
                 'send_suggestion': {'suggestion_id'}, 'edit_outline': {'outline_revision', 'outline_text'},
@@ -230,7 +236,16 @@ class DesktopControl:
             if valid:
                 try:
                     state = self.state()
-                    if action == 'set_ask_before_sending' and self.engine is not None and state in ('stopped', 'running') and isinstance(request.get('enabled'), bool):
+                    if action == 'retry_stream' and state == 'running' and action in self.publisher.snapshot()['control']['actions']:
+                        role = request.get('role')
+                        if role not in ('primary', 'secondary'):
+                            raise ValueError('Invalid speech stream')
+                        retry = getattr(self.engine, 'retry_stream', None)
+                        if not callable(retry):
+                            raise ValueError('Stream retry is unavailable')
+                        retry(role)
+                        outcome, reason = 'requested', f'{role.title()} stream retry requested; observe its readiness status.'
+                    elif action == 'set_ask_before_sending' and self.engine is not None and state in ('stopped', 'running') and isinstance(request.get('enabled'), bool):
                         enabled = request['enabled']
                         if self.preference_path:
                             self.preference_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -370,7 +385,7 @@ class DesktopControl:
                     outcome, reason = 'rejected', str(exc)
                 except Exception:
                     outcome, reason = 'failed', 'Detector control failed; inspect the detector log'
-            self.results.append(dict(id=command_id, action=action if action in ('display_suppressed', 'set_ask_before_sending', 'start', 'stop', 'approve', 'reject', 'save_settings', 'refresh_devices', 'test_microphone', 'panic', 'restore_session', 'discard_session', 'send_suggestion', 'edit_outline', 'start_bot', 'stop_bot', 'pull_settings', 'list_sessions', 'preview_session', 'resume_saved', 'save_session', 'set_worship', 'emergency_save', 'set_context', 'verse_preview', 'chapter_browse', 'send_reference', 'preview_suggestion', 'dismiss_suggestion', 'clear_suggestions', 'clear_history', 'grid_preview', 'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear', 'clear_memory', 'new_session') else 'unknown',
+            self.results.append(dict(id=command_id, action=action if action in ('display_suppressed', 'set_ask_before_sending', 'start', 'stop', 'approve', 'reject', 'save_settings', 'refresh_devices', 'test_microphone', 'retry_stream', 'panic', 'restore_session', 'discard_session', 'send_suggestion', 'edit_outline', 'start_bot', 'stop_bot', 'pull_settings', 'list_sessions', 'preview_session', 'resume_saved', 'save_session', 'set_worship', 'emergency_save', 'set_context', 'verse_preview', 'chapter_browse', 'send_reference', 'preview_suggestion', 'dismiss_suggestion', 'clear_suggestions', 'clear_history', 'grid_preview', 'connection_action', 'generate_notes', 'cancel_notes', 'prepare_export', 'prepare_memory_clear', 'clear_memory', 'new_session') else 'unknown',
                                      outcome=outcome, reason=reason))
             self.results = self.results[-32:]
             self.refresh()

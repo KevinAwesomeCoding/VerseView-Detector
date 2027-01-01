@@ -100,6 +100,7 @@ class SarvamProvider(STTProvider):
 
         if not api_key_primary:
             logger.error("❌ Sarvam API key missing — cannot start stream.")
+            self.mark_failed(permanent=True)
             return
 
         # Open microphone — bail early if the device is unavailable.
@@ -146,6 +147,7 @@ class SarvamProvider(STTProvider):
                     f"Connecting to Sarvam AI "
                     f"({'backup' if using_backup else 'primary'} key)..."
                 )
+                self.mark_connecting()
                 try:
                     async with client.speech_to_text_streaming.connect(
                         model="saaras:v3",
@@ -161,6 +163,7 @@ class SarvamProvider(STTProvider):
                         vad_signals=False,
                         input_audio_codec="pcm_s16le",
                     ) as ws:
+                        self.mark_connected()
                         logger.info(
                             f"Sarvam AI connected — {language_code} saaras:v3 "
                             f"({mode_label}, {'backup' if using_backup else 'primary'} key)"
@@ -323,8 +326,9 @@ class SarvamProvider(STTProvider):
                         if _quota_err[0] is not None:
                             raise _quota_err[0]
 
-                        logger.info("🔄 Sarvam session ended. Reconnecting in 2s...")
-                        await asyncio.sleep(2)
+                        logger.info("🔄 Sarvam session ended; reconnecting with bounded backoff.")
+                        if not await self.wait_before_retry(stop_event):
+                            break
 
                 except asyncio.CancelledError:
                     break
@@ -340,6 +344,7 @@ class SarvamProvider(STTProvider):
                                     "❌ Sarvam primary key exhausted and no backup "
                                     "key configured — stopping Sarvam stream."
                                 )
+                                self.mark_failed(permanent=True)
                                 break
                             logger.warning(
                                 "⚠️ Sarvam primary key exhausted — switching to backup key"
@@ -358,11 +363,13 @@ class SarvamProvider(STTProvider):
                             logger.error(
                                 "❌ Sarvam backup key also failed — stopping Sarvam stream"
                             )
+                            self.mark_failed(permanent=True)
                             break
 
                     # ── Non-quota error — generic transient retry ──────────────
-                    logger.error(f"Sarvam error: {exc} — retrying in 5s...")
-                    await asyncio.sleep(5)
+                    logger.error("Sarvam stream failed; retrying with bounded backoff (%s).", type(exc).__name__)
+                    if not await self.wait_before_retry(stop_event):
+                        break
 
         finally:
             teardown_microphone(audio, stream, chunk, rate)

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -27,6 +28,20 @@ class ObserverTests(unittest.TestCase):
     def snapshot(self):
         self.publisher.flush()
         return json.loads((Path(self.directory.name) / f"engine-{os.getpid()}.json").read_text(encoding='utf-8'))
+
+    def test_stream_retry_state_survives_later_transcript_and_is_redacted(self):
+        self.publisher.emit('stream', stream='primary', state='reconnecting', failure_count=6,
+                            retry_in=30, retry_at=time.time() + 30, degraded=True,
+                            provider_error='PRIVATE-DETAIL')
+        self.publisher.emit('transcript', stream='primary', text='Ordinary synthetic speech', is_final=True)
+        row = self.snapshot()['streams']['primary']
+        self.assertEqual(row['state'], 'reconnecting')
+        self.assertEqual(row['failure_count'], 6)
+        self.assertEqual(row['retry_in'], 30)
+        self.assertGreater(row['retry_at'], time.time())
+        self.assertTrue(row['degraded'])
+        self.assertIn('last_transcript_at', row)
+        self.assertNotIn('PRIVATE-DETAIL', json.dumps(self.snapshot()))
 
     def test_disabled_export_does_not_create_files_or_threads(self):
         disabled = observer_feed.ObserverPublisher(False, Path(self.directory.name) / "disabled")

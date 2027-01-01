@@ -23,6 +23,8 @@ import uuid
 from service_schedule import effective_start_settings
 from desktop_recovery import SessionRecovery, RecoveryError
 from desktop_warmup import SessionWarmup
+
+logger = logging.getLogger(__name__)
 from desktop_suggestions import WatcherInbox
 from desktop_outline import SessionOutline
 
@@ -493,6 +495,32 @@ class EngineRuntime:
         try: return self.engine.get_input_levels()
         except Exception: return {}
 
+    def retry_stream(self, role):
+        if role not in ('primary', 'secondary'):
+            raise BackendError('Choose a valid speech stream.')
+        with self.settings_lock:
+            if self.state() != 'running': raise BackendError('Listening is not running.')
+            if self._reconnect_pending: raise BackendError('A speech stream is already reconnecting.')
+            active = dict(self._active_settings or {})
+            if not active: raise BackendError('Active speech settings are unavailable.')
+            if role == 'secondary' and not active.get('dual_stt_enabled'):
+                raise BackendError('The secondary speech stream is not enabled.')
+            if not self.loop or not self.loop.is_running():
+                raise BackendError('The speech event loop is unavailable.')
+            future = self.engine.request_stt_restart({role}, active, rollback_values=active)
+            self._reconnect_pending = True
+            future.add_done_callback(self._finish_manual_stream_retry)
+            return {'pending': True, 'stream': role}
+
+    def _finish_manual_stream_retry(self, future):
+        try:
+            future.result()
+            logger.info('Manual speech stream retry completed.')
+        except Exception as exc:
+            logger.warning('Manual speech stream retry failed (%s).', type(exc).__name__)
+        finally:
+            with self.settings_lock: self._reconnect_pending = False
+
     def apply_live_settings(self, changes):
         """Apply scalar settings or schedule a targeted provider/microphone replacement."""
         from desktop_settings import apply_live_patch
@@ -695,6 +723,7 @@ class BackendHost:
         self.config, self.publisher, self.runtime = config, publisher, runtime
         self.verification = bool(getattr(runtime, 'verification', False))
         self.closing = False
+        self._unavailable_pinned_device = None
         self.notice = 'Recognition is stopped. Automatic listening requires this computer’s explicit startup preference.'
         self.inventory = devices if isinstance(devices, DeviceInventory) else DeviceInventory(lambda: devices, initial=devices)
         self.inventory.on_change = self._device_inventory_changed
@@ -745,14 +774,29 @@ class BackendHost:
 
     def _device_inventory_changed(self, changed):
         active = self.runtime.active_settings() if hasattr(self.runtime, 'active_settings') else None
-        if not active or active.get('mic_device_key') != 'system-default': return
-        default = next((row for row in self.inventory.snapshot()['devices'] if row.get('is_default')), None)
-        if default and default['id'] != active.get('mic_index'):
+        if not active: return
+        devices = self.inventory.snapshot()['devices']
+        stable_key = active.get('mic_device_key')
+        if stable_key == 'system-default':
+            selected = next((row for row in devices if row.get('is_default')), None)
+            if not selected or selected['id'] == active.get('mic_index'): return
+        else:
+            selected = next((row for row in devices if row.get('stable_id') == stable_key), None)
+            if selected is None:
+                if stable_key:
+                    self._unavailable_pinned_device = stable_key
+                    self.notice = 'Pinned microphone unavailable; waiting for that same device. No other input will be selected.'
+                return
+            if selected['id'] == active.get('mic_index') and self._unavailable_pinned_device != stable_key: return
+            self._unavailable_pinned_device = None
+        if selected:
             try:
-                self.runtime.apply_live_settings({'mic_index': default['id'], 'mic_device_key': 'system-default'})
-                self.notice = 'System-default microphone changed; reconnecting the active stream.'
+                self.runtime.apply_live_settings({'mic_index': selected['id'], 'mic_device_key': stable_key})
+                self.notice = ('System-default microphone changed; reconnecting the active stream.'
+                               if stable_key == 'system-default' else
+                               'Pinned microphone returned; reconnecting the active stream to that device.')
             except BackendError:
-                self.notice = 'System-default microphone changed; waiting for the current settings action to finish.'
+                self.notice = 'Microphone changed; waiting for the current settings action to finish.'
 
     def prepare_notes_provider(self):
         # Saved-session summaries can initialize clients without opening audio or Chrome.

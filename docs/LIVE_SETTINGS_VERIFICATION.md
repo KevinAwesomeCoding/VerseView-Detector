@@ -16,6 +16,12 @@ The Electron settings page and legacy GUI keep the sermon session active while s
 
 While a replacement is pending, another settings save is rejected with a visible status. Stop and panic remain available. If a replacement input fails after the previous stream closed, the engine attempts to reopen the prior configuration. The settings store restores its prior values on failure. If that recovery also fails, the operator is told to stop and restart listening.
 
+## Listening and provider readiness
+
+The engine's running state is separate from each stream's lifecycle. Each stream reports capture readiness, provider connection, microphone frames, transcript arrival, reconnecting, degraded, failed and stopped. Quiet or zero-level frames still count as capture activity; silence alone is not treated as a disconnected microphone. The developer timeout is a no-microphone-frames timeout. Reconnects are stream-local, interruptible, use jittered 2/4/8/16/30-second capped backoff, honor a longer numeric or HTTP-date `Retry-After`, and reset their failure streak after 30 seconds of stable connection. After five consecutive failures the dashboard shows a persistent degraded state and offers a role-specific manual retry. Known auth, permission, invalid-configuration and hard-quota responses stop automatic retry and leave a visible failed state for correction. A pinned input waits for its saved stable identity and never substitutes another device.
+
+The observer feed exports bounded state and retry timing only; provider response bodies, exception text and credentials are not included. These statuses describe engine-side capture/provider readiness, not verified speech quality or VerseVIEW display. The macOS teardown test exercises the Darwin `abort_stream()` ordering with a fake stream. It does not replace physical macOS device testing.
+
 ## Microphone behavior
 
 Device discovery runs in the background on refresh, focus/wake and while settings are visible. Inventory revisions are separate from saved-settings revisions, so a hotplug scan does not discard a settings draft. Device labels include host information and distinguish identical names. Selection is saved by a stable identity; a missing pinned device blocks Start instead of selecting another input.

@@ -77,6 +77,7 @@ class GladiaProvider(STTProvider):
         tag = self.config.get("tag") or "[PRI-GL]"
         if not api_key:
             logger.error("Gladia API key missing; configure it in private settings.")
+            self.mark_failed(permanent=True)
             return
         try:
             api_url = gladia_live_url(region)
@@ -104,25 +105,29 @@ class GladiaProvider(STTProvider):
             async with aiohttp.ClientSession(timeout=timeout) as http:
                 while not stop_event.is_set():
                     try:
+                        self.mark_connecting()
                         async with http.post(api_url, headers={"x-gladia-key": api_key},
                                              json=payload, ssl=ssl_context) as response:
                             if response.status not in (200, 201):
                                 status = response.status
                                 logger.warning("Gladia V2 session initialization failed (HTTP %s).", status)
                                 if status in (401, 403):
+                                    self.mark_failed(permanent=True)
                                     return
-                                await asyncio.sleep(2)
+                                if not await self.wait_before_retry(stop_event, response.headers.get('Retry-After')):
+                                    return
                                 continue
                             initialized = await response.json()
                         websocket_url = initialized.get("url") if isinstance(initialized, dict) else None
                         if not isinstance(websocket_url, str) or not websocket_url.startswith("wss://"):
                             logger.warning("Gladia V2 did not return a secure websocket URL.")
-                            await asyncio.sleep(2)
-                            continue
+                            self.mark_failed(permanent=True)
+                            return
 
                         try:
                             async with websockets.connect(websocket_url, ssl=ssl_context,
                                                           open_timeout=15, close_timeout=3) as ws:
+                                self.mark_connected()
                                 logger.info("Gladia V2 connected (%s, %s).", region.upper(), language.upper())
 
                                 async def sender():
@@ -181,7 +186,7 @@ class GladiaProvider(STTProvider):
                         if not stop_event.is_set():
                             logger.warning("Gladia V2 session failed (%s).", type(exc).__name__)
                     if not stop_event.is_set():
-                        await asyncio.sleep(2)
+                        await self.wait_before_retry(stop_event)
         except asyncio.CancelledError:
             pass
         finally:

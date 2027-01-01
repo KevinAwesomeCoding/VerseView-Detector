@@ -65,8 +65,19 @@ test('suppressed verse offers Display before Review verse and Dismiss',()=>{
 test('normal settings and diagnostics are separate; stale feed never says listening',()=>{
  const h=observerHarness();assert.doesNotMatch(h.view.settings(h.s),/PID|VERSEVIEW_|Session aaaa|Local detector connection/);
  h.s.connection='stale';assert.match(h.view.compactControls(h.s),/Connection unavailable/);assert.doesNotMatch(h.view.compactControls(h.s),/>Listening</);
- h.s.connection='connected';h.s.session.streams.primary.state='error';assert.match(h.view.consumerNotice(h.s),/speech recognition needs attention/);
+ h.s.connection='connected';h.s.session.streams.primary.state='error';assert.match(h.view.consumerNotice(h.s),/speech stream/);
  h.developer(true);assert.match(h.view.runtime(h.s),/PID 123/);
+});
+test('degraded stream shows per-stream retry and does not label silence as disconnect',()=>{
+ const h=observerHarness(),s=h.s.session,c=s.control;
+ c.actions.push('retry_stream');s.streams.primary={state:'reconnecting',degraded:true,retry_in:30};
+ let html=h.view.compactControls(h.s);
+ assert.match(html,/Primary · English: retrying in about 30s/);
+ assert.match(html,/data-engine-action="retry_stream"[^>]*data-engine-role="primary"/);
+ assert.match(html,/Retry Primary · English now/);
+ s.streams.primary={state:'receiving_audio',audio_state:'receiving'};
+ html=h.view.compactControls(h.s);
+ assert.doesNotMatch(html,/retrying|disconnected|Needs attention/);
 });
 test('top controls keep urgent actions visible and group occasional actions in More actions',()=>{
  const h=observerHarness(),c=h.s.session.control;

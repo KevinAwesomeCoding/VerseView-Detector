@@ -14,6 +14,7 @@ class AzureSpeechProvider(STTProvider):
             import azure.cognitiveservices.speech as speechsdk
         except ImportError:
             logger.error("Azure Speech SDK is not installed. Install azure-cognitiveservices-speech to use this provider.")
+            self.mark_failed(permanent=True)
             return
 
         key = (self.config.get("api_key") or "").strip()
@@ -22,6 +23,7 @@ class AzureSpeechProvider(STTProvider):
         locale = {"en": "en-US", "ml": "ml-IN"}.get(language)
         if not key or not region or not locale:
             logger.error("Azure Speech requires a key, region, and supported English or Malayalam selection.")
+            self.mark_failed(permanent=True)
             return
         rate = int(self.config.get("rate") or 16000)
         chunk = int(self.config.get("chunk") or 4096)
@@ -31,6 +33,7 @@ class AzureSpeechProvider(STTProvider):
         except RuntimeError as exc:
             logger.error("%s", exc)
             return
+        self.mark_stream_ready()
 
         loop = asyncio.get_running_loop()
         queue = asyncio.Queue()
@@ -52,8 +55,9 @@ class AzureSpeechProvider(STTProvider):
                     loop.call_soon_threadsafe(queue.put_nowait, (text, {"tag": tag, "language": language}))
 
             recognizer.recognized.connect(recognized)
+            self.mark_connecting()
             recognizer.start_continuous_recognition_async().get()
-            self.mark_stream_ready()
+            self.mark_connected()
 
             def read_and_push():
                 while not stop_event.is_set():
@@ -76,6 +80,8 @@ class AzureSpeechProvider(STTProvider):
         except asyncio.CancelledError:
             pass
         except Exception as exc:
+            if self.is_permanent_error(exc):
+                self.mark_failed(permanent=True)
             logger.error("%s Azure Speech session failed (%s).", tag, type(exc).__name__)
         finally:
             if reader and not reader.done():

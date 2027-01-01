@@ -11,11 +11,46 @@ import unittest
 from unittest.mock import Mock, patch
 
 import settings
-from desktop_backend import ProfileStore, BackendHost, BackendError, ProfileLock, DeviceInventory, configuration, start_problem
+from desktop_backend import ProfileStore, BackendHost, BackendError, EngineRuntime, ProfileLock, DeviceInventory, configuration, start_problem
 from observer_feed import ObserverPublisher
 
 
 class BackendTests(unittest.TestCase):
+    def test_manual_retry_restarts_only_selected_active_stream_without_saving_settings(self):
+        from concurrent.futures import Future
+        runtime = EngineRuntime.__new__(EngineRuntime)
+        runtime.settings_lock = threading.RLock()
+        runtime.state = Mock(return_value='running')
+        runtime._reconnect_pending = False
+        runtime._active_settings = {'dual_stt_enabled': True, 'secondary_language': 'ml', 'stt_engine': 'deepgram'}
+        runtime.loop = SimpleNamespace(is_running=lambda: True)
+        future = Future()
+        runtime.engine = SimpleNamespace(request_stt_restart=Mock(return_value=future))
+        result = runtime.retry_stream('secondary')
+        self.assertTrue(result['pending'])
+        runtime.engine.request_stt_restart.assert_called_once_with(
+            {'secondary'}, runtime._active_settings, rollback_values=runtime._active_settings)
+        future.set_result({'restarted': ['secondary']})
+        self.assertFalse(runtime._reconnect_pending)
+        with self.assertRaises(BackendError): runtime.retry_stream('invalid')
+
+    def test_pinned_microphone_waits_for_same_identity_then_reconnects_at_new_index(self):
+        host = BackendHost.__new__(BackendHost)
+        host._unavailable_pinned_device = None
+        host.notice = ''
+        runtime = Mock()
+        runtime.active_settings.return_value = {'mic_device_key': 'a' * 32, 'mic_index': 4}
+        host.runtime = runtime
+        inventory = Mock()
+        host.inventory = inventory
+        inventory.snapshot.return_value = {'devices': []}
+        host._device_inventory_changed([])
+        self.assertIn('same device', host.notice)
+        runtime.apply_live_settings.assert_not_called()
+        inventory.snapshot.return_value = {'devices': [{'id': 9, 'stable_id': 'a' * 32, 'is_default': False}]}
+        host._device_inventory_changed([])
+        runtime.apply_live_settings.assert_called_once_with({'mic_index': 9, 'mic_device_key': 'a' * 32})
+
     def test_device_inventory_refresh_is_nonblocking_coalesced_and_keeps_last_list_on_error(self):
         entered, release = threading.Event(), threading.Event()
         rows = [{'id': 3, 'stable_id': 'a' * 32, 'label': 'USB microphone · Core Audio', 'is_default': False}]

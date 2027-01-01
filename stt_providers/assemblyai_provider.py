@@ -36,6 +36,7 @@ class AssemblyAIProvider(STTProvider):
 
         if not api_key:
             logger.error("❌ AssemblyAI API key missing — cannot start stream.")
+            self.mark_failed(permanent=True)
             return
 
         # Lazy SDK import — not every build target installs assemblyai.
@@ -53,6 +54,7 @@ class AssemblyAIProvider(STTProvider):
                 f"❌ AssemblyAI SDK not installed or version too old. "
                 f"Run: pip install -U assemblyai  (detail: {_aai_err})"
             )
+            self.mark_failed(permanent=True)
             return
 
         # Open microphone — bail early if the device is unavailable.
@@ -108,7 +110,9 @@ class AssemblyAIProvider(STTProvider):
                     loop.call_soon_threadsafe(_transcript_queue.put_nowait, sentence)
 
                 def _on_error(client: StreamingClient, error: Exception):
-                    logger.error(f"⚠️ {tag} AssemblyAI streaming error: {error}")
+                    if self.is_permanent_error(error):
+                        self.mark_failed(permanent=True)
+                    logger.error("⚠️ %s AssemblyAI streaming error (%s).", tag, type(error).__name__)
                     _stop_mirror.set()   # unblock generator; outer loop reconnects
 
                 def _on_begin(client: StreamingClient, info: BeginEvent):
@@ -136,11 +140,13 @@ class AssemblyAIProvider(STTProvider):
                 # ── Blocking SDK runner (executor) ───────────────────────────────
                 def _run_client():
                     try:
+                        self.mark_connecting()
                         client.connect(params)
+                        self.mark_connected()
                         client.stream(_audio_generator())
                     except Exception as exc:
                         if not stop_event.is_set():
-                            logger.error(f"{tag} AssemblyAI client error: {exc}")
+                            logger.error("%s AssemblyAI client error (%s).", tag, type(exc).__name__)
                     finally:
                         _stop_mirror.set()
 
@@ -210,7 +216,8 @@ class AssemblyAIProvider(STTProvider):
                     break
 
                 logger.info(f"🔄 {tag} Session ended. Reconnecting in 2s...")
-                await asyncio.sleep(2)
+                if not await self.wait_before_retry(stop_event):
+                    break
 
         except asyncio.CancelledError:
             pass

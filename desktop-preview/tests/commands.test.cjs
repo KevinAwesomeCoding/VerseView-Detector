@@ -61,6 +61,14 @@ test('microphone refresh is an opaque operator request allowed during listening'
   assert.deepEqual(request, { id: result.id, control_id: f.controlId, session_id: f.sessionId, created_at: f.now / 1000, action: 'refresh_devices' });
   await assert.rejects(f.client.submit(f.sessionId, 'refresh_devices', undefined, undefined, undefined, undefined, undefined, { path: '../../settings.json' }));
 });
+test('manual stream retry is scoped to a valid role and current degraded action', async t => {
+  const f=setup(t);f.session.control.state='running';f.session.control.actions=['retry_stream'];
+  const sent=await f.client.submit(f.sessionId,'retry_stream',undefined,undefined,undefined,undefined,undefined,{role:'secondary'});
+  const request=JSON.parse(fs.readFileSync(path.join(f.inbox,`command-${sent.id}.json`)));
+  assert.equal(request.action,'retry_stream');assert.equal(request.role,'secondary');
+  await assert.rejects(f.client.submit(f.sessionId,'retry_stream',undefined,undefined,undefined,undefined,undefined,{role:'primary',extra:true}));
+  await assert.rejects(f.client.submit(f.sessionId,'retry_stream',undefined,undefined,undefined,undefined,undefined,{role:'admin'}));
+});
 test('brief microphone test accepts only an exact current device identity while stopped', async t => {
   const f = setup(t); f.session.control.actions = ['test_microphone'];
   const payload = { mic_index: 3, mic_device_key: 'a'.repeat(32) };

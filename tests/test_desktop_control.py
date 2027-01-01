@@ -68,6 +68,22 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(self.result()['outcome'], 'requested')
         self.assertEqual(self.publisher.snapshot()['control']['state'], 'stopped')
 
+    def test_degraded_stream_exposes_scoped_manual_retry(self):
+        self.state = 'running'
+        engine = Mock()
+        self.broker.engine = engine
+        self.publisher.emit('stream', stream='primary', state='reconnecting',
+                            failure_count=5, retry_in=30, degraded=True)
+        self.broker.refresh()
+        self.assertIn('retry_stream', self.publisher.snapshot()['control']['actions'])
+        self.broker.execute(self.request('retry_stream', role='primary'))
+        engine.retry_stream.assert_called_once_with('primary')
+        self.assertEqual(self.result()['outcome'], 'requested')
+        engine.retry_stream.reset_mock()
+        self.broker.execute(self.request('retry_stream', role='admin'))
+        engine.retry_stream.assert_not_called()
+        self.assertEqual(self.result()['outcome'], 'failed')
+
     def test_ask_before_sending_switch_persists_and_cancels_pending(self):
         engine = Mock(ASK_BEFORE_SENDING=False)
         preference = Path(self.temporary.name) / 'approval-preferences.json'

@@ -13,6 +13,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import uuid
 
 
@@ -65,7 +66,12 @@ class ObserverPublisher:
                           "engine_state": "configured", "config": {"streams": streams,
                           "bible_translation": _text(config.get("bible_translation"), 64)},
                           "streams": {role: {"state": "configured" if streams[role]["enabled"] else "disabled",
-                                             "last_transcript_at": None} for role in streams},
+                                             "capture_state": "not_started" if streams[role]["enabled"] else "disabled",
+                                             "connection_state": "not_started" if streams[role]["enabled"] else "disabled",
+                                             "audio_state": "waiting" if streams[role]["enabled"] else "disabled",
+                                             "failure_count": 0, "degraded": False,
+                                             "retry_in": None, "retry_at": None, "permanent": False,
+                                             "last_audio_at": None, "last_transcript_at": None} for role in streams},
                           "transcripts": [], "delivery_events": [], "history_available": True,
                           "remote_connection": None, "connection_events": []}
         if self._thread is None or not self._thread.is_alive():
@@ -125,7 +131,10 @@ class ObserverPublisher:
                         data['history_available'] = False
                     self._queue_history(data, full)
                 data["transcripts"] = data["transcripts"][-48:]
-                data["streams"][role] = {"state": "transcript_received", "last_transcript_at": row["timestamp"]}
+                stream = data["streams"][role]
+                if stream.get('state') not in ('failed', 'degraded', 'reconnecting', 'stopped'):
+                    stream['state'] = 'transcript_received'
+                stream["last_transcript_at"] = row["timestamp"]
                 result = row["id"]
             elif kind == "translation":
                 row = next((item for item in data["transcripts"] if item["id"] == values.get("transcript_id")), None)
@@ -189,7 +198,37 @@ class ObserverPublisher:
             elif kind == "state":
                 data["engine_state"] = _text(values.get("state"), 64)
             elif kind == "stream" and role in data["streams"]:
-                data["streams"][role]["state"] = _text(values.get("state"), 64)
+                state = values.get("state")
+                if state not in ('configured', 'disabled', 'starting', 'capture_ready', 'connecting',
+                                 'connected', 'receiving_audio', 'transcript_received', 'reconnecting',
+                                 'degraded', 'failed', 'stopped', 'error'):
+                    return
+                stream = data["streams"][role]
+                stream["state"] = state
+                if state == 'capture_ready': stream["capture_state"] = 'ready'
+                elif state == 'stopped': stream["capture_state"] = 'closed'
+                if state in ('connecting', 'connected', 'reconnecting', 'degraded', 'failed', 'stopped'):
+                    stream["connection_state"] = state
+                if state == 'receiving_audio':
+                    stream["audio_state"] = 'receiving'
+                    stream["last_audio_at"] = _now()
+                if type(values.get('failure_count')) is int:
+                    stream['failure_count'] = max(0, min(values['failure_count'], 1000000))
+                if type(values.get('retry_in')) in (int, float):
+                    stream['retry_in'] = round(max(0.0, min(float(values['retry_in']), 300.0)), 1)
+                elif state in ('connected', 'stopped', 'failed'):
+                    stream['retry_in'] = None
+                if type(values.get('retry_at')) in (int, float):
+                    stream['retry_at'] = round(max(0.0, min(float(values['retry_at']), time.time() + 86400)), 3)
+                elif state in ('connected', 'stopped', 'failed'):
+                    stream['retry_at'] = None
+                if type(values.get('degraded')) is bool:
+                    stream['degraded'] = values['degraded']
+                elif state in ('connected', 'stopped', 'failed'):
+                    stream['degraded'] = False
+                if state == 'connected': stream['failure_count'] = 0
+                if type(values.get('permanent')) is bool:
+                    stream['permanent'] = values['permanent']
             else:
                 return
             data["revision"] += 1

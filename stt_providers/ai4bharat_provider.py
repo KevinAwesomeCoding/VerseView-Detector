@@ -43,6 +43,7 @@ class AI4BharatProvider(STTProvider):
     async def stream_audio(self, mic_index, stop_event, on_transcript):
         if self.config.get("language") != "ml":
             logger.error("AI4Bharat IndicConformer is configured only for Malayalam.")
+            self.mark_failed(permanent=True)
             return
         path = self.config.get("model_path") or ""
         rate, chunk = int(self.config.get("rate") or 16000), int(self.config.get("chunk") or 4096)
@@ -51,6 +52,7 @@ class AI4BharatProvider(STTProvider):
             model = await asyncio.to_thread(load_local_model, path)
         except Exception as exc:
             logger.error("%s AI4Bharat local model is not ready (%s).", tag, type(exc).__name__)
+            self.mark_failed(permanent=True)
             return
         try:
             audio, stream = open_microphone(mic_index, rate, chunk)
@@ -58,6 +60,7 @@ class AI4BharatProvider(STTProvider):
             logger.error("%s", exc)
             return
         self.mark_stream_ready()
+        self.mark_connected()
         loop = asyncio.get_running_loop()
         reads = max(1, int(rate * _SEGMENT_SECONDS / chunk))
 

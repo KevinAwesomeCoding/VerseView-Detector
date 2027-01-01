@@ -53,6 +53,7 @@ class DeepgramProvider(STTProvider):
 
         if not api_key:
             logger.error("❌ Deepgram API key missing — cannot start stream.")
+            self.mark_failed(permanent=True)
             return
 
         # Open microphone — bail early if the device is unavailable.
@@ -62,6 +63,7 @@ class DeepgramProvider(STTProvider):
         except RuntimeError as exc:
             logger.error(str(exc))
             return
+        self.mark_connecting()
 
         # Hindi keyword boosting — improves book-name recognition for Nova-3 Hindi.
         _kw_params = (
@@ -98,8 +100,10 @@ class DeepgramProvider(STTProvider):
 
         try:
             async with websockets.connect(
-                url, additional_headers=headers, ssl=ssl_context
+                url, additional_headers=headers, ssl=ssl_context,
+                open_timeout=10, close_timeout=3
             ) as ws:
+                self.mark_connected()
                 logger.info(f"🎤 {tag} Language: {language.upper()} | Model: {model.upper()}")
                 logger.info(f"Connected to Deepgram WebSocket {tag}")
                 logger.info("Press Stop to end")
@@ -181,12 +185,19 @@ class DeepgramProvider(STTProvider):
 
                 sender   = asyncio.create_task(send_audio())
                 receiver = asyncio.create_task(recv_transcripts())
-
-                await stop_event.wait()
+                stop_waiter = asyncio.create_task(stop_event.wait())
+                done, _ = await asyncio.wait(
+                    {sender, receiver, stop_waiter},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if stop_waiter not in done and not stop_event.is_set():
+                    logger.warning("Deepgram stream task ended; reconnecting this stream.")
 
                 sender.cancel()
                 receiver.cancel()
+                stop_waiter.cancel()
                 await asyncio.gather(sender, receiver, return_exceptions=True)
+                await asyncio.gather(stop_waiter, return_exceptions=True)
 
                 try:
                     await ws.send(json.dumps({"type": "CloseStream"}))
@@ -197,12 +208,13 @@ class DeepgramProvider(STTProvider):
             pass
         except Exception as exc:
             err = str(exc)
-            if "401" in err:
+            if self.is_permanent_error(exc):
+                self.mark_failed(permanent=True)
                 logger.error(
                     "❌ Deepgram API key rejected (HTTP 401). "
                     "Check your key in Advanced Settings."
                 )
             else:
-                logger.error(f"Deepgram WebSocket error {tag}: {exc}")
+                logger.error("Deepgram WebSocket error %s (%s).", tag, type(exc).__name__)
         finally:
             teardown_microphone(audio, stream, chunk, rate)

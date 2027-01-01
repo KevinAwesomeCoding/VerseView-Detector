@@ -2588,6 +2588,9 @@ _stream_tasks          = {'primary': None, 'secondary': None}
 _stream_generations    = {'primary': 0, 'secondary': 0}
 _input_levels          = {'primary': None, 'secondary': None}
 _input_levels_lock     = threading.Lock()
+_stream_lifecycle_states = {'primary': 'configured', 'secondary': 'disabled'}
+_stream_lifecycle_lock = threading.RLock()
+_last_audio_frame_monotonic = {'primary': None, 'secondary': None}
 full_sermon_transcript = ""
 verses_cited           = []
 
@@ -3343,6 +3346,7 @@ def configure(
     global DUAL_STT_ENABLED, SECONDARY_LANGUAGE, SECONDARY_PARSER
     global SECONDARY_DEEPGRAM_LANGUAGE, SECONDARY_DEEPGRAM_MODEL, SECONDARY_USE_SARVAM
     global _force_stopped, _stream_tasks, _stream_generations, _input_levels
+    global _stream_lifecycle_states, _last_audio_frame_monotonic
     global ONWARDS_MODE, ONWARDS_PROVIDER, ONWARDS_MODEL, ONWARDS_ENDPOINT
     global ONWARDS_TRANSCRIPT_PREFERENCE, ONWARDS_INTERVAL, ONWARDS_TIMEOUT
     global ONWARDS_MAX_ADVANCES, ONWARDS_REQUESTS_PER_MINUTE, ONWARDS_MAX_REQUESTS
@@ -3359,6 +3363,8 @@ def configure(
     _stream_tasks = {'primary': None, 'secondary': None}
     _stream_generations = {'primary': 0, 'secondary': 0}
     _input_levels = {'primary': None, 'secondary': None}
+    _stream_lifecycle_states = {'primary': 'configured', 'secondary': 'disabled'}
+    _last_audio_frame_monotonic = {'primary': None, 'secondary': None}
     ONWARDS_MODE = onwards_mode if onwards_mode in ('auto', 'explicit', 'off', 'suggest') else 'auto'
     ONWARDS_PROVIDER = onwards_provider if onwards_provider in ('inherit', 'auto', 'groq', 'cerebras', 'mistral', 'local', 'deepseek', 'freepi', 'custom') else 'inherit'
     ONWARDS_MODEL = str(onwards_model or '')[:160]
@@ -9026,20 +9032,75 @@ def _drop_if_degenerate(text: str, tag: str) -> bool:
 
 
 # ── SILENCE WATCHDOG (Feature 6) ──────────────────────────────────────────────
+def _capture_timeout_expired(now, started, roles, states, last_audio, timeout):
+    if timeout <= 0 or any(state in ('starting', 'capture_ready', 'connecting', 'reconnecting', 'degraded')
+                           for state in states.values()):
+        return False
+    active_roles = [role for role in roles
+                    if states.get(role) in ('connected', 'receiving_audio', 'transcript_received')]
+    return bool(active_roles) and all(
+        now - (last_audio.get(role) if last_audio.get(role) is not None else started) > timeout
+        for role in active_roles)
+
+
 async def _silence_watchdog():
-    """Feature 6: auto-stop engine if no transcript line arrives within SILENCE_TIMEOUT seconds."""
+    """Stop after capture stalls, while treating quiet audio as valid activity."""
     global _last_transcript_time
     _last_transcript_time = time.time()   # reset at session start
+    started = time.monotonic()
+    roles = ['primary'] + (['secondary'] if DUAL_STT_ENABLED and SECONDARY_LANGUAGE else [])
     while not stop_event.is_set():
         await asyncio.sleep(5)
-        if SILENCE_TIMEOUT > 0 and time.time() - _last_transcript_time > SILENCE_TIMEOUT:
-            logger.info(f"⏱️ Auto-stopped: {SILENCE_TIMEOUT}s audio inactivity detected")
+        if SILENCE_TIMEOUT <= 0:
+            continue
+        now = time.monotonic()
+        with _stream_lifecycle_lock:
+            states = {role: _stream_lifecycle_states.get(role, 'starting') for role in roles}
+            last_audio = {role: _last_audio_frame_monotonic.get(role) for role in roles}
+        # Pending connection/recovery is not speech inactivity. A terminal
+        # failure remains recoverable through Stop/settings/manual retry.
+        if _capture_timeout_expired(now, started, roles, states, last_audio, SILENCE_TIMEOUT):
+            logger.info(f"⏱️ Auto-stopped: no microphone frames arrived from active streams for {SILENCE_TIMEOUT:g}s")
             _shutdown_flag.set()  # BUG 2: Signal all background threads to exit before teardown
             stop_event.set()
             return
 
 
 # ── STT LAUNCH HELPERS ────────────────────────────────────────────────────────
+
+_STREAM_LIFECYCLE_VALUES = {
+    'configured', 'disabled', 'starting', 'capture_ready', 'connecting',
+    'connected', 'receiving_audio', 'transcript_received', 'reconnecting',
+    'degraded', 'failed', 'stopped',
+}
+
+
+def _emit_stream_lifecycle(role, generation, state, details=None):
+    """Publish a generation-bound stream state without provider error payloads."""
+    if role not in ('primary', 'secondary') or state not in _STREAM_LIFECYCLE_VALUES:
+        return False
+    if generation != _stream_generations.get(role):
+        return False
+    details = details if isinstance(details, dict) else {}
+    safe = {}
+    if type(details.get('failure_count')) is int:
+        safe['failure_count'] = max(0, min(details['failure_count'], 1000000))
+    if type(details.get('retry_in')) in (int, float):
+        safe['retry_in'] = round(max(0.0, min(float(details['retry_in']), 300.0)), 1)
+    if type(details.get('retry_at')) in (int, float):
+        safe['retry_at'] = round(max(0.0, min(float(details['retry_at']), time.time() + 86400)), 3)
+    if type(details.get('degraded')) is bool:
+        safe['degraded'] = details['degraded']
+    if type(details.get('permanent')) is bool:
+        safe['permanent'] = details['permanent']
+    with _stream_lifecycle_lock:
+        previous = _stream_lifecycle_states.get(role)
+        _stream_lifecycle_states[role] = state
+        if previous == state and state != 'receiving_audio' and not safe:
+            return True
+    _observer_emit('stream', stream=role, state=state, **safe)
+    return True
+
 
 # Explicit per-stream routing metadata.  Each STT asyncio task sets this
 # contextvar once at startup ("primary" / "secondary").  Because asyncio tasks
@@ -9265,8 +9326,15 @@ def launch_stt_task(controller, is_secondary: bool = False, *, prepared_provider
     parser = _stream_parser(is_secondary)
     tag    = _stt_tag(engine_name, is_secondary)
     ready = asyncio.Event()
-    provider._stream_ready_callback = ready.set
+    connected = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    provider._stream_ready_callback = lambda: loop.call_soon_threadsafe(ready.set)
     provider._audio_level_callback = lambda sample: _record_input_level(role, generation, sample)
+    def provider_state(state, details):
+        if _emit_stream_lifecycle(role, generation, state, details) and state == 'connected':
+            if loop.is_running():
+                loop.call_soon_threadsafe(connected.set)
+    provider._stream_state_callback = provider_state
 
     if engine_name == "sarvam":
         handler = create_sarvam_transcript_handler(controller, is_secondary, tag, parser)
@@ -9280,33 +9348,44 @@ def launch_stt_task(controller, is_secondary: bool = False, *, prepared_provider
     def generation_guard(sentence, is_final, metadata=None):
         if (_stream_generations.get(role) == generation and stop_event is not None
                 and not stop_event.is_set()):
-            return handler(sentence, is_final, metadata)
+            result = handler(sentence, is_final, metadata)
+            if sentence and sentence.strip():
+                _emit_stream_lifecycle(role, generation, 'transcript_received')
+            return result
 
     async def _run_stream():
         # Stamp this task's context so all logging done while the stream runs
         # (handler transcript lines + provider status/reconnect lines) is
         # attributed to the correct pane via STT_STREAM_ROLE.
         STT_STREAM_ROLE.set(role)
-        _observer_emit("stream", stream=role, state="starting")
-        try:
-            await provider.stream_audio(MIC_INDEX, stop_event, generation_guard)
-        except asyncio.CancelledError:
-            _observer_emit("stream", stream=role, state="stopped")
-            raise
-        except Exception:
-            _observer_emit("stream", stream=role, state="error")
-            raise
-        else:
-            # Providers may return after a microphone or service failure without
-            # raising. Keep that distinct from the operator pressing Stop.
-            if stop_event.is_set():
-                _observer_emit("stream", stream=role, state="stopped")
+        _emit_stream_lifecycle(role, generation, 'starting')
+        while not stop_event.is_set() and generation == _stream_generations.get(role):
+            try:
+                await provider.stream_audio(MIC_INDEX, stop_event, generation_guard)
+            except asyncio.CancelledError:
+                _emit_stream_lifecycle(role, generation, 'stopped')
+                raise
+            except Exception as exc:
+                if stop_event.is_set() or generation != _stream_generations.get(role):
+                    break
+                if provider._permanent_failure:
+                    _emit_stream_lifecycle(role, generation, 'failed', {'permanent': True})
+                    return
+                logger.warning("Speech stream ended with a recoverable %s (%s).", role, type(exc).__name__)
             else:
-                logger.error("Speech stream ended unexpectedly (%s). Check microphone and provider settings.", role)
-                _observer_emit("stream", stream=role, state="error")
+                if stop_event.is_set() or generation != _stream_generations.get(role):
+                    break
+                if provider._permanent_failure:
+                    _emit_stream_lifecycle(role, generation, 'failed', {'permanent': True})
+                    return
+                logger.warning("Speech stream ended unexpectedly (%s); recovery will retry this stream.", role)
+            if not await provider.wait_before_retry(stop_event):
+                break
+        _emit_stream_lifecycle(role, generation, 'stopped')
 
     task = asyncio.create_task(_run_stream())
     task._verseview_stream_ready = ready
+    task._verseview_stream_connected = connected
     return task
 
 
@@ -9315,6 +9394,8 @@ def _record_input_level(role, generation, sample):
         return
     with _input_levels_lock:
         _input_levels[role] = dict(sample, generation=generation)
+    with _stream_lifecycle_lock:
+        _last_audio_frame_monotonic[role] = time.monotonic()
 
 
 def get_input_levels():
@@ -9386,10 +9467,14 @@ def install_live_stt_settings(values):
 
 
 async def _await_stream_ready(task, role, timeout=12):
-    ready = getattr(task, '_verseview_stream_ready', None)
-    if ready is None:
-        raise RuntimeError(f'{role} provider did not report microphone readiness.')
-    waiter = asyncio.create_task(ready.wait())
+    capture_ready = getattr(task, '_verseview_stream_ready', None)
+    provider_connected = getattr(task, '_verseview_stream_connected', None)
+    if capture_ready is None or provider_connected is None:
+        raise RuntimeError(f'{role} provider did not expose capture and connection readiness.')
+    async def wait_until_connected():
+        await capture_ready.wait()
+        await provider_connected.wait()
+    waiter = asyncio.create_task(wait_until_connected())
     stopped = asyncio.create_task(stop_event.wait())
     done, _ = await asyncio.wait({waiter, stopped, task}, timeout=timeout,
                                  return_when=asyncio.FIRST_COMPLETED)
@@ -9407,7 +9492,9 @@ async def _await_stream_ready(task, role, timeout=12):
     if waiter not in done:
         waiter.cancel()
         await asyncio.gather(waiter, return_exceptions=True)
-        raise RuntimeError(f'{role} microphone did not become ready in time.')
+        if capture_ready.is_set():
+            raise RuntimeError(f'{role} speech provider did not connect in time.')
+        raise RuntimeError(f'{role} microphone capture did not become ready in time.')
 
 
 async def _stage_streams(roles, values):
@@ -9477,6 +9564,9 @@ async def restart_stt_streams(roles, values, *, secondary_enabled=None, rollback
                 logger.warning('Live STT replacement failed; previous stream configuration was restored.')
             except Exception:
                 logger.error('Live STT replacement and stream recovery both failed. Stop and restart listening.')
+                if not stop_event.is_set():
+                    for role in selected:
+                        _emit_stream_lifecycle(role, _stream_generations[role], 'failed', {'permanent': False})
         raise RuntimeError('A replacement stream failed to open; previous streams were restored when possible.') from exc
     _observer_emit('config', value={'streams': {
         'primary': {'enabled': True, 'language': PRIMARY_LANGUAGE, 'provider': _stream_engine(False),

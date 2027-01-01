@@ -75,7 +75,9 @@ def isolated_engine(engine, silent=False, notes_fixture=False):
         task = asyncio.create_task(speech(is_secondary))
         task._verseview_stream_ready = asyncio.Event()
         task._verseview_stream_ready.set()
-        engine._observer_emit('stream', stream=role, state='running')
+        task._verseview_stream_connected = asyncio.Event()
+        task._verseview_stream_connected.set()
+        engine._observer_emit('stream', stream=role, state='connected')
         return task
     with ExitStack() as stack:
         if engine.LIVE_POINTS_ENABLED:

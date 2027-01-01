@@ -179,19 +179,24 @@ class LocalWhisperProvider(STTProvider):
                     if language and language != "multi":
                         form.add_field("language", language)
 
+                    self.mark_connecting()
                     async with session.post(
                         post_url,
                         data=form,
                         timeout=aiohttp.ClientTimeout(total=30),
                     ) as resp:
                         if resp.status != 200:
-                            body = await resp.text()
                             logger.warning(
-                                f"⚠️ {tag} Whisper endpoint returned HTTP "
-                                f"{resp.status}: {body[:120]}"
+                                f"⚠️ {tag} Whisper endpoint returned HTTP {resp.status}."
                             )
+                            if resp.status in (400, 401, 403, 404, 422):
+                                self.mark_failed(permanent=True)
+                                return
+                            if not await self.wait_before_retry(stop_event, resp.headers.get('Retry-After')):
+                                break
                             continue
 
+                        self.mark_connected()
                         raw_json = await resp.json(content_type=None)
 
                 except asyncio.CancelledError:
@@ -203,10 +208,13 @@ class LocalWhisperProvider(STTProvider):
                     )
                     # Brief pause before retrying so we don't flood logs if the
                     # server is starting up.
-                    await asyncio.sleep(2)
+                    if not await self.wait_before_retry(stop_event):
+                        break
                     continue
                 except Exception as exc:
-                    logger.error(f"⚠️ {tag} Whisper POST error: {exc}")
+                    logger.error("⚠️ %s Whisper POST error (%s).", tag, type(exc).__name__)
+                    if not await self.wait_before_retry(stop_event):
+                        break
                     continue
 
                 # ── Extract transcript text ──────────────────────────────────────

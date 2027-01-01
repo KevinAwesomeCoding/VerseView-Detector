@@ -196,6 +196,7 @@ class GoogleCloudProvider(STTProvider):
                 logger.error(
                     f"❌ GCP credentials file not found: {credentials_path}"
                 )
+                self.mark_failed(permanent=True)
                 return
             try:
                 credentials = service_account.Credentials.from_service_account_file(
@@ -349,9 +350,10 @@ class GoogleCloudProvider(STTProvider):
                     try:
                         # streaming_recognize is async def — await it to obtain the
                         # async response iterator, then iterate over results normally.
-                        responses = await client.streaming_recognize(
-                            requests=_audio_gen()
+                        responses = await asyncio.wait_for(
+                            client.streaming_recognize(requests=_audio_gen()), timeout=15
                         )
+                        self.mark_connected()
                         async for response in responses:
                             if stop_event.is_set() or stop_session.is_set():
                                 break
@@ -436,6 +438,7 @@ class GoogleCloudProvider(STTProvider):
 
                 recv_task = asyncio.create_task(_recv())
                 logger.info(f"Connecting to Google Cloud STT {tag}...")
+                self.mark_connecting()
 
                 # ── Race stop_event, session limit, or unexpected recv exit ──────
                 # Using ensure_future wraps coroutines as Tasks so asyncio.wait
@@ -472,6 +475,7 @@ class GoogleCloudProvider(STTProvider):
                             f"❌ GCP credentials rejected. "
                             f"Check your service account key.  Detail: {exc}"
                         )
+                        self.mark_failed(permanent=True)
                         break   # auth failure — reconnecting will not help
                     if "INVALID_ARGUMENT" in err_str:
                         logger.error(
@@ -481,20 +485,19 @@ class GoogleCloudProvider(STTProvider):
                             f"combination (e.g. model '{model}' not supporting "
                             f"multi-language). Detail: {exc}"
                         )
+                        self.mark_failed(permanent=True)
                         break   # config error — reconnecting will not help
                     if "RESOURCE_EXHAUSTED" in err_str:
-                        logger.warning(
-                            f"⚠️ {tag} GCP quota exhausted — retrying in 30s..."
-                        )
-                        await asyncio.sleep(30)
-                        continue
+                        logger.error("⚠️ %s GCP reported RESOURCE_EXHAUSTED; correct quota or billing before retrying.", tag)
+                        self.mark_failed(permanent=True)
+                        break
                     logger.error(f"GCP session error {tag}: {exc}")
 
                 if stop_event.is_set():
                     break
 
-                logger.info(f"🔄 {tag} Reconnecting to Google Cloud STT in 1s...")
-                await asyncio.sleep(1)
+                if not await self.wait_before_retry(stop_event):
+                    break
 
         except asyncio.CancelledError:
             pass

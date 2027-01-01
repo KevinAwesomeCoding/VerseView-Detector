@@ -1457,7 +1457,7 @@ class VerseViewApp(ctk.CTk):
             ("Chunk Size",            "4096",  "chunk_entry"),
             ("Cooldown (s)",          "3.0",   "cooldown_entry"),
             ("Dedup Window (s)",      "60",    "dedup_entry"),
-            ("Silence Timeout (s)",   "60",    "silence_entry"),
+            ("No Mic Frames Timeout (s)",   "60",    "silence_entry"),
             ("AAI Turn Cutoff (s)",   "5",     "aai_cutoff_entry"),
             ("GCP Interim Flush (s)", "4",     "gcp_flush_entry"),
         ]

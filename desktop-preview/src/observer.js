@@ -48,17 +48,20 @@
     const s=snapshot.session,c=s?.control,backend=window.previewShell.getBackend();
     if(!newSessionBusy&&c?.state==='running')newSessionNotice='';
     const flow=window.consumerFlow?.state()||{},connected=snapshot.connection==='connected';
-    const running=['running','starting','stopping'].includes(c?.state),error=Object.values(s?.streams||{}).some(v=>v.state==='error');
+    const running=['running','starting','stopping'].includes(c?.state),error=Object.values(s?.streams||{}).some(v=>['error','failed'].includes(v.state)||v.degraded===true);
     const label=flow.busy?'Preparing…':!connected&&backend.owned?'Connection unavailable':s?.remote_connection?.status==='failed'&&c?.state==='stopped'?'Connection failed':c?.operator?.emergency?c.operator.busy?'Stopping & saving…':'Stopped':error?'Needs attention':running?c.state==='running'?'Listening':c.state==='stopping'?'Stopping…':'Starting…':connected?'Ready':'Stopped';
     const disabled=flow.busy||newSessionBusy||command?.outcome==='submitted';
     const canNew=connected&&window.verseviewDesktop&&(c?.state==='running'?c.actions.includes('stop'):c?.state==='stopped'&&c.actions.includes('new_session'));
     const listening=running?`<button class="vv-btn vv-btn-primary" type="button" data-live-stop ${!connected||!c.actions.includes('stop')||newSessionBusy?'disabled':''}>Stop listening</button>`
       :`<button class="vv-btn vv-btn-primary" type="button" data-consumer-prepare="start" ${disabled||!window.verseviewDesktop?'disabled':''}>${s?.remote_connection?.status==='failed'&&c?.state==='stopped'?'Retry connection':'Start listening'}</button>`;
+    const streamRetries=Object.entries(s?.streams||{}).filter(([role])=>role!=='secondary'||s?.config?.streams?.secondary?.enabled)
+      .filter(([,v])=>['failed','degraded'].includes(v.state)||v.degraded===true)
+      .map(([role,v])=>{const delay=v.retry_at?Math.max(0,Math.ceil(v.retry_at-Date.now()/1000)):v.retry_in;return `<div class="vv-stream-health" role="status"><span>${escape(streamName(s,role))}: ${escape(v.permanent?'failed; check provider settings':delay!=null?`retrying in about ${Math.ceil(delay)}s`:'reconnecting')}</span>${c?.actions.includes('retry_stream')?`<button class="vv-btn" type="button" data-engine-action="retry_stream" data-engine-role="${escape(role)}" data-engine-session="${escape(s.session_id)}" ${!connected?'disabled':''}>Retry ${escape(streamName(s,role))} now</button>`:''}</div>`;}).join('');
     const removeDisplay=`<button class="vv-btn" type="button" data-engine-action="panic" data-engine-session="${escape(s?.session_id||'')}" title="Remove the verse currently shown in VerseVIEW" ${!connected||!c?.actions.includes('panic')?'disabled':''}>Remove display</button>`;
     const ask=c?.actions.includes('set_ask_before_sending')?`<button class="vv-btn vv-ask-toggle" type="button" data-ask-before-send aria-pressed="${c.ask_before_sending===true}" ${!connected?'disabled':''}>Ask before sending <strong>${c.ask_before_sending?'On':'Off'}</strong></button>`:'';
     const emergency=window.operatorTools?.safety(snapshot,false)||'';
     const more=`<details class="vv-control-menu" data-control-menu><summary class="vv-btn">More actions</summary><div class="vv-control-menu-items" role="group" aria-label="More listening actions"><button class="vv-btn" type="button" data-new-session ${disabled||!canNew?'disabled':''}>${newSessionBusy?'Preparing new session…':'New session'}</button><div class="vv-control-menu-secondary">${window.operatorTools?.header(snapshot)||''}</div></div></details>`;
-    return `<div class="vv-consumer-status" aria-label="Listening controls"><span class="vv-badge ${running&&!error?'vv-ok':''}"><span class="vv-dot"></span>${label}</span><div class="vv-control-actions">${listening}${removeDisplay}${flow.busy?'<button class="vv-btn" type="button" data-consumer-cancel>Cancel preparation</button>':''}${ask}${emergency}${more}</div></div>${window.operatorTools?.recoveryNotice(snapshot)||''}${window.operatorTools?.render(snapshot)||''}${remoteStatus(snapshot)}${window.sessionSetup?.banner(snapshot)||''}`;
+    return `<div class="vv-consumer-status" aria-label="Listening controls"><span class="vv-badge ${running&&!error?'vv-ok':''}"><span class="vv-dot"></span>${label}</span><div class="vv-control-actions">${listening}${removeDisplay}${flow.busy?'<button class="vv-btn" type="button" data-consumer-cancel>Cancel preparation</button>':''}${ask}${emergency}${more}</div></div>${streamRetries}${window.operatorTools?.recoveryNotice(snapshot)||''}${window.operatorTools?.render(snapshot)||''}${remoteStatus(snapshot)}${window.sessionSetup?.banner(snapshot)||''}`;
   }
   function consumerNotice(snapshot){
     const c=snapshot.session?.control,flow=window.consumerFlow?.state();
@@ -69,8 +72,8 @@
     if(c?.operator?.emergency||c?.operator?.status==='failed')return c.operator.message;
     if(c?.state==='stopped'&&c?.operator?.message)return c.operator.message;
     if(c?.sync&&['pulling','failed','conflict'].includes(c.sync.status))return c.sync.message;
-    const error=Object.entries(snapshot.session?.streams||{}).find(([,v])=>v.state==='error');
-    if(error)return `${streamName(snapshot.session,error[0])}: speech recognition needs attention. Check the provider connection and allowance in Settings.`;
+    const error=Object.entries(snapshot.session?.streams||{}).find(([,v])=>['error','failed'].includes(v.state)||v.degraded===true);
+    if(error)return `${streamName(snapshot.session,error[0])}: speech stream ${error[1].permanent?'failed and needs a settings correction':'is degraded and retrying'}. Check its status in Settings.`;
     if(command&&['failed','rejected','unknown'].includes(command.outcome))return command.reason||'The request needs attention. Check History.';
     if(command?.outcome==='submitted'&&['approve','reject'].includes(command.action))return 'Sending your decision to the detector…';
     return c?.state==='running'?'':flow?.notice||'';
@@ -199,9 +202,15 @@
     const lastEvent = session?.delivery_events.filter(row => row.stream === role && row.reference).at(-1);
     const active = [...(session?.delivery_events||[])].reverse().find(row => row.outcome === 'COMMAND_ACCEPTED');
     const streamState = session?.streams[role]?.state;
-    const streamStatus = config?.enabled === false ? 'Disabled in detector' : ({ configured: 'Configured',
-      starting: 'Starting in detector', transcript_received: 'Transcript received', stopped: 'Stream stopped', error: 'Speech stream ended — check microphone or provider'
-    })[streamState] || 'Waiting for status';
+    const streamInfo=session?.streams?.[role]||{};
+    const streamStatus = config?.enabled === false ? 'Disabled in detector' : streamInfo.degraded
+      ? `Degraded · retrying${Number.isFinite(streamInfo.retry_in)?` in about ${Math.ceil(streamInfo.retry_in)}s`:''}`
+      : ({ configured: 'Configured', starting: 'Starting', capture_ready: 'Microphone ready · connecting',
+        connecting: 'Connecting to speech provider', connected: 'Speech provider connected · waiting for audio',
+        receiving_audio: 'Audio frames received · speech may be silent', transcript_received: 'Transcript received',
+        reconnecting: 'Reconnecting to speech provider', degraded: 'Degraded · reconnecting',
+        stopped: 'Stream stopped', failed: 'Speech stream failed — check Settings', error: 'Speech stream failed — check Settings'
+      })[streamState] || 'Waiting for status';
     return `<section class="vv-panel vv-stream vv-observed-stream" data-speech-stream="${role}" aria-label="${escape(name)} observed speech">
       <div class="vv-stream-header"><div><h2 lang="${escape(language || 'und')}">${escape(label)}</h2><p class="vv-stream-provider">${role === 'primary' ? 'Primary' : 'Secondary'} · ${escape(providerLabel)} · ${escape(modelLabel)} · ${escape(provenance)}</p></div><div class="vv-control-actions"><span class="vv-badge">${escape(streamStatus)}</span><button type="button" class="vv-btn" data-edit-stream="${role}" aria-label="Edit ${role} speech settings">Edit</button></div></div>
       <div class="vv-stream-results ${full ? 'vv-full-transcript' : ''}" ${full ? `data-full-transcript="${role}" tabindex="0" aria-label="${escape(name)} full transcript"` : ''}>${lines.length ? lines.map(row => `<div class="vv-transcript-line ${row.id===active?.transcript_id?'vv-transcript-trigger':''}" data-transcript-id="${escape(row.id)}"><span class="vv-transcript-time">${time(row.timestamp)}</span><p lang="${escape(window.sessionPolicy?.transcript(row,session?.control?.settings?.values?.desktop_transcript_display||'original').language||row.language||'und')}">${row.id===active?.transcript_id?`<mark>${escape(window.sessionPolicy?.transcript(row,session?.control?.settings?.values?.desktop_transcript_display||'original').text||row.text)}</mark>`:escape(window.sessionPolicy?.transcript(row,session?.control?.settings?.values?.desktop_transcript_display||'original').text||row.text)}</p><span class="vv-caption">${escape(window.sessionPolicy?.transcript(row,session?.control?.settings?.values?.desktop_transcript_display||'original').label||'Provider transcription')}${row.id===active?.transcript_id?` · Triggered ${escape(active.reference)}`:''}</span>${session?.control?.settings?.values?.desktop_transcript_display==='translation'&&row.translation?`<details class="vv-caption"><summary>Provider text${row.text_kind==='transliteration'?' (transliteration)':''}</summary><p>${escape(row.text)}</p></details>`:''}${row.translation && row.translation !== row.text && session?.control?.settings?.values?.desktop_transcript_display!=='translation' ? `<details class="vv-caption"><summary>English translation</summary><p lang="en">${escape(row.translation)}</p></details>` : ''}</div>`).join('') : '<p class="vv-observer-empty">No final transcript received.</p>'}</div>
@@ -380,6 +389,7 @@
         : action === 'panic' ? await window.verseviewDesktop.clearOutput(sessionId)
         : ['start_bot','stop_bot'].includes(action) ? await window.verseviewDesktop.botControl(sessionId,action)
         : action==='pull_settings' ? await window.verseviewDesktop.pullSettings(sessionId)
+        : action==='retry_stream' ? await window.verseviewDesktop.operator(sessionId,action,{role:button.dataset.engineRole})
         : ['dismiss_suggestion','clear_suggestions'].includes(action) ? await window.verseviewDesktop.operator(sessionId,action,action==='dismiss_suggestion'?{suggestion_id:button.dataset.reviewSuggestion}:{revision:button.dataset.suggestionRevision})
         : action === 'send_suggestion' ? await window.verseviewDesktop.sendSuggestion(sessionId, button.dataset.suggestionId)
         : ['restore_session', 'discard_session'].includes(action) ? await window.verseviewDesktop.recoverSession(sessionId, button.dataset.recoveryRevision, action === 'restore_session')
