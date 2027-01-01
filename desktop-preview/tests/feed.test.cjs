@@ -4,12 +4,18 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { EngineFeedReader, decodeSnapshot, feedDirectory, FRESH_MS } = require('../engine-feed.cjs');
+const { EngineFeedReader, decodeSnapshot, feedDirectory, FRESH_MS, DEFAULT_POLL_INTERVAL_MS } = require('../engine-feed.cjs');
 const now = Date.now();
 const fixture = (pid = 100, session = 'a'.repeat(32)) => ({ schema: 1, pid, session_id: session, revision: 1,
   origin: 'engine', started_at: new Date(now).toISOString(), updated_at: new Date(now).toISOString(), engine_state: 'running',
   config: { bible_translation: 'KJV', streams: { primary: { language: 'en', provider: 'deepgram', model:'nova-2', enabled: true },
     secondary: { language: 'ml', provider: 'sarvam', model:'', enabled: true } } }, streams: {}, transcripts: [], delivery_events: [] });
+
+test('default observer polling keeps local status updates responsive with a bounded scan interval', () => {
+  assert.equal(DEFAULT_POLL_INTERVAL_MS, 250);
+  assert.equal(new EngineFeedReader({ directory: os.tmpdir() }).interval, 250);
+  assert.equal(new EngineFeedReader({ directory: os.tmpdir(), interval: 750 }).interval, 750);
+});
 
 test('feed location uses native Windows and macOS path conventions', () => {
   assert.equal(feedDirectory({ platform: 'win32', appData: 'C:\\Users\\Test\\AppData\\Roaming' }),

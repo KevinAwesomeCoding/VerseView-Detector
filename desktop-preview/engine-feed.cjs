@@ -208,8 +208,10 @@ function decodeWarmup(value) {
         elapsed_seconds: Number.isFinite(row.elapsed_seconds) ? Math.min(86400, Math.max(0, row.elapsed_seconds)) : 0 })) };
 }
 
+const DEFAULT_POLL_INTERVAL_MS = 250;
+
 class EngineFeedReader {
-  constructor({ directory, onChange = () => {}, clock = Date.now, interval = 750 }) {
+  constructor({ directory, onChange = () => {}, clock = Date.now, interval = DEFAULT_POLL_INTERVAL_MS }) {
     this.directory = directory;
     this.onChange = onChange;
     this.clock = clock;
@@ -370,4 +372,4 @@ class EngineFeedReader {
   stop() { clearInterval(this.timer); this.timer = null; }
 }
 
-module.exports = { EngineFeedReader, decodeSnapshot, feedDirectory, FRESH_MS };
+module.exports = { EngineFeedReader, decodeSnapshot, feedDirectory, FRESH_MS, DEFAULT_POLL_INTERVAL_MS };
