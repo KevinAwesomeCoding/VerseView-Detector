@@ -1,4 +1,4 @@
-# Phase 11 UI and companion parity checklist
+# Tauri UI and companion parity checklist
 
 Baseline: `origin/main` `e72f7c4a66ada063f63289ffbf214da6615a8e7a` (VerseView Detector v0.20.17).
 The Tauri host loads the existing `desktop-preview/src/index.html` and its existing
@@ -35,3 +35,35 @@ a real display. No actual STT, manual/automatic verse delivery, ONWARDS/Auto,
 bot/log controls, credential/profile transfer, packaged Python runtime, native
 second window, macOS host or installer was tested. `VV_PHASE9_INITIAL_VIEW`
 remains a build-time-only test input; the packaged default opens the dashboard.
+
+## Phase 12 matched checks
+
+On the same Windows host, the Tauri QA host used the existing renderer and a
+fresh, unique, pre-provisioned synthetic profile. The profile contained a
+synthetic provider sentinel and fake device identity. The actual Tauri-to-Rust-
+to-Python bridge acknowledged settings save, `new_session`, Start, and Stop;
+the observer reached `running`, returned a synthetic candidate for approval,
+then reached `stopped`. The child exited cleanly. No candidate was approved or
+displayed. During this run, the session chooser showed a transient
+“connection or session changed” notice and stayed open even though the backend
+later showed Start acknowledged and running. This remains a UI reliability gap;
+the run does not establish clean Start-flow parity.
+
+The adapter now recomputes readiness on every periodic poll and retries an
+observer read after a transient failure without requiring another direct
+`observer()` call. A regression test covers recovery both before and after a
+native session is observed. QA launch/close controls follow the latest owned
+backend state. Rust commands that can wait on child readiness, snapshots,
+command staging, or shutdown run off the Tauri UI thread. This was checked by
+the fixture suite and an isolated child start/stop, but no deliberate
+multi-second blocked-child responsiveness or close-during-staging race was
+measured end to end.
+
+Offline results on the candidate worktree: Tauri Node tests 9 passed; Tauri
+embedded-asset/check passed; Rust tests 4 passed and `cargo fmt --check` passed;
+root Python suite 461 passed; desktop-preview Node suite 147 passed, 1 skipped;
+desktop-preview `npm run check` passed. The Electron Playwright session-chooser
+scenario was unavailable because the Playwright Node dependency is not
+installed in this environment. Therefore Electron UI was not re-run end to end
+during this phase. Shell and fixture tests are not equivalent visible UI
+acceptance.

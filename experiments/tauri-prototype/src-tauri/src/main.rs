@@ -5,60 +5,87 @@ mod companion;
 use companion::CompanionManager;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 use tauri::{Manager, State, WindowEvent};
 
 struct ExitState(AtomicBool);
 
 #[tauri::command]
-fn backend_state(manager: State<'_, Mutex<CompanionManager>>) -> companion::BackendStatus {
-    manager.lock().unwrap_or_else(|e| e.into_inner()).status()
-}
-
-#[tauri::command]
-fn launch_backend(
-    manager: State<'_, Mutex<CompanionManager>>,
+async fn backend_state(
+    manager: State<'_, Arc<Mutex<CompanionManager>>>,
 ) -> Result<companion::BackendStatus, String> {
-    manager.lock().unwrap_or_else(|e| e.into_inner()).launch()
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.lock().unwrap_or_else(|e| e.into_inner()).status()
+    })
+    .await
+    .map_err(|_| "Backend status check task did not complete.".to_string())
 }
 
 #[tauri::command]
-fn close_backend(
-    manager: State<'_, Mutex<CompanionManager>>,
+async fn launch_backend(
+    manager: State<'_, Arc<Mutex<CompanionManager>>>,
 ) -> Result<companion::BackendStatus, String> {
-    manager.lock().unwrap_or_else(|e| e.into_inner()).shutdown()
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.lock().unwrap_or_else(|e| e.into_inner()).launch()
+    })
+    .await
+    .map_err(|_| "Backend launch task did not complete.".to_string())?
 }
 
 #[tauri::command]
-fn observer_snapshot(
-    manager: State<'_, Mutex<CompanionManager>>,
+async fn close_backend(
+    manager: State<'_, Arc<Mutex<CompanionManager>>>,
+) -> Result<companion::BackendStatus, String> {
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.lock().unwrap_or_else(|e| e.into_inner()).shutdown()
+    })
+    .await
+    .map_err(|_| "Backend shutdown task did not complete.".to_string())?
+}
+
+#[tauri::command]
+async fn observer_snapshot(
+    manager: State<'_, Arc<Mutex<CompanionManager>>>,
 ) -> Result<Option<serde_json::Value>, String> {
-    manager
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .observer_snapshot()
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observer_snapshot()
+    })
+    .await
+    .map_err(|_| "Observer snapshot task did not complete.".to_string())?
 }
 
 #[tauri::command]
-fn submit_engine_action(
-    manager: State<'_, Mutex<CompanionManager>>,
+async fn submit_engine_action(
+    manager: State<'_, Arc<Mutex<CompanionManager>>>,
     session_id: String,
     control_id: String,
     action: String,
     payload: serde_json::Value,
 ) -> Result<String, String> {
-    manager.lock().unwrap_or_else(|e| e.into_inner()).submit(
-        &session_id,
-        &control_id,
-        &action,
-        payload,
-    )
+    let manager = Arc::clone(manager.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.lock().unwrap_or_else(|e| e.into_inner()).submit(
+            &session_id,
+            &control_id,
+            &action,
+            payload,
+        )
+    })
+    .await
+    .map_err(|_| "Engine action staging task did not complete.".to_string())?
 }
 
 fn main() {
     tauri::Builder::default()
-        .manage(Mutex::new(CompanionManager::default()))
+        .manage(Arc::new(Mutex::new(CompanionManager::default())))
         .manage(ExitState(AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
             backend_state,
@@ -77,7 +104,7 @@ fn main() {
                 }
                 std::thread::spawn(move || {
                     let result = app
-                        .state::<Mutex<CompanionManager>>()
+                        .state::<Arc<Mutex<CompanionManager>>>()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .shutdown();

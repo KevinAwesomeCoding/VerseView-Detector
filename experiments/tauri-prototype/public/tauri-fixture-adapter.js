@@ -104,15 +104,17 @@
       const signature = JSON.stringify(backend);
       if (signature !== previousBackend) {
         previousBackend = signature;
-        companionReady = backend?.status === 'ready' && backend?.owned === true && backend?.verification === true;
-        if (!companionReady && nativeSessionSeen) {
+        for (const callback of backendListeners) callback(backend);
+      }
+      companionReady = backend?.status === 'ready' && backend?.owned === true && backend?.verification === true;
+      if (!companionReady) {
+        if (nativeSessionSeen) {
           currentSnapshot = unavailableSnapshot(backend?.message || 'Python verification companion is not running.');
           publish();
-        } else if (!nativeSessionSeen && !companionReady && currentSnapshot !== snapshot) {
+        } else if (currentSnapshot !== snapshot) {
           currentSnapshot = snapshot;
           publish();
         }
-        for (const callback of backendListeners) callback(backend);
       }
       if (!companionReady) return;
       const raw = await nativeInvoke('observer_snapshot');
@@ -155,7 +157,7 @@
             if (value) { currentSnapshot = value; nativeSessionSeen = true; return value; }
             currentSnapshot = unavailableSnapshot('Python QA observer feed is unavailable; review backend status before acting.');
             return currentSnapshot;
-          } else if (nativeSessionSeen && !backend?.owned) {
+          } else if (nativeSessionSeen) {
             currentSnapshot = unavailableSnapshot(backend?.message || 'Python verification companion is not running.');
             return currentSnapshot;
           }
@@ -273,17 +275,26 @@
       status.setAttribute('role', 'status');
       controls.append(launch, close, status);
       banner.after(controls);
+      let latestBackend = null;
+      const updateBackendControls = value => {
+        latestBackend = value;
+        status.textContent = value.message;
+        close.hidden = !value.owned;
+        launch.disabled = ['starting', 'ready', 'closing', 'stop_timeout'].includes(value.status);
+      };
       launch.addEventListener('click', async () => {
         launch.disabled = true;
         status.textContent = 'Starting verification backend…';
         try {
           const value = await api.launchBackend();
-          status.textContent = value.message;
-          close.hidden = !value.owned;
-          launch.disabled = ['starting', 'ready', 'closing', 'stop_timeout'].includes(value.status);
+          updateBackendControls(value);
           await refreshNative();
         } catch (error) { status.textContent = error.message; }
-        finally { launch.disabled = false; }
+        finally {
+          const actual = await api.backendState().catch(() => latestBackend);
+          if (actual) updateBackendControls(actual);
+          else launch.disabled = false;
+        }
       });
       close.addEventListener('click', async () => {
         close.disabled = true;
@@ -295,11 +306,7 @@
         } catch (error) { status.textContent = error.message; }
         finally { close.disabled = false; }
       });
-      api.onBackendChanged(value => {
-        status.textContent = value.message;
-        close.hidden = !value.owned;
-        launch.disabled = ['starting', 'ready', 'closing', 'stop_timeout'].includes(value.status);
-      });
+      api.onBackendChanged(updateBackendControls);
     }
   }, { once: true });
 })();

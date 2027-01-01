@@ -26,10 +26,19 @@ function fixture() {
 
 function nativeFixture(invoke, controls = []) {
   const listeners = {};
+  const elements = [];
   let refresh;
   const document = {
     addEventListener: (name, callback) => { listeners[name] = callback; },
-    createElement: () => ({ setAttribute() {}, addEventListener() {}, textContent: '', className: '', append() {}, after() {} }),
+    createElement: () => {
+      const element = {
+        callbacks: {}, disabled: false, hidden: false, setAttribute() {},
+        addEventListener(name, callback) { this.callbacks[name] = callback; },
+        textContent: '', className: '', append() {}, after() {}
+      };
+      elements.push(element);
+      return element;
+    },
     getElementById: () => ({ after() {} }),
     querySelectorAll: selector => controls.filter(button =>
       selector.includes(`[data-operator="${button.dataset.operator}"]`))
@@ -39,7 +48,7 @@ function nativeFixture(invoke, controls = []) {
     window, document, localStorage: { getItem: () => null, setItem() {} },
     MutationObserver: class { observe() {} }, Date, Promise, Error, Set, JSON
   });
-  return { api: window.verseviewDesktop, listeners, refresh: () => refresh?.() };
+  return { api: window.verseviewDesktop, listeners, elements, refresh: () => refresh?.() };
 }
 
 test('fixture adapter exposes only synthetic observer data and read-only session browsing', async () => {
@@ -216,4 +225,74 @@ test('native refresh checks ownership before reading a session and stale submiss
   const current = await api.observer();
   assert.equal(current.connection, 'unavailable');
   assert.equal(current.session, null);
+});
+
+test('native periodic polling recovers from transient observer errors with unchanged ready state', async () => {
+  let failNextSnapshot = true;
+  let observerCalls = 0;
+  const observed = {
+    pid: 4324, origin: 'engine', engine_state: 'stopped', host: { verification: true },
+    session_id: '3'.repeat(32), control: { id: '4'.repeat(32), actions: ['start'] }
+  };
+  const invoke = async command => {
+    if (command === 'backend_state') return { status: 'ready', owned: true, verification: true, message: 'QA ready' };
+    if (command === 'observer_snapshot') {
+      observerCalls += 1;
+      if (failNextSnapshot) { failNextSnapshot = false; throw new Error('snapshot temporarily unavailable'); }
+      return observed;
+    }
+    throw new Error(`unexpected command ${command}`);
+  };
+  const { api, refresh } = nativeFixture(invoke);
+  const published = [];
+  api.onObserverChanged(value => published.push(value));
+
+  await refresh();
+  assert.equal(observerCalls, 1);
+  assert.equal(published.length, 0, 'first-launch transient read does not publish fixture data as native');
+  await refresh();
+  assert.equal(observerCalls, 2, 'same ready backend signature still retries the observer read');
+  assert.equal(published.at(-1).session.session_id, observed.session_id);
+
+  failNextSnapshot = true;
+  await refresh();
+  assert.equal(published.at(-1).connection, 'unavailable');
+  await refresh();
+  assert.equal(observerCalls, 4, 'polling alone recovers the attached native session');
+  assert.equal(published.at(-1).connection, 'connected');
+  assert.equal(published.at(-1).session.session_id, observed.session_id);
+});
+
+test('QA launch and cleanup buttons follow the latest owned backend state', async () => {
+  let backend = { status: 'available', owned: false, verification: true, message: 'Stopped' };
+  const observed = {
+    pid: 4325, origin: 'engine', engine_state: 'stopped', host: { verification: true },
+    session_id: '5'.repeat(32), control: { id: '6'.repeat(32), actions: ['start'] }
+  };
+  const invoke = async command => {
+    if (command === 'backend_state') return backend;
+    if (command === 'observer_snapshot') return observed;
+    if (command === 'launch_backend') {
+      backend = { status: 'ready', owned: true, verification: true, message: 'Ready' };
+      return backend;
+    }
+    if (command === 'close_backend') {
+      backend = { status: 'available', owned: false, verification: true, message: 'Closed cleanly' };
+      return backend;
+    }
+    throw new Error(`unexpected command ${command}`);
+  };
+  const { api, listeners, elements, refresh } = nativeFixture(invoke);
+  await refresh();
+  listeners.DOMContentLoaded();
+  const launch = elements.find(element => element.textContent === 'Launch isolated Python QA companion');
+  const close = elements.find(element => element.textContent === 'Stop QA companion');
+  assert.ok(launch && close);
+  await launch.callbacks.click();
+  assert.equal(launch.disabled, true, 'finally must not re-enable launch while the child is ready and owned');
+  assert.equal(close.hidden, false);
+  await close.callbacks.click();
+  assert.equal(launch.disabled, false, 'launch becomes available after verified cleanup');
+  assert.equal(close.hidden, true);
+  assert.equal((await api.backendState()).owned, false);
 });
