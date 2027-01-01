@@ -1,0 +1,10 @@
+.vv-tauri-fixture-banner {
+  margin: 0;
+  padding: 8px 16px;
+  color: #4c3510;
+  background: #fff0c8;
+  border-bottom: 1px solid #e6c77b;
+  font: 600 11px/1.4 system-ui, sans-serif;
+  letter-spacing: .02em;
+  text-align: center;
+}

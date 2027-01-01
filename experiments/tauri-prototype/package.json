@@ -1,0 +1,20 @@
+{
+  "name": "verseview-tauri-ui-experiment",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "node ../../desktop-preview/scripts/prepare.cjs && vite build",
+    "tauri": "tauri",
+    "test": "node --test tests/*.test.cjs",
+    "check": "node --check public/tauri-fixture-adapter.js && node scripts/verify-embedded-ui.cjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "vite": "8.4.6"
+  }
+}

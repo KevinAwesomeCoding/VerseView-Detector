@@ -1,0 +1,17 @@
+[package]
+name = "verseview-tauri-ui-experiment"
+version = "0.1.0"
+description = "Isolated desktop-shell feasibility prototype"
+authors = ["VerseView Detector"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2.5.1", features = [] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2.13.1", features = [] }

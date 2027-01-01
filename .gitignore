@@ -55,3 +55,13 @@ desktop-preview/test-results/
 !tests/test_desktop_setup.py
 !tests/test_desktop_connections.py
 desktop-preview/backend-build/
+
+# Isolated Tauri UI experiment. Keep dependencies and generated output local.
+experiments/tauri-prototype/node_modules/
+experiments/tauri-prototype/dist/
+experiments/tauri-prototype/src-tauri/target/
+experiments/tauri-prototype/src-tauri/gen/
+!experiments/tauri-prototype/package.json
+!experiments/tauri-prototype/package-lock.json
+!experiments/tauri-prototype/src-tauri/tauri.conf.json
+!experiments/tauri-prototype/src-tauri/capabilities/default.json
