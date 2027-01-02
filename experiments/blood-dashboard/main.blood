@@ -1,0 +1,83 @@
+namespace verseview_blood_dashboard
+
+@derive(Copy, Eq)
+pub enum Msg { StartPreview, StopPreview, ResetPreview }
+
+@derive(Copy)
+pub struct State { preview_active: bool = false, sequence: u64 = 0u64 }
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let root_style = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(20.0) })
+    let card_style = v.style(ui.Style { bg: .Some(theme.surface), pad: ui.Insets.all(14.0), radius: 8.0 })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: root_style }) { mut v =>
+        v.row("heading", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("brand", "VerseView Detector", ui.StyleId.none())
+            v.text("experiment", "Blood native UI experiment", ui.StyleId.none())
+        }
+        v.text("summary", "Synthetic preview only. No microphone or VerseVIEW connection is active.", ui.StyleId.none())
+        v.row("status-actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            if s.preview_active {
+                v.text("status", "Preview active · static synthetic fixtures", ui.StyleId.none())
+                v.button("stop-preview", "Stop preview", .StopPreview)
+            } else {
+                v.text("status", "Stopped · no capture", ui.StyleId.none())
+                v.button("start-preview", "Start preview", .StartPreview)
+            }
+            v.button("reset-preview", "Reset", .ResetPreview)
+        }
+        v.text("next-step", "Reference detection and delivery are unavailable in this preview.", ui.StyleId.none())
+        v.scroll("transcript-scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            v.col("english-card", ui.Box { w: .Fill, gap: 8.0, style: card_style }) { mut v =>
+                v.row("english-title", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("english-label", "English stream", ui.StyleId.none())
+                    v.text("english-state", "synthetic fixture", ui.StyleId.none())
+                }
+                v.text("english-body", "Please prepare the next section. The preview is checking text layout.", ui.StyleId.none())
+                v.text("english-line-2", "The second line checks wrapping in a narrow window.", ui.StyleId.none())
+                v.text("english-line-3", "No book or verse has been selected.", ui.StyleId.none())
+                v.text("english-line-4", "Scroll stays within the transcript area.", ui.StyleId.none())
+                v.text("english-line-5", "This fixture does not come from a live session.", ui.StyleId.none())
+                v.text("english-line-6", "A longer line helps check natural wrapping inside the card.", ui.StyleId.none())
+                v.text("english-line-7", "The preview remains local to this experimental window.", ui.StyleId.none())
+                v.text("english-line-8", "Stop and reset change only the preview state.", ui.StyleId.none())
+                v.text("english-line-9", "No VerseVIEW command is available here.", ui.StyleId.none())
+                v.text("english-ref", "Candidate: none · Delivery: disabled", ui.StyleId.none())
+            }
+            v.col("malayalam-card", ui.Box { w: .Fill, gap: 8.0, style: card_style }) { mut v =>
+                v.row("malayalam-title", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("malayalam-label", "Malayalam stream", ui.StyleId.none())
+                    v.text("malayalam-state", "synthetic fixture", ui.StyleId.none())
+                }
+                v.text("malayalam-body", "അടുത്ത ഭാഗം തയ്യാറാക്കാം. ഇത് കൃത്രിമമായ പരിശോധനാ സന്ദേശമാണ്.", ui.StyleId.none())
+                v.text("malayalam-line-2", "ഇടുങ്ങിയ വിൻഡോയിലെ വരി ക്രമീകരണം പരിശോധിക്കുന്നു.", ui.StyleId.none())
+                v.text("malayalam-line-3", "തിരുവചന ഭാഗം തിരഞ്ഞെടുത്തിട്ടില്ല.", ui.StyleId.none())
+                v.text("malayalam-line-4", "ഈ ഭാഗം ലൈവ് സെഷനിൽ നിന്നുള്ളതല്ല.", ui.StyleId.none())
+                v.text("malayalam-line-5", "വായനയുടെ ക്രമം ഇവിടെ പരിശോധിക്കാം.", ui.StyleId.none())
+                v.text("malayalam-line-6", "കാർഡിന്റെ വീതി മാറുമ്പോൾ വരികൾ എങ്ങനെ ഒതുങ്ങുന്നെന്ന് പരിശോധിക്കാം.", ui.StyleId.none())
+                v.text("malayalam-line-7", "ഈ പരീക്ഷണ വിൻഡോയിൽ മാത്രം കൃത്രിമ വിവരങ്ങൾ കാണിക്കുന്നു.", ui.StyleId.none())
+                v.text("malayalam-line-8", "നിർത്തലും റീസെറ്റും പ്രിവ്യൂ നില മാത്രമാണ് മാറ്റുന്നത്.", ui.StyleId.none())
+                v.text("malayalam-line-9", "VerseVIEW നിയന്ത്രണം ഈ പരീക്ഷണത്തിൽ സജീവമല്ല.", ui.StyleId.none())
+                v.text("malayalam-ref", "Candidate: none · Delivery: disabled", ui.StyleId.none())
+            }
+            v.col("runtime-card", ui.Box { w: .Fill, gap: 6.0, style: card_style }) { mut v =>
+                v.text("runtime-title", "Preview status", ui.StyleId.none())
+                v.text("runtime-count", "Local state changes: ${s.sequence}", ui.StyleId.none())
+                v.text("runtime-boundary", "No companion process, saved profile, network request, or audio path is configured.", ui.StyleId.none())
+            }
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .StartPreview => { s.preview_active = true; s.sequence += 1u64 }
+        .StopPreview => { s.preview_active = false; s.sequence += 1u64 }
+        .ResetPreview => { s.preview_active = false; s.sequence = 0u64 }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.run("VerseView Blood Experiment", 560.0, 620.0, State {}, draw, on) }
+}
